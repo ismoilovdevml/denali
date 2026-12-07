@@ -68,6 +68,21 @@ impl LdapProvider {
         })
     }
 
+    /// Read-only status for the identity screen (no bind password).
+    pub fn status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "urls": self.cfg.urls,
+            "starttls": self.cfg.starttls,
+            "base_dn": self.cfg.base_dn,
+            "user_base_dn": self.eff.user_base_dn,
+            "user_filter": self.eff.user_filter,
+            "group_mode": self.eff.group_mode,
+            "bind_dn": self.cfg.bind_dn,
+            "bind_password_set": self.bind_pw.is_some(),
+            "ca_file": self.cfg.ca_file,
+        })
+    }
+
     fn op_timeout(&self) -> Duration {
         Duration::from_secs(self.cfg.timeout_secs.clamp(1, 120))
     }

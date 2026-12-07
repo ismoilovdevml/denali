@@ -2,6 +2,7 @@
 import {
   $, h, s, mount, clear, icon, logo, api, store, toast, THEMES, currentTheme, setTheme, radioGroup,
   fmtDur, fmtTime, fmtAgo, fmtUs, fmtMs, fmtInt, badge, catLabel, countryName, copyText, confirmBox, ACTION_LABEL, qs,
+  applyPermissions, can, cannotText,
 } from './lib.js';
 import { hideTip } from './charts.js';
 
@@ -12,6 +13,7 @@ const VIEWS = {
   analytics: { nav: 'Analytics', icon: 'analytics', load: () => import('./views/analytics.js') },
   rules: { nav: 'Rules & Policies', icon: 'rules', load: () => import('./views/rules.js') },
   reports: { nav: 'Reports & Export', icon: 'reports', load: () => import('./views/reports.js') },
+  nodes: { nav: 'Nodes', icon: 'nodes', load: () => import('./views/nodes.js'), manage: true, when: () => !!(store.system && store.system.cluster && store.system.cluster.enabled) },
   settings: { nav: 'Settings', icon: 'settings', load: () => import('./views/settings.js'), manage: true },
 };
 
@@ -28,6 +30,7 @@ async function refreshStats() {
     store.stats = st;
     store.system = st.system;
     updateChrome(st);
+    updateNav();
     for (const f of statsListeners) { try { f(st); } catch (e) { console.error(e); } }
   } catch (e) {
     if (e.status !== 401 && shell.health) shell.healthLine.textContent = e.message;
@@ -78,7 +81,7 @@ function openEvent(ev) {
       h('div', { class: 'row wrap' },
         h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(json) }, icon('copy', 15), 'Copy JSON'),
         h('button', { class: 'btn sm', type: 'button', onclick: () => { closeDrawer(); navigate('reports', { ip: ev.client_ip }); } }, 'Events from this IP'),
-        h('button', { class: 'btn sm danger', type: 'button', onclick: () => banIp(ev.client_ip, `event ${ev.id}`) }, 'Ban ' + ev.client_ip)),
+        h('button', { class: 'btn sm danger', type: 'button', dataset: { need: 'manage_bans' }, onclick: () => banIp(ev.client_ip, `event ${ev.id}`) }, 'Ban ' + ev.client_ip)),
       h('section', null, h('h3', { text: 'Summary' }), kv([
         ['Time', `${fmtTime(ev.ts_ms, true)} (${fmtAgo(ev.ts_ms)})`],
         ['Client IP', ev.client_ip, true],
@@ -119,6 +122,7 @@ function closeDrawer() {
 }
 
 async function banIp(ip, reason) {
+  if (!can('manage_bans')) { toast(cannotText('manage_bans'), true); return; }
   const ok = await confirmBox(`Ban ${ip}?`, `Every request from ${ip} will be blocked for 1 hour. The ban survives a restart and can be lifted under Rules & Policies.`, 'Ban for 1 hour', true);
   if (!ok) return;
   try {
@@ -132,7 +136,8 @@ async function banIp(ip, reason) {
 function parseHash() {
   const raw = location.hash.replace(/^#/, '');
   const [name, query] = raw.split('?');
-  return { name: VIEWS[name] ? name : 'overview', params: Object.fromEntries(new URLSearchParams(query || '')) };
+  const ok = VIEWS[name] && (!VIEWS[name].when || VIEWS[name].when());
+  return { name: ok ? name : 'overview', params: Object.fromEntries(new URLSearchParams(query || '')) };
 }
 function navigate(name, params) {
   const q = params ? qs(params) : '';
@@ -173,6 +178,15 @@ async function route() {
 }
 
 // ------------------------------------------------------------------ chrome
+/** Show nav entries whose view depends on live data (Nodes appears when cluster peers are configured). */
+function updateNav() {
+  if (!shell.nav) return;
+  for (const a of shell.nav.querySelectorAll('a[data-view]')) {
+    const v = VIEWS[a.dataset.view];
+    if (v && v.when) a.hidden = !v.when();
+  }
+}
+
 function updateChrome(st) {
   const sys = st.system || {};
   shell.healthDot.className = 'dot ' + (sys.under_attack ? 'warn blink' : st.mode === 'monitor' ? 'warn' : 'ok blink');
@@ -186,7 +200,7 @@ function buildShell() {
     h('span', { class: 'nav-h', text: 'Protect' }),
     Object.entries(VIEWS).filter(([, v]) => !v.manage).map(([k, v]) => h('a', { href: '#' + k, dataset: { view: k } }, icon(v.icon), h('span', { text: v.nav }))),
     h('span', { class: 'nav-h later', text: 'Manage' }),
-    Object.entries(VIEWS).filter(([, v]) => v.manage).map(([k, v]) => h('a', { href: '#' + k, dataset: { view: k } }, icon(v.icon), h('span', { text: v.nav }))));
+    Object.entries(VIEWS).filter(([, v]) => v.manage).map(([k, v]) => h('a', { href: '#' + k, dataset: { view: k }, hidden: !!v.when && !v.when() }, icon(v.icon), h('span', { text: v.nav }))));
   const healthDot = h('span', { class: 'dot ok' });
   const healthTitle = h('span', { text: 'Protecting' });
   const healthLine = h('span');
@@ -205,10 +219,16 @@ function buildShell() {
     const isIp = /^[0-9a-f:.]+$/i.test(q) && (q.includes('.') || q.includes(':'));
     navigate('reports', isIp ? { ip: q } : { q });
   });
+  const sess = store.session || {};
+  const user = sess.user || {};
+  const who = user.display_name || user.username || 'Admin';
+  const initials = who.split(/[\s._@-]+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || 'AD';
   const menu = h('div', { class: 'menu glass-dark', role: 'menu', hidden: true },
+    h('div', { class: 'small', style: { padding: '8px 12px', color: '#fff' } }, h('b', { text: who }), h('div', { text: `${sess.role || 'admin'}${user.provider ? ' · ' + user.provider : ''}` })),
     h('a', { href: '#settings', role: 'menuitem', text: 'Settings' }),
-    h('button', { type: 'button', role: 'menuitem', text: 'Sign out', hidden: !store.authRequired, onclick: signOut }));
-  const avatar = h('button', { class: 'avatar', type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'aria-label': 'Account menu', text: 'AD' });
+    h('button', { type: 'button', role: 'menuitem', text: 'Sign out', hidden: !store.authRequired, onclick: signOut }),
+    h('button', { type: 'button', role: 'menuitem', text: 'Sign out everywhere', hidden: !store.authRequired || !sess.session_id, onclick: signOutEverywhere }));
+  const avatar = h('button', { class: 'avatar', type: 'button', 'aria-haspopup': 'menu', 'aria-expanded': 'false', 'aria-label': `Account menu for ${who} (${sess.role || 'admin'})`, title: `${who} · ${sess.role || 'admin'}`, text: initials });
   const toggleMenu = (open) => {
     menu.hidden = !open;
     avatar.setAttribute('aria-expanded', String(open));
@@ -224,7 +244,7 @@ function buildShell() {
   const view = h('div');
   const main = h('main', { class: 'main', tabindex: '-1', id: 'main' },
     h('header', { class: 'page-head' },
-      h('div', null, h('span', { class: 'crumb', text: `Denali · ${location.hostname}` }), h1, sub),
+      h('div', null, h('span', { class: 'crumb' }, `Denali · ${location.hostname}`, store.authRequired && store.session ? h('span', { class: 'role-chip', style: { 'margin-left': '8px' }, title: 'Your role decides which actions are available', text: store.session.role } ) : null), h1, sub),
       h('div', { class: 'head-tools' }, searchForm, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
     view);
   const skip = h('a', { href: '#main', class: 'sr-only', text: 'Skip to content', onclick: (e) => { e.preventDefault(); main.focus(); } });
@@ -248,43 +268,108 @@ function decorateThemeDots(group) {
   return group;
 }
 
-function showLogin(message) {
+const LOGIN_ERRORS = {
+  unknown_provider: 'Unknown sign-in method.',
+  invalid_credentials: 'Invalid username or password.',
+  locked_out: 'Too many failed sign-ins. Try again in a few minutes.',
+  no_role: 'You signed in, but your account has no Denali role. Ask an administrator.',
+  email_not_allowed: "This account's email address is not allowed to sign in.",
+  state_mismatch: 'The sign-in took too long or was started elsewhere. Please try again.',
+  idp_error: 'The identity provider refused the sign-in.',
+  token_invalid: "The identity provider's answer could not be verified.",
+  provider_unavailable: 'The identity provider or directory is unavailable.',
+  too_many_sessions: 'Too many active sessions. Try again later.',
+};
+
+/** Session details (role, permissions, user) after a sign-in or at boot. */
+async function loadSession() {
+  const r = await fetch('/api/session', { credentials: 'same-origin', cache: 'no-store' });
+  const j = await r.json();
+  store.authRequired = !!j.auth_required;
+  store.session = j.authenticated ? j : null;
+  if (j.authenticated) store.csrf = j.csrf || null;
+  return j;
+}
+
+async function showLogin(message) {
   stopPolling();
   if (current.cleanup) { try { current.cleanup(); } catch { /* ignore */ } current = { name: null, cleanup: null }; }
   closeDrawer();
-  const token = h('input', { type: 'password', id: 'tok', name: 'token', required: true, autocomplete: 'current-password', spellcheck: 'false' });
-  const errEl = h('p', { class: 'form-err', role: 'alert', text: message || '' });
-  const submit = h('button', { class: 'btn primary', type: 'submit', text: 'Sign in' });
-  const form = h('form', { class: 'col gap12' },
-    h('label', { class: 'field', for: 'tok' }, h('span', { text: 'Admin token' }), h('small', { text: 'The value of admin.token (or admin.token_file) in denali.toml.' })),
-    token, submit, errEl);
-  form.addEventListener('submit', async (e) => {
-    e.preventDefault();
+  const url = new URL(location.href);
+  const code = url.searchParams.get('login_error');
+  if (code) { url.searchParams.delete('login_error'); history.replaceState(null, '', url.pathname + url.search + url.hash); }
+  let providers = [];
+  try { providers = (await (await fetch('/auth/providers', { credentials: 'same-origin', cache: 'no-store' })).json()).providers || []; } catch { /* offline: token form only */ }
+  const sso = providers.filter((p) => p.kind === 'oidc');
+  const dirs = providers.filter((p) => p.kind === 'ldap');
+  const breakGlass = providers.some((p) => p.kind === 'break_glass') || !providers.length;
+  const errEl = h('p', { class: 'form-err', role: 'alert', text: message || (code ? LOGIN_ERRORS[code] || `Sign-in failed (${code}).` : '') });
+  const parts = [];
+  if (sso.length) {
+    const back = encodeURIComponent((location.hash || '#overview').slice(0, 200));
+    parts.push(h('div', { class: 'login-sso' }, sso.map((p) => h('a', { class: 'btn primary', href: `${p.login_url}?return_to=/${back}` }, icon('key', 16), `Continue with ${p.name}`))));
+  }
+  const submitLogin = async (form, body, btn) => {
     errEl.textContent = '';
-    submit.disabled = true;
+    btn.disabled = true;
     try {
-      const r = await fetch('/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ token: token.value }).toString() });
+      const r = await fetch('/login', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       const j = await r.json().catch(() => ({}));
       if (!r.ok) { errEl.textContent = j.error || `Sign-in failed (HTTP ${r.status})`; return; }
       store.csrf = j.csrf;
-      token.value = '';
+      for (const i of form.querySelectorAll('input[type=password]')) i.value = '';
+      await loadSession();
       startApp();
-    } catch { errEl.textContent = 'The admin API is unreachable.'; } finally { submit.disabled = false; }
-  });
+    } catch { errEl.textContent = 'The admin API is unreachable.'; } finally { btn.disabled = false; }
+  };
+  if (dirs.length) {
+    const sel = h('select', { id: 'dir-provider', 'aria-label': 'Directory', hidden: dirs.length < 2 }, dirs.map((p) => h('option', { value: p.id, text: p.name })));
+    const user = h('input', { type: 'text', id: 'dir-user', name: 'username', required: true, autocomplete: 'username', spellcheck: 'false' });
+    const pass = h('input', { type: 'password', id: 'dir-pass', name: 'password', required: true, autocomplete: 'current-password' });
+    const btn = h('button', { class: 'btn primary', type: 'submit', text: 'Sign in' });
+    const form = h('form', { class: 'col gap12', 'aria-label': 'Directory sign-in' },
+      dirs.length > 1 ? h('label', { class: 'field', for: 'dir-provider' }, h('span', { text: 'Directory' })) : h('span', { class: 'small muted', text: `Directory: ${dirs[0].name}` }), sel,
+      h('label', { class: 'field', for: 'dir-user' }, h('span', { text: 'Username' })), user,
+      h('label', { class: 'field', for: 'dir-pass' }, h('span', { text: 'Password' })), pass, btn);
+    form.addEventListener('submit', (e) => { e.preventDefault(); submitLogin(form, { provider: sel.value, username: user.value.trim(), password: pass.value }, btn); });
+    if (parts.length) parts.push(h('div', { class: 'login-or', text: 'or' }));
+    parts.push(form);
+  }
+  if (breakGlass) {
+    const token = h('input', { type: 'password', id: 'tok', name: 'token', required: true, autocomplete: 'current-password', spellcheck: 'false' });
+    const btn = h('button', { class: parts.length ? 'btn' : 'btn primary', type: 'submit', text: parts.length ? 'Sign in with the token' : 'Sign in' });
+    const form = h('form', { class: 'col gap12', 'aria-label': 'Break-glass sign-in' },
+      h('label', { class: 'field', for: 'tok' }, h('span', { text: 'Break-glass token' }), h('small', { text: 'The value of admin.token (or admin.token_file) in denali.toml. Always admin; for emergencies and scripts.' })),
+      token, btn);
+    form.addEventListener('submit', (e) => { e.preventDefault(); submitLogin(form, { provider: 'break-glass', password: token.value }, btn); });
+    if (parts.length) parts.push(h('details', { class: 'small' }, h('summary', { text: 'Break-glass token' }), form));
+    else parts.push(form);
+  }
   mount(root, h('div', { class: 'login' },
     h('div', { class: 'login-brand' }, h('span', { class: 'sun-glow' }, logo(56)), h('span', { text: 'Denali · self-hosted WAF' })),
     h('main', { class: 'login-card glass card-in' },
       h('div', { class: 'col gap4' }, h('h1', { text: 'Sign in' }), h('p', { class: 'muted' }, 'Admin console · ', h('span', { class: 'mono', text: location.host }))),
-      form),
+      parts, errEl),
     decorateThemeDots(themeDots()),
     h('p', { class: 'login-foot', text: 'Runs on your servers · no data leaves your network' })));
-  token.focus();
+  const first = root.querySelector('.login-card input:not([hidden]), .login-card a.btn');
+  if (first) first.focus();
 }
 
 async function signOut() {
   try { await api('/logout', { method: 'POST' }); } catch { /* already gone */ }
   store.csrf = null;
+  store.session = null;
   showLogin('Signed out.');
+}
+
+async function signOutEverywhere() {
+  const ok = await confirmBox('Sign out everywhere?', 'Ends every session of your account, in every browser, including this one.', 'Sign out everywhere', true);
+  if (!ok) return;
+  try { await api('/api/session/logout-everywhere', { method: 'POST' }); } catch { /* gone */ }
+  store.csrf = null;
+  store.session = null;
+  showLogin('Signed out on every device.');
 }
 
 function startApp() {
@@ -296,13 +381,18 @@ function startApp() {
 store.onUnauthorized = () => showLogin('Your session ended. Sign in again.');
 window.addEventListener('hashchange', () => { if (shell.view && shell.view.isConnected) route(); });
 
+// Controls the role cannot use are disabled as views render; a click that slips through is refused.
+new MutationObserver(() => applyPermissions(root)).observe(root, { childList: true, subtree: true });
+root.addEventListener('click', (e) => {
+  const el = e.target.closest && e.target.closest('[data-need]');
+  if (el && !can(el.dataset.need)) { e.preventDefault(); e.stopPropagation(); toast(cannotText(el.dataset.need), true); }
+}, true);
+
 (async function boot() {
   setTheme(currentTheme());
   try {
-    const r = await fetch('/api/session', { credentials: 'same-origin', cache: 'no-store' });
-    const j = await r.json();
-    store.authRequired = !!j.auth_required;
-    if (j.authenticated) { store.csrf = j.csrf || null; startApp(); } else showLogin();
+    const j = await loadSession();
+    if (j.authenticated) startApp(); else showLogin();
   } catch {
     mount(root, h('div', { class: 'boot', text: 'The admin API is unreachable. Is denali running?' }));
   }

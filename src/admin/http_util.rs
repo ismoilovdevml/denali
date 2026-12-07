@@ -110,21 +110,6 @@ pub fn host_is_loopback(h: &HeaderMap) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-pub fn cookie(h: &HeaderMap, name: &str) -> Option<String> {
-    for v in h.get_all(header::COOKIE) {
-        let Ok(s) = v.to_str() else { continue };
-        for part in s.split(';') {
-            if let Some((k, v)) = part.trim().split_once('=')
-                && k == name
-                && !v.is_empty()
-            {
-                return Some(v.to_string());
-            }
-        }
-    }
-    None
-}
-
 pub fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());

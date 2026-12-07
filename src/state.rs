@@ -30,6 +30,10 @@ pub struct AppState {
     pub overrides: parking_lot::Mutex<Overrides>,
     /// Where `overrides` is persisted (None = memory only).
     pub overrides_path: Option<PathBuf>,
+    /// Console sign-in: providers, sessions, roles.
+    pub auth: Arc<crate::auth::AuthService>,
+    /// The cluster this state replicates through (set by `cluster::start`; None when off).
+    pub cluster: std::sync::OnceLock<Arc<crate::cluster::Cluster>>,
 }
 
 impl AppState {
@@ -46,6 +50,7 @@ impl AppState {
         let state_dir = crate::persist::state_dir(&cfg);
         let bot = bot::BotGuard::with_state_dir(&cfg.bot, state_dir.as_deref());
         let audit = audit::Auditor::new(&cfg.audit)?;
+        let auth = crate::auth::AuthService::new(&cfg.auth, cfg.admin.resolve_token()?)?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         let mode = cfg.waf.mode;
         let bans = Bans::open(&cfg.bot, state_dir.as_deref());
@@ -77,6 +82,8 @@ impl AppState {
             base_cfg: ArcSwap::from_pointee(base),
             overrides: parking_lot::Mutex::new(overrides),
             overrides_path,
+            auth,
+            cluster: std::sync::OnceLock::new(),
         }))
     }
 
@@ -91,6 +98,34 @@ impl AppState {
         self.mode.store(m as u8, Ordering::Relaxed);
     }
 
+    /// The cluster this node belongs to (None when `[cluster]` is off).
+    pub fn cluster(&self) -> Option<&Arc<crate::cluster::Cluster>> {
+        self.cluster.get()
+    }
+
+    /// Bot settings to run: the configured ones, rate limits divided by the live node count when
+    /// the cluster asks for it.
+    pub fn effective_bot(&self, cfg: &crate::bot::BotConfig) -> crate::bot::BotConfig {
+        crate::cluster::effective_bot_for(self.cluster(), cfg)
+    }
+
+    /// Lift a ban here and on the other cluster nodes.
+    pub fn unban(&self, ip: &IpAddr) -> bool {
+        let had = self.bans.unban(ip);
+        if let Some(c) = self.cluster() {
+            c.record_unban(*ip);
+        }
+        had
+    }
+
+    /// Apply an automatic ban here and replicate it to the other cluster nodes.
+    pub fn auto_ban(&self, ip: IpAddr, secs: u64, reason: String) {
+        if let Some(c) = self.cluster() {
+            c.record_ban(ip, secs, &reason);
+        }
+        self.bans.ban(ip, secs, reason);
+    }
+
     /// Re-read the config file and swap the engine, rules and bot settings in place.
     /// Listeners and the audit sink are not restarted.
     pub fn reload(&self) -> anyhow::Result<()> {
@@ -103,11 +138,14 @@ impl AppState {
         self.overrides.lock().apply(&mut cfg);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let geo = geo::Geo::open(&cfg.geoip)?;
+        // Validate the sign-in providers before anything is swapped.
+        let token = cfg.admin.resolve_token()?;
+        self.auth.reload(&cfg.auth, token)?;
         self.geo.store(Arc::new(geo));
         self.detect
             .store(Arc::new(detect::Engine::new(&cfg.detect)));
         self.rules.store(Arc::new(rules));
-        self.bot.reconfigure(&cfg.bot);
+        self.bot.reconfigure(&self.effective_bot(&cfg.bot));
         self.bans.configure(&cfg.bot);
         self.set_mode(cfg.waf.mode);
         self.cfg.store(Arc::new(cfg));
@@ -129,8 +167,11 @@ impl AppState {
         if let Some(p) = &self.overrides_path {
             next.save(p)?;
         }
+        if let Some(c) = self.cluster() {
+            c.record_overrides(&guard, &next);
+        }
         self.rules.store(Arc::new(rules));
-        self.bot.reconfigure(&cfg.bot);
+        self.bot.reconfigure(&self.effective_bot(&cfg.bot));
         self.set_mode(cfg.waf.mode);
         self.cfg.store(Arc::new(cfg));
         *guard = next;

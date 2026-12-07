@@ -469,3 +469,16 @@ html[data-theme=cosmos] { background: #05030F; } html[data-theme=hills] { backgr
 .notice b { color: var(--ink); }
 .redacted-note { font-size: 12px; color: var(--muted); }
 .sink-err { color: var(--c-block); overflow-wrap: anywhere; }
+
+/* Controls the signed-in role cannot use (data-need). */
+.is-disabled { opacity: .45; cursor: not-allowed; }
+.is-disabled * { cursor: not-allowed; }
+a.is-disabled { text-decoration: none; }
+.role-chip { display: inline-flex; align-items: center; gap: 6px; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: color-mix(in srgb, var(--pri) 14%, transparent); color: var(--ink); }
+.login-sso { display: flex; flex-direction: column; gap: 10px; }
+.login-sso a.btn { justify-content: center; }
+.login-or { display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .08em; }
+.login-or::before, .login-or::after { content: ''; flex: 1; height: 1px; background: color-mix(in srgb, var(--ink) 16%, transparent); }
+.node-up { color: var(--ok); font-weight: 700; }
+.node-down { color: var(--c-block); font-weight: 700; }
+.crumb .role-chip { color: #fff; background: rgba(255, 255, 255, .2); }

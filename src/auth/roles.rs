@@ -119,9 +119,13 @@ pub const ENDPOINTS: &[EndpointRule] = &[
     ep("POST", "/api/rules", Action::ManageRules),
     ep("POST", "/api/rules/dry-run", Action::Analyze),
     ep("POST", "/api/rules/toml", Action::Analyze),
+    ep("PUT", "/api/rules/*", Action::ManageRules),
     ep("DELETE", "/api/rules/*", Action::ManageRules),
     ep("POST", "/api/inspect", Action::Analyze),
     ep("GET", "/api/export", Action::Export),
+    ep("GET", "/api/report", Action::Export),
+    ep("GET", "/api/sinks", Action::ReadAudit),
+    ep("GET", "/api/cluster", Action::Read),
     ep("GET", "/api/overrides", Action::Read),
     ep("DELETE", "/api/overrides", Action::ClearOverrides),
     ep("GET", "/api/mode", Action::Read),
@@ -129,7 +133,7 @@ pub const ENDPOINTS: &[EndpointRule] = &[
     ep("POST", "/api/reload", Action::ReloadConfig),
     ep("GET", "/api/config", Action::ReadConfig),
     ep("GET", "/api/audit", Action::ReadAudit),
-    // Identity management (to be added by the integration step).
+    // Identity management.
     ep("GET", "/api/identity/*", Action::ManageAuth),
     ep("PUT", "/api/identity/*", Action::ManageAuth),
     ep("POST", "/api/identity/*", Action::ManageAuth),

@@ -14,9 +14,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tokio_util::codec::Framed;
 
-const BASE: &str = "dc=example,dc=com";
-const SVC_DN: &str = "cn=svc,ou=svc,dc=example,dc=com";
-const SVC_PW: &str = "svc-pw";
+pub(crate) const BASE: &str = "dc=example,dc=com";
+pub(crate) const SVC_DN: &str = "cn=svc,ou=svc,dc=example,dc=com";
+pub(crate) const SVC_PW: &str = "svc-pw";
 const STARTTLS_OID: &str = "1.3.6.1.4.1.1466.20037";
 
 #[derive(Clone)]
@@ -96,7 +96,7 @@ fn directory() -> Vec<Entry> {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Mode {
+pub(crate) enum Mode {
     Plain,
     Ldaps,
     StartTls,
@@ -104,14 +104,14 @@ enum Mode {
     Silent,
 }
 
-struct Fake {
-    url: String,
+pub(crate) struct Fake {
+    pub(crate) url: String,
     binds: Mutex<Vec<(String, bool)>>, // (dn, had password)
     searches: AtomicUsize,
     filters: Mutex<Vec<String>>,
 }
 
-struct Pki {
+pub(crate) struct Pki {
     ca_pem: String,
     acceptor: tokio_rustls::TlsAcceptor,
 }
@@ -141,8 +141,12 @@ fn pki() -> Pki {
     }
 }
 
-async fn start(mode: Mode, pki: Option<&Pki>) -> Arc<Fake> {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+pub(crate) async fn start(mode: Mode, pki: Option<&Pki>) -> Arc<Fake> {
+    start_on(TcpListener::bind("127.0.0.1:0").await.unwrap(), mode, pki).await
+}
+
+/// Serve the fake directory on a given listener (fixed-port demos).
+pub(crate) async fn start_on(l: TcpListener, mode: Mode, pki: Option<&Pki>) -> Arc<Fake> {
     let addr = l.local_addr().unwrap();
     let scheme = if mode == Mode::Ldaps { "ldaps" } else { "ldap" };
     let fake = Arc::new(Fake {

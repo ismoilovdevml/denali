@@ -100,6 +100,8 @@ export function render(root, ctx) {
         h('td', null, a.console ? h('button', { class: 'linkbtn', type: 'button', text: 'Use default', onclick: () => put({ agent: { name: a.name, action: null } }, `${a.name}: default policy`).catch((e) => toast(e.message, true)) }) : null))))))
       : h('p', { class: 'empty', text: 'No AI agents seen yet. Their requests are counted as soon as one arrives; you can also set a policy in advance below.' });
 
+    for (const el of [policyGroup, uam, addForm, agentTable]) el.dataset.need = 'manage_policies';
+    for (const sw of layers.querySelectorAll('.switch')) sw.dataset.need = 'manage_policies';
     mount(body,
       !b.enabled ? h('p', { class: 'empty-box glass', text: 'Bot defence is switched off in denali.toml ([bot] enabled = false). Nothing below is enforced until it is on.' }) : null,
       h('div', { class: 'grid g-2-1' }, classCard, policyCard),

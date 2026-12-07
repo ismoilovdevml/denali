@@ -66,7 +66,10 @@ async fn main() -> anyhow::Result<()> {
             run(config).await
         }
         Cmd::Check { config } => {
+            // Config::load validates every section, [auth] and [cluster] included.
             let cfg = Config::load(&config)?;
+            denali::cluster::validate(&cfg)?;
+            cfg.auth.validate()?;
             denali::rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
             println!("ok: {}", config.display());
             Ok(())
@@ -93,6 +96,7 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
     use tokio::net::TcpListener;
     let cfg = Config::load(&path)?;
     let state = AppState::new(cfg.clone(), Some(path))?;
+    denali::cluster::start(&state).await?;
     let px = proxy::Proxy::new(state.clone())?;
     let srv = server::Server::new(px.clone());
     let shutdown = srv.shutdown_token();

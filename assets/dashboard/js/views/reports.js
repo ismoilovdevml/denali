@@ -18,8 +18,8 @@ export function render(root, ctx, params) {
   const periodSeg = radioGroup(Object.entries(PERIODS).map(([k, v]) => [k, v[0]]), period, (v) => { period = v; drawPaper(); }, { label: 'Report period' });
   let repSource = 'memory';
   const repSrcSeg = radioGroup([['memory', 'Recent (memory)'], ['audit', 'Audit log on disk']], repSource, (v) => { repSource = v; setReportLinks(); }, { label: 'Event table source' });
-  const xlsxBtn = h('a', { class: 'btn', download: '' }, icon('download', 16), 'Download XLSX');
-  const pdfBtn = h('a', { class: 'btn', download: '' }, icon('download', 16), 'Download PDF');
+  const xlsxBtn = h('a', { class: 'btn', download: '', dataset: { need: 'export' } }, icon('download', 16), 'Download XLSX');
+  const pdfBtn = h('a', { class: 'btn', download: '', dataset: { need: 'export' } }, icon('download', 16), 'Download PDF');
   function setReportLinks() {
     const p = { period, source: repSource, events: 200 };
     xlsxBtn.href = '/api/report?' + qs({ ...p, format: 'xlsx' });
@@ -55,7 +55,7 @@ export function render(root, ctx, params) {
   const q = ctl(h('input', { type: 'search', class: 'grow', placeholder: 'Search path, query, user agent, rule, evidence, event id', 'aria-label': 'Search' }), 'q');
   const fmtSeg = radioGroup([['csv', 'CSV'], ['json', 'JSON']], f.format, (v) => { f.format = v; refresh(); }, { label: 'Format' });
   const srcSeg = radioGroup([['memory', 'Recent (memory)'], ['audit', 'Audit log on disk']], f.source, (v) => { f.source = v; refresh(); }, { label: 'Source' });
-  const download = h('a', { class: 'btn primary', download: '' }, icon('download', 16), 'Download');
+  const download = h('a', { class: 'btn primary', download: '', dataset: { need: 'export' } }, icon('download', 16), 'Download');
   const previewInfo = h('p', { class: 'small muted', 'aria-live': 'polite' });
   const table = h('div', { class: 'table-wrap', style: { 'max-height': '560px', 'overflow-y': 'auto' } });
   const redactNote = h('p', { class: 'notice', role: 'note', hidden: true });

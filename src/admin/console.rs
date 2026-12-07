@@ -157,6 +157,11 @@ pub fn system(st: &AppState) -> Value {
         "bot_enabled": cfg.bot.enabled,
         "challenge_enabled": cfg.bot.challenge_enabled,
         "custom_rules": cfg.rules.len(),
+        "cluster": {
+            "enabled": st.cluster().is_some(),
+            "node": st.cluster().map(|c| c.node().to_string()),
+            "live_nodes": st.cluster().map(|c| c.live_nodes()).unwrap_or(1),
+        },
         "posture": posture(st),
     })
 }
@@ -697,8 +702,8 @@ fn with_event_view<T>(ev: &Event, f: impl FnOnce(&ReqView, &str, &GeoInfo) -> T)
         asn: ev.asn,
         as_org: ev.as_org.clone(),
     };
-    let decoded = crate::proxy::percent_decode_lossy(&ev.path);
-    f(&view, &decoded, &geo)
+    let norm = crate::net::path::normalize_path(&ev.path);
+    f(&view, &norm, &geo)
 }
 
 /// Run a draft rule against the events in memory: how many it matches and how many of those
@@ -861,27 +866,16 @@ pub async fn inspect(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
             tls: None,
         };
         let geo = st2.geo.load().lookup(client_ip);
-        let decoded = crate::proxy::percent_decode_lossy(&path);
+        // Same path normalisation and the same decision as the proxy.
+        let norm = crate::net::path::normalize_path(&path);
         let t = std::time::Instant::now();
-        let ro = st2.rules.load().evaluate(&view, &decoded, &geo);
+        let ro = st2.rules.load().evaluate(&view, &norm, &geo);
         let mut findings = ro.findings;
         if !ro.bypass && ro.action != Some(Action::Block) {
             findings.extend(st2.detect.load().inspect(&view));
         }
         let us = t.elapsed().as_micros() as u64;
-        let score: u32 = findings.iter().map(|f| f.score).sum();
-        let mut action = if ro.bypass {
-            Action::Allow
-        } else if score >= cfg.waf.block_threshold {
-            Action::Block
-        } else if score >= cfg.waf.log_threshold || !findings.is_empty() {
-            Action::Log
-        } else {
-            Action::Allow
-        };
-        if let Some(f) = ro.action {
-            action = action.max(f);
-        }
+        let (action, score) = crate::proxy::decide(&findings, ro.bypass, ro.action, &cfg.waf);
         json!({
             "action": action,
             "mode": st2.mode(),
@@ -963,7 +957,7 @@ pub async fn clear_overrides(st: &Arc<AppState>, section: &str, actor: &str) -> 
     match r {
         Ok(()) => {
             for ip in lifted {
-                st.bans.unban(&ip);
+                st.unban(&ip);
             }
             st.audit
                 .record_admin(actor, "overrides_clear", json!({ "section": section }))

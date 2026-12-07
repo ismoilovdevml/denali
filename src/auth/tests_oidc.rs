@@ -14,14 +14,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-const CLIENT_ID: &str = "denali";
-const CLIENT_SECRET: &str = "mock-client-secret";
-const PUBLIC_URL: &str = "https://waf.example.com";
+pub(crate) const CLIENT_ID: &str = "denali";
+pub(crate) const CLIENT_SECRET: &str = "mock-client-secret";
+pub(crate) const PUBLIC_URL: &str = "https://waf.example.com";
 
 type Hook = Box<dyn Fn(&mut Value) + Send + Sync>;
 
-struct Idp {
-    base: String,
+pub(crate) struct Idp {
+    pub(crate) base: String,
     published: Mutex<Vec<Arc<TestKey>>>,
     signer: Mutex<Arc<TestKey>>,
     /// Header override for the next tokens (alg confusion tests).
@@ -34,8 +34,13 @@ struct Idp {
 }
 
 impl Idp {
-    async fn start(key: TestKey) -> Arc<Self> {
+    pub(crate) async fn start(key: TestKey) -> Arc<Self> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        Self::start_on(listener, key).await
+    }
+
+    /// Serve on a given listener (fixed-port demos).
+    pub(crate) async fn start_on(listener: tokio::net::TcpListener, key: TestKey) -> Arc<Self> {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let key = Arc::new(key);
         let idp = Arc::new(Idp {
@@ -70,7 +75,7 @@ impl Idp {
         idp
     }
 
-    fn set_hook(&self, f: impl Fn(&mut Value) + Send + Sync + 'static) {
+    pub(crate) fn set_hook(&self, f: impl Fn(&mut Value) + Send + Sync + 'static) {
         *self.hook.lock() = Box::new(f);
     }
 
@@ -167,7 +172,7 @@ impl Idp {
     }
 
     /// Play the browser + the IdP's login page: check the authorization request, issue a code.
-    fn authorize(&self, location: &str) -> (String, String) {
+    pub(crate) fn authorize(&self, location: &str) -> (String, String) {
         let (endpoint, q) = location.split_once('?').unwrap();
         assert_eq!(endpoint, format!("{}/authorize", self.base));
         let q = super::http::parse_query(q);

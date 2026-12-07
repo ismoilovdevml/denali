@@ -117,6 +117,22 @@ impl OidcProvider {
         }
     }
 
+    /// Read-only status for the identity screen: issuer, discovery and key-set cache ages.
+    pub async fn status(&self) -> serde_json::Value {
+        let meta = self.meta.lock().await;
+        let jwks = self.jwks.lock().await;
+        let age = |i: Option<Instant>| i.map(|t| t.elapsed().as_secs());
+        serde_json::json!({
+            "issuer": self.cfg.issuer,
+            "client_id": self.cfg.client_id,
+            "redirect_uri": self.redirect_uri,
+            "client_secret_set": self.secret.is_some(),
+            "discovery_age_secs": age(meta.as_ref().map(|m| m.1)),
+            "jwks_age_secs": age(jwks.fetched),
+            "jwks_keys": jwks.keys.len(),
+        })
+    }
+
     /// Discovery document (cached).
     pub async fn metadata(&self) -> Result<Arc<Metadata>, AuthError> {
         let mut g = self.meta.lock().await;

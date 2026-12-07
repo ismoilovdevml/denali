@@ -30,9 +30,9 @@ pub mod oidc;
 pub mod roles;
 pub mod session;
 #[cfg(test)]
-mod tests_ldap;
+pub(crate) mod tests_ldap;
 #[cfg(test)]
-mod tests_oidc;
+pub(crate) mod tests_oidc;
 
 pub use audit::{AuthEvent, AuthEventKind};
 pub use config::AuthConfig;
@@ -363,6 +363,36 @@ impl AuthService {
     /// Sign-in options for the login screen.
     pub fn providers(&self) -> Vec<ProviderInfo> {
         self.providers.load().order.clone()
+    }
+
+    /// Read-only provider status for the identity screen (no secrets): OIDC issuer, discovery and
+    /// JWKS cache ages; LDAP servers; whether break-glass is on.
+    pub async fn providers_status_json(&self) -> Vec<serde_json::Value> {
+        let p = self.providers.load_full();
+        let mut out = Vec::new();
+        for info in &p.order {
+            let mut v = serde_json::to_value(info).unwrap_or_default();
+            match info.kind {
+                ProviderKind::Oidc => {
+                    if let Some(o) = p.oidc.get(&info.id) {
+                        v["oidc"] = o.status().await;
+                    }
+                }
+                ProviderKind::Ldap => {
+                    if let Some(l) = p.ldap.get(&info.id) {
+                        v["ldap"] = l.status();
+                    }
+                }
+                ProviderKind::BreakGlass => {}
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    /// Whether any sign-in method exists (otherwise the console is open on loopback only).
+    pub fn has_providers(&self) -> bool {
+        !self.providers.load().order.is_empty()
     }
 
     /// LDAP "Test connection".

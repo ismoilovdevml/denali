@@ -198,7 +198,9 @@ openssl x509 -req -in cluster.csr -CA cluster-ca.crt -CAkey cluster-ca.key -CAcr
 
 ## Code integration (for contributors)
 
-`src/cluster` exposes these calls; they are no-ops when `[cluster]` is off.
+`src/cluster` exposes these calls; they are no-ops when `[cluster]` is off. They are wired: the hooks go
+through `AppState::cluster()` (set by `cluster::start`), so several nodes can share one process in tests
+(`AppState::auto_ban`, `AppState::unban`, `AppState::effective_bot`, and `update_overrides`).
 
 | Where | Call |
 |---|---|
@@ -212,5 +214,4 @@ openssl x509 -req -in cluster.csr -CA cluster-ca.crt -CAkey cluster-ca.key -CAcr
 | console "Nodes" view | `crate::cluster::status()` (serialisable `ClusterStatus`) |
 
 `on_ban` and `on_unban` take a short mutex and do a non-blocking channel send. Console bans need no
-`on_ban` call: they reach the cluster through `on_overrides_saved`. Until `effective_bot` is wired,
-the cluster task re-applies the divided limits within one sync interval after every config change.
+`on_ban` call: they reach the cluster through `on_overrides_saved`.

@@ -153,8 +153,8 @@ export function render(root, ctx, params) {
       h('div', { class: 'row wrap between' },
         h('div', null, h('span', { class: 'small muted', text: 'Selected country · since start' }), h('h2', { class: 'row' }, h('span', { class: 'mono cc', text: selected }), name)),
         h('div', { class: 'row wrap' }, blockCountry,
-          topAsn ? h('button', { class: 'btn', type: 'button', onclick: () => challengeAsn(topAsn) }, `Challenge AS${topAsn.asn}`) : null,
-          h('button', { class: 'btn', type: 'button', onclick: () => ctx.navigate('rules', { country: selected }) }, 'Create rule…'),
+          topAsn ? h('button', { class: 'btn', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => challengeAsn(topAsn) }, `Challenge AS${topAsn.asn}`) : null,
+          h('button', { class: 'btn', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => ctx.navigate('rules', { country: selected }) }, 'Create rule…'),
           h('button', { class: 'btn', type: 'button', onclick: () => ctx.navigate('reports', { q: '' , country: selected }) }, 'Events'))),
       h('dl', { class: 'kv' },
         h('dt', { text: 'Hostile requests' }), h('dd', { class: 'num', text: fmtInt(c.hits) }),
@@ -169,7 +169,7 @@ export function render(root, ctx, params) {
         h('tbody', null, c.top_asns.map((a) => h('tr', null,
           h('td', { class: 'path' }, h('span', { text: `AS${a.asn}${a.org ? ' · ' + a.org : ''}` })),
           h('td', { class: 'right num', text: fmtInt(a.count) }),
-          h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', text: 'Challenge ASN', 'aria-label': `Challenge AS${a.asn}`, onclick: () => challengeAsn(a) }))))))) : h('p', { class: 'empty', text: 'No network data (add asn_db to [geoip]).' }));
+          h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_rules' }, text: 'Challenge ASN', 'aria-label': `Challenge AS${a.asn}`, onclick: () => challengeAsn(a) }))))))) : h('p', { class: 'empty', text: 'No network data (add asn_db to [geoip]).' }));
   }
 
   async function challengeAsn(a) {

@@ -4,11 +4,14 @@ use crate::core::{Action, Category, Event, Finding, Location};
 use http_body_util::{BodyExt, Full};
 use hyper_util::client::legacy::Client;
 
-const TOKEN: &str = "test-admin-token-0123456789";
+pub(super) const TOKEN: &str = "test-admin-token-0123456789";
 
-type C = Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>;
+pub(super) type C = Client<hyper_util::client::legacy::connect::HttpConnector, Full<Bytes>>;
 
-async fn start(token: Option<&str>, tweak: impl FnOnce(&mut Config)) -> (Arc<AppState>, String, C) {
+pub(super) async fn start(
+    token: Option<&str>,
+    tweak: impl FnOnce(&mut Config),
+) -> (Arc<AppState>, String, C) {
     let mut cfg = Config::default();
     cfg.server.upstream = "http://127.0.0.1:1".into();
     cfg.audit.path = None;
@@ -25,19 +28,25 @@ async fn start(token: Option<&str>, tweak: impl FnOnce(&mut Config)) -> (Arc<App
     )
 }
 
-struct R {
-    status: u16,
-    headers: http::HeaderMap,
-    body: String,
+pub(super) struct R {
+    pub(super) status: u16,
+    pub(super) headers: http::HeaderMap,
+    pub(super) body: String,
 }
 
 impl R {
-    fn json(&self) -> Value {
+    pub(super) fn json(&self) -> Value {
         serde_json::from_str(&self.body).unwrap_or(Value::Null)
     }
 }
 
-async fn call(c: &C, method: &str, url: &str, headers: &[(&str, &str)], body: Option<&str>) -> R {
+pub(super) async fn call(
+    c: &C,
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> R {
     let mut b = Request::builder().method(method).uri(url);
     for (k, v) in headers {
         b = b.header(*k, *v);
@@ -57,7 +66,7 @@ async fn call(c: &C, method: &str, url: &str, headers: &[(&str, &str)], body: Op
     }
 }
 
-fn bearer() -> (&'static str, String) {
+pub(super) fn bearer() -> (&'static str, String) {
     ("authorization", format!("Bearer {TOKEN}"))
 }
 
@@ -271,14 +280,15 @@ async fn cookie_login_and_csrf() {
     // Admin actions are recorded.
     let acts = state.audit.admin_actions();
     assert!(acts.iter().any(|a| a["action"] == "mode"));
-    assert!(acts.iter().any(|a| a["action"] == "login"));
+    assert!(acts.iter().any(|a| a["action"] == "auth.login"));
+    assert!(acts.iter().any(|a| a["action"] == "auth.login_failed"));
 }
 
 #[tokio::test]
 async fn login_is_rate_limited() {
-    let (_s, base, c) = start(Some(TOKEN), |_| {}).await;
+    let (_s, base, c) = start(Some(TOKEN), |cfg| cfg.auth.max_failures_per_ip = 3).await;
     let form = [("content-type", "application/x-www-form-urlencoded")];
-    for _ in 0..LOGIN_MAX_FAILS {
+    for _ in 0..3 {
         assert_eq!(
             call(&c, "POST", &format!("{base}/login"), &form, Some("token=x"))
                 .await

@@ -67,5 +67,3 @@ lto = "fat"
 codegen-units = 1
 strip = true
 
-[dev-dependencies]
-rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "pem", "ring"] }

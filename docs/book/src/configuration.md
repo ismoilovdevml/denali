@@ -1,60 +1,87 @@
 # Configuration reference
 
 Denali reads one TOML file (`denali run -c FILE`, default `denali.toml`). Every key is optional
-except an upstream: set `server.upstream` or at least one `[[route]]`. Unknown keys are ignored, so
-check spelling with `denali check -c FILE`.
+except an upstream: set `server.upstream` or at least one `[[route]]`. Check a file with
+`denali check -c FILE`: it validates every section, including `[auth]` providers and `[cluster]`.
+`[auth]` and its providers reject unknown keys; the other sections ignore them.
 
-Defaults below are taken from the `Default` implementations in the source (`src/config.rs`,
-`src/rules.rs`, `src/detect/mod.rs`, `src/bot/mod.rs`, `src/audit/mod.rs`, `src/admin/mod.rs`,
-`src/geo.rs`, `src/cluster/mod.rs`). "unset" means the key is an optional value with no default.
+The tables below list **every key of every section** with the default from the source code; the
+meaning column is the field's documentation in the source (`src/config.rs`, `src/rules.rs`,
+`src/detect/mod.rs`, `src/bot/mod.rs`, `src/audit/mod.rs`, `src/audit/sink.rs`, `src/admin/mod.rs`,
+`src/auth/config.rs`, `src/geo.rs`, `src/cluster/mod.rs`). They are generated from the structs
+(see `config_reference_defaults` in `src/admin/tests_wire.rs`), so a key missing here does not exist.
+"unset" means an optional value with no default; "required" means the entry needs it.
 
-Changes apply on `SIGHUP` / `systemctl reload denali` / `POST /api/reload`, except where the
-**Reload** column says *restart*.
+**What a reload changes.** `SIGHUP`, `systemctl reload denali` or `POST /api/reload` re-read the file
+and swap: `[waf]`, `[access]`, `[[rule]]`, `[detect]`, `[bot]` (rate limits divided by the live
+node count when `cluster.rate_scale = "divide"`), `[geoip]`, `[[route]]` and `server.upstream`
+targets, `server.trusted_proxies`, `[tls]` certificate files (on `SIGHUP` only), and the `[auth]` providers and role maps (sessions are kept; sessions of a removed
+provider end). Everything else needs a **restart**: listener addresses and connection limits in
+`[server]`, `[admin]`, `[audit]` (log file, sinks, redaction, statistics), `[cluster]`, and the
+session limits in `[auth]`.
 
 Changes made in the web console (mode, bot and AI policy, console rules, console bans) are stored in
 the console state file and layered over this file at start-up and on every reload, see
-[`[admin]`](#admin).
+`admin.state_file`. With `[cluster]` they are replicated to every node.
 
 ## `[server]`
 
-| Key | Default | Reload | Meaning |
-|---|---|---|---|
-| `listen` | `"0.0.0.0:8080"` | restart | plain HTTP listener; remove the key's value only by setting `[tls]` instead |
-| `upstream` | `""` | yes | default upstream URL, e.g. `"http://127.0.0.1:3000"`; required unless `[[route]]` is set |
-| `max_body_bytes` | `16777216` (16 MiB) | yes | larger request bodies get `413` |
-| `inspect_body_bytes` | `524288` (512 KiB) | yes | bytes of the body handed to the detection engine |
-| `trusted_proxies` | `[]` | restart | CIDRs whose `X-Forwarded-For` / `X-Real-IP` are trusted, see [Behind other proxies](reverse-proxies.md) |
-| `upstream_timeout_secs` | `60` | yes | upstream response timeout |
-| `server_header` | `"denali"` | yes | `Server` header on pages Denali generates (block, challenge) |
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | `"0.0.0.0:8080"` | Plain HTTP listener. |
+| `upstream` | `""` | Default upstream, e.g. "http://127.0.0.1:3000", or a list for round-robin. `h2c://host:port` speaks HTTP/2 with prior knowledge (gRPC). |
+| `max_body_bytes` | `16777216` | Hard cap on request body size (bytes); larger requests get 413. |
+| `inspect_body_bytes` | `1048576` | Bytes of body handed to inspectors. The rest is streamed to the upstream uninspected. |
+| `inline_inspect_bytes` | `16384` | Bodies inspected beyond this size run on the blocking inspection pool. |
+| `inspect_workers` | `0` | Blocking inspection threads; 0 = one per CPU. |
+| `inspect_queue` | `256` | Large-body inspections allowed to wait for a worker before `inspect_overload` applies. |
+| `inspect_overload` | `"block"` | When the inspection pool and its queue are full: `"block"` (answer 503) or `"allow"` (forward without body inspection, logged with an `inspect-overload` finding). |
+| `uninspected_body` | `"block"` | Parseable body (JSON, form, XML, text) larger than `inspect_body_bytes`: `"block"`, `"log"` (forward, logged) or `"allow"`. |
+| `trusted_proxies` | `[]` | CIDRs whose X-Forwarded-For / X-Real-IP we trust for the client address. |
+| `upstream_timeout_secs` | `60` | Time to the upstream's response headers. |
+| `upstream_total_timeout_secs` | `0` | Whole upstream exchange including the response body; 0 = no limit (streams, downloads). |
+| `connect_timeout_secs` | `5` | Timeout for opening a connection to an upstream. |
+| `upstream_http2` | `false` | Speak HTTP/2 to http(s) upstreams (h2c prior knowledge for http://). |
+| `health_path` | unset | Active health check: GET this path on every upstream target. |
+| `health_interval_secs` | `10` | Seconds between active health checks (with `health_path`). |
+| `upstream_eject_secs` | `10` | Passive health: how long a failing target stays out of rotation. |
+| `upstream_eject_after_5xx` | `5` | Consecutive 5xx responses that eject a target; 0 = only connect errors eject. |
+| `server_header` | `"denali"` | Set the Server header on WAF-generated pages to this value. |
+| `body_timeout_secs` | `30` | Time allowed for the whole request body. |
+| `min_body_rate_bytes` | `1024` | Minimum average body upload rate (bytes/s) once the grace period has passed; 0 = off. |
+| `min_body_rate_grace_secs` | `5` | Seconds before `min_body_rate_bytes` is enforced. |
+| `header_timeout_secs` | `15` | Time allowed for an HTTP/1 client to send the request headers. |
+| `max_connections` | `10000` | Open client connections across all listeners; 0 = unlimited. |
+| `max_connections_per_ip` | `256` | Open client connections per IP (IPv6: per /64); trusted proxies are exempt. 0 = unlimited. |
+| `tcp_keepalive_secs` | `60` | TCP keepalive idle time for client connections; 0 = off. |
+| `shutdown_grace_secs` | `20` | On SIGTERM / Ctrl-C: time for in-flight requests and WebSockets to finish. |
+| `h2_max_concurrent_streams` | `256` | HTTP/2: concurrent streams per client connection. |
+| `h2_max_header_list_bytes` | `65536` | HTTP/2: largest header list a client may send. |
+| `h2_keepalive_timeout_secs` | `20` | HTTP/2: close a connection whose keepalive ping is not answered within this time. |
 
 ## `[tls]`
 
-Absent by default (no TLS listener). All three keys are required when the table is present.
-
-| Key | Default | Reload | Meaning |
-|---|---|---|---|
-| `listen` | unset | restart | e.g. `"0.0.0.0:8443"` |
-| `cert` | unset | restart | PEM certificate chain (leaf first) |
-| `key` | unset | restart | PEM private key (PKCS#8, PKCS#1 or SEC1) |
-
-See [TLS](tls.md).
+| Key | Default | Meaning |
+|---|---|---|
+| `listen` | required | e.g. `"0.0.0.0:8443"` |
+| `cert` | required | Either one PEM path (with `key`), or `[[tls.cert]]` entries selected by SNI: `hosts = ["a.example.com", "*.example.org"], cert = "...", key = "..."`. The entry without `hosts` is the default (else the first entry). |
+| `key` | unset | PEM private key (PKCS#8, PKCS#1 or SEC1) |
 
 ## `[[route]]`
 
-Host-based routing; the first match wins, otherwise `server.upstream`.
-
 | Key | Default | Meaning |
 |---|---|---|
-| `hosts` | required | exact host names or `"*.example.com"` wildcards; port ignored, case-insensitive |
-| `upstream` | required | upstream URL for these hosts |
+| `hosts` | required | Exact hosts or "*.example.com" wildcards. |
+| `upstream` | required | One URL or a list (round-robin with health checks). |
+| `upstream_http2` | unset | Overrides `server.upstream_http2` for this route. |
 
 ## `[waf]`
 
 | Key | Default | Meaning |
 |---|---|---|
 | `mode` | `"block"` | `"block"` or `"monitor"` (log what would be blocked or challenged, forward everything, no automatic bans) |
-| `block_threshold` | `5` | anomaly score at or above which a request is blocked (one critical finding scores 5) |
-| `log_threshold` | `1` | score at or above which an allowed request is logged |
+| `block_threshold` | `5` | Anomaly score at or above which a request is blocked. |
+| `log_threshold` | `4` | Score at or above which a request is logged (but allowed). Any finding other than a low-signal `bot-suspicion` notice is logged regardless of its score; a request whose only findings are such notices is logged only when their total reaches this threshold. Default 4: above the largest suspicion score (3), so plain HTTP-library traffic (okhttp, axios, Dart) is counted as allowed instead of flooding the audit log. |
 
 ## `[access]`
 
@@ -65,126 +92,250 @@ Host-based routing; the first match wins, otherwise `server.upstream`.
 
 ## `[[rule]]`
 
-Custom rules, evaluated in file order after the access lists, followed by rules created in the
-console. Every condition that is present must match.
-
 | Key | Default | Meaning |
 |---|---|---|
-| `id` | `""` | unique id, shown in events |
+| `id` | required | unique id, shown in events |
 | `description` | `""` | shown as the event message |
 | `action` | unset | `allow` (skip all other checks), `log`, `challenge` or `block`; unset = only add `score` |
-| `score` | `0` | added to the anomaly score on match |
-| `enabled` | unset (= on) | `false` disables the rule |
+| `score` | `0` | Added to the anomaly score when the rule matches. |
+| `enabled` | unset | `false` disables the rule |
 | `methods` | `[]` | HTTP methods |
 | `hosts` | `[]` | host names (`*.` wildcards) |
-| `paths` | `[]` | globs on the decoded path, `*` matches any run of characters |
+| `paths` | `[]` | Glob patterns on the normalised path; `*` matches any run of characters. |
+| `case_insensitive` | `false` | Match `paths` and `path_regex` ignoring ASCII case. |
 | `path_regex` | unset | regex on the decoded path |
 | `query_regex` | unset | regex on the raw query string |
 | `user_agent_regex` | unset | regex on `User-Agent` |
-| `headers` | `{}` | header name to regex on its value; a missing header does not match |
+| `headers` | `{}` | Header name -> regex on its value. A missing header does not match. |
 | `ips` | `[]` | client CIDRs |
 | `not_ips` | `[]` | rule matches only when the client is *not* in these CIDRs |
 | `ja4` | `[]` | JA4 TLS fingerprints (TLS listener only) |
-| `countries` | `[]` | ISO country codes; needs `[geoip] country_db`; unknown country never matches |
-| `asns` | `[]` | autonomous system numbers; needs `[geoip] asn_db` |
+| `countries` | `[]` | ISO country codes (needs [geoip]); unknown country never matches. |
+| `asns` | `[]` | Autonomous system numbers (needs [geoip] asn_db). |
 
 ## `[detect]`
 
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `true` | detection engine on/off |
-| `paranoia` | `1` | `1` (fewest false positives) to `4` (most aggressive); rules above the level are off |
-| `disabled_rules` | `[]` | rule ids to switch off, e.g. `["sqli-012"]` (ids are in each event and in the console's Rules page) |
-| `llm_paths` | `[]` | path prefixes that front an LLM; prompt-injection checks run only there |
-| `max_findings` | `32` | upper bound on findings per request |
+| `paranoia` | `1` | 1 (fewest false positives) .. 4 (most aggressive). |
+| `disabled_rules` | `[]` | Rule ids to switch off. |
+| `llm_paths` | `[]` | Path prefixes that front an LLM; prompt-injection checks run only there. |
+| `max_findings` | `32` | Upper bound on findings returned per request. |
 
 ## `[bot]`
 
 | Key | Default | Meaning |
 |---|---|---|
 | `enabled` | `true` | all bot defence on/off |
-| `max_tracked_ips` | `100000` | bound on tracked clients (memory under spoofed-source floods) |
-| `ipv6_prefix` | `64` | IPv6 clients are tracked per prefix of this length |
+| `max_tracked_ips` | `100000` | Upper bound on tracked clients (memory bound under spoofed-source floods). Split over 64 shards, so the effective cap is rounded down to a multiple of 64. |
+| `ipv6_prefix` | `64` | IPv6 clients are tracked and banned per prefix of this length (one /64 is usually one subscriber). |
+| `overflow` | `"shared"` | When the client table is full of active clients: `shared` (fail closed: unknown clients share one strict bucket, `overflow_rps`/`overflow_burst`) or `evict` (fail open: drop the least recently seen of a sample, losing its history). |
+| `overflow_rps` | `100.0` | Rate of the shared bucket used with `overflow = "shared"` when the client table is full. |
+| `overflow_burst` | `200.0` | Burst of that shared bucket. |
+| `max_bans` | `200000` | Upper bound on the ban list; the bans that expire first are dropped beyond it. |
+| `state_dir` | `""` | Where bans and the generated challenge secret are kept. Empty = the audit log's directory (no persistence when the audit log is off). |
+| `auto_ban` | `true` | Master switch for automatic bans (traps, scanner behaviour, rate-limit repeat offenders). |
+| `trusted_networks` | `[]` | CIDRs never banned automatically (still rate limited and blocked per request). |
 | `rate_limit_enabled` | `true` | per-client token bucket |
 | `rate_rps` | `50.0` | sustained requests per second per client |
 | `rate_burst` | `200.0` | bucket size |
-| `path_limits` | see below | stricter limits per path, `[[bot.path_limits]]` |
-| `rate_ban_after` | `300` | ban after this many consecutive rate-limited requests (`0` = never ban, answer 429 only) |
-| `rate_ban_secs` | `600` | length of that ban |
+| `path_limits` | see `[[bot.path_limits]]` | stricter limits per path, `[[bot.path_limits]]` |
+| `rate_ban_after` | `300` | Ban after this many consecutive rate-limited requests (0 = never). |
+| `rate_ban_secs` | `300` | length of that ban |
 | `ai_default_action` | `"log"` | `allow`, `log`, `challenge` or `block` for known AI crawlers |
-| `ai_crawlers` | `{}` | per-crawler action by name from the built-in table (case-insensitive), `[bot.ai_crawlers]` |
-| `ai_extra_agents` | `[]` | extra User-Agent tokens treated as AI crawlers |
+| `ai_crawlers` | `{}` | Per-crawler override, by name from the built-in table (case-insensitive), e.g. `GPTBot = "block"`. |
+| `ai_extra_agents` | `[]` | Extra UA tokens to treat as AI crawlers. |
+| `web_bot_auth` | `true` | Web Bot Auth: verify `Signature` / `Signature-Input` / `Signature-Agent` (RFC 9421, draft-ietf-webbotauth-httpsig-protocol) for the agents listed in `verified_agents`. |
+| `verified_agents` | `{}` | Signature-Agent URL (e.g. `"https://chatgpt.com"`) -> action, applied only when the request signature verifies against that URL's key directory. Only these directories are fetched. |
 | `heuristics_enabled` | `true` | automation heuristics (headless browsers, HTTP libraries, header and TLS mismatches) |
-| `challenge_threshold` | `6` | challenge at this suspicion score (`0` = never) |
-| `block_threshold` | `0` | block at this suspicion score (`0` = never) |
-| `allow_agents` | `[]` | User-Agent substrings exempt from heuristics (your monitoring, your own clients) |
-| `ja4_tools` | `{}` | extra JA4 fingerprints (full JA4 or the 12-character cipher hash) of non-browser clients, value = label |
-| `block_scanner_agents` | `true` | self-declared attack tools (sqlmap, nikto, nuclei, ...) get a critical finding |
+| `challenge_threshold` | `6` | Challenge when the suspicion score reaches this (0 = never). |
+| `block_threshold` | `0` | Block when the suspicion score reaches this (0 = never). |
+| `allow_agents` | `[]` | UA substrings exempt from heuristics (monitoring, own clients). |
+| `ja4_tools` | `{}` | Extra JA4 fingerprints (full JA4 or the 12-char cipher hash) of non-browser TLS clients -> label. |
+| `ja4_db` | `""` | Extra JA4 table in the FoxIO `ja4plus-mapping.csv` format (header row naming an `ja4` column plus `Application`/`Library`/`Device`), merged over the built-in table. |
+| `block_scanner_agents` | `true` | Self-declared attack tools (sqlmap, nikto, nuclei, ...) get a critical finding. |
 | `challenge_enabled` | `true` | proof-of-work challenge page |
-| `challenge_difficulty` | `16` | leading zero bits required (about 65k hashes) |
-| `challenge_secret` | `""` | HMAC key for challenge tokens and pass cookies; empty = random per process. **Set it when more than one instance serves traffic** (required with `[cluster]`) |
+| `challenge_difficulty` | `18` | Leading zero bits for an ordinary challenge. |
+| `adaptive_difficulty` | `true` | Raise the difficulty by 2 bits under attack (`challenge_all`) and by 2 more for clients whose suspicion is high, up to `challenge_difficulty_max`. |
+| `challenge_difficulty_max` | `22` | Upper bound for `adaptive_difficulty` (leading zero bits). |
+| `challenge_secret` | `""` | HMAC secret for tokens and pass cookies; empty = generated once and kept in `state_dir`. Every instance of a cluster needs the same value. |
 | `challenge_ttl_secs` | `300` | time to solve a challenge |
 | `pass_ttl_secs` | `86400` | lifetime of the pass cookie |
 | `pass_ipv4_prefix` | `24` | a pass is valid within this IPv4 prefix of the solver |
 | `pass_ipv6_prefix` | `64` | same for IPv6 |
-| `challenge_all` | `false` | "under attack" mode: challenge every challengeable request without a pass |
+| `pass_bind_ja4` | `false` | Also bind the pass cookie to the client's JA4 TLS fingerprint (when Denali terminates TLS). |
+| `challenge_all` | `false` | "Under attack" mode: challenge every challengeable request without a pass. |
+| `non_browser_under_attack` | `"block"` | Under attack, requests that cannot run the challenge (non-GET, no `text/html` in Accept). |
+| `challenge_non_html` | `"block"` | AI crawlers whose policy is `challenge`, on requests that cannot run the challenge. |
 | `challenge_paths` | `[]` | globs always challenged |
-| `exempt_paths` | `["/api/*", "/.well-known/*", "/robots.txt", "/favicon.ico", "/sitemap*.xml"]` | never challenged (still scored and logged) |
-| `challenge_any_request` | `false` | also challenge requests that cannot run JavaScript (non-GET, no `text/html` in `Accept`) |
+| `exempt_paths` | `["/api/*", "/.well-known/*", "/robots.txt", "/favicon.ico", "/sitemap*.xml"]` | Never challenged (score/log only). |
+| `challenge_any_request` | `false` | Also challenge requests that cannot run JS (non-GET, no text/html in Accept). Off by default. |
 | `verify_rps` | `0.5` | rate limit on challenge answers per client |
 | `verify_burst` | `10.0` | bucket size for challenge answers |
 | `trap_enabled` | `true` | trap paths (`/.env`, `/.git/*`, backups, ...) block and ban |
 | `trap_paths_add` | `[]` | extra trap globs |
 | `trap_paths_remove` | `[]` | built-in trap globs to drop |
-| `trap_ban_secs` | `3600` | ban length after a trap hit |
+| `trap_ban_secs` | `600` | ban length after a trap hit |
 | `scanner_enabled` | `true` | ban clients that produce many 401/403/404 on many distinct paths |
 | `scanner_window_secs` | `60` | observation window |
 | `scanner_min_errors` | `25` | errors in the window |
 | `scanner_min_paths` | `15` | distinct paths in the window |
-| `scanner_ban_secs` | `3600` | ban length |
+| `scanner_ban_secs` | `600` | ban length |
+| `scanner_statuses` | `[403, 404]` | Response statuses that count as scanner errors (401 deliberately excluded, see above). |
 
-`[[bot.path_limits]]` entries (`path` glob, case-insensitive; `rps`; `burst`; `methods`, empty =
-all). Default list, each `rps = 0.2`, `burst = 10.0`, all methods: `/login*`, `/signin*`,
-`/api/auth*`, `/api/login*`, `/wp-login.php*`, `/xmlrpc.php*`. Setting `path_limits` in the file
-replaces the whole default list. Defaults of a single entry: `rps = 0.2`, `burst = 10.0`,
-`methods = []`.
+## `[[bot.path_limits]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `path` | unset | Path glob the limit applies to, e.g. `"/login*"`. |
+| `rps` | `0.2` | Sustained requests per second per client on this path. |
+| `burst` | `10.0` | Burst size per client on this path. |
+| `methods` | `[]` | Only these methods count (empty = all). |
 
 ## `[audit]`
 
-| Key | Default | Reload | Meaning |
-|---|---|---|---|
-| `path` | `"denali-audit.jsonl"` (relative to the working directory) | restart | JSONL audit file; set to `""` to disable the on-disk log |
-| `log_allowed` | `false` | restart | also write allowed requests |
-| `ring_size` | `5000` | restart | events kept in memory for the console |
-| `hmac_key` | unset | restart | HMAC-SHA256 key for the chain (at least 16 bytes) |
-| `hmac_key_file` | unset | restart | file holding the key (trailing whitespace trimmed); preferred over `hmac_key` |
-| `max_file_mb` | `100` | restart | rotate the active file beyond this size (`0` = never) |
-| `max_files` | `10` | restart | rotated files kept (`audit.jsonl.1` is the newest) |
-| `fsync` | `false` | restart | fsync after every write batch |
-| `stdout_json` | `false` | restart | also print each record as one JSON line on stdout |
-| `queue_size` | `65536` | restart | writer queue; records beyond it are dropped and counted |
-| `anchor_interval_secs` | `60` | restart | seconds between chain-head log lines (`0` = off) |
-| `top_capacity` | `2048` | restart | distinct keys per top-N table in the console statistics |
+| Key | Default | Meaning |
+|---|---|---|
+| `path` | `"denali-audit.jsonl"` | JSONL file; None disables the on-disk log. |
+| `log_allowed` | `false` | Also write allowed requests (verbose). |
+| `ring_size` | `5000` | Events kept in memory for the dashboard. |
+| `hmac_key` | unset | HMAC-SHA256 key for the hash chain (>= 16 bytes). Without a key the chain uses plain SHA-256, which only detects partial edits, not a full rewrite by someone with write access. |
+| `hmac_key_file` | unset | File holding the HMAC key (trailing whitespace trimmed). Preferred over `hmac_key`. |
+| `max_file_mb` | `100` | Rotate the active file when it would grow past this size. 0 = never rotate. |
+| `max_files` | `10` | Rotated files kept (`audit.jsonl.1` is the newest). |
+| `fsync` | `false` | fsync after every write batch (durability over throughput). |
+| `stdout_json` | `false` | Also print every logged record as one JSON line on stdout (Docker / Loki shipping). |
+| `queue_size` | `65536` | Writer queue capacity; records beyond it are dropped and counted. |
+| `anchor_interval_secs` | `60` | Seconds between chain-head log lines (anchor these externally). 0 = off. |
+| `top_capacity` | `2048` | Max distinct keys tracked per top-N table (IPs, paths, rules, user agents, JA4). |
+| `redact` | `true` | Replace credentials in queries and finding evidence before events are kept anywhere (ring, live feed, disk, sinks, exports). See [`redact`]. |
+| `redact_params` | `[]` | Extra parameter / header / cookie names to redact, on top of [`redact::DEFAULT_PARAMS`]. |
+| `stats_path` | unset | Statistics snapshot file. Default: `denali-stats.json` next to the audit log; none without one. |
+| `stats_snapshot_secs` | `60` | Seconds between statistics snapshots. 0 = do not persist statistics. |
+| `sink` | see `[[audit.sink]]` | SIEM streaming sinks (`[[audit.sink]]`). |
 
-Without a key the chain is plain SHA-256, which detects edits of single records but not a full
-rewrite by someone with write access. See [Audit log verification](audit.md).
+## `[[audit.sink]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `type` | `"webhook"` | `"webhook"`, `"loki"`, `"splunk_hec"` or `"syslog"`. |
+| `name` | unset | Label in the console and metrics. Default: `<type>-<n>`. |
+| `url` | unset | webhook / loki / splunk_hec: full URL (http or https). Loki: the push endpoint (`…/loki/api/v1/push`); Splunk: the HEC event endpoint (`…/services/collector/event`). |
+| `address` | unset | syslog: `host:port`. |
+| `protocol` | `"udp"` | syslog: `"udp"`, `"tcp"` (RFC 6587 octet counting) or `"tls"`. |
+| `format` | `"json"` | syslog message: `"json"` or `"cef"` (ArcSight CEF:0). |
+| `events` | `"logged"` | `"logged"`: the records the disk log gets (non-allowed and monitored; all with `log_allowed`); `"all"`: every inspected request. |
+| `include_admin` | `true` | Also forward administrative actions (logins, bans, rule changes). |
+| `queue_size` | `10000` | Bounded queue per sink; records beyond it are dropped and counted (the request path never waits). |
+| `batch_size` | `500` | Records per delivery. |
+| `flush_ms` | `1000` | Deliver a partial batch after this long. |
+| `timeout_secs` | `10` | Timeout for one delivery. |
+| `max_retries` | `5` | Retries of a failed batch before it is counted as failed (HTTP 4xx other than 408/429 is not retried). |
+| `backoff_ms` | `500` | First retry delay; doubles each retry, with jitter. |
+| `max_backoff_ms` | `30000` | Longest retry delay. |
+| `headers` | `{}` | Extra HTTP headers (e.g. `Authorization` for a proxy in front of Loki). |
+| `hmac_secret` | unset | webhook: HMAC-SHA256 key; the body signature goes in `signature_header` as `sha256=<hex>`. |
+| `hmac_secret_file` | unset | File holding `hmac_secret`; preferred. |
+| `signature_header` | `"X-Denali-Signature"` | webhook: header carrying `sha256=<hex HMAC-SHA256 of the body>`. |
+| `token` | unset | splunk_hec: HEC token (`Authorization: Splunk <token>`). |
+| `token_file` | unset | File holding the Splunk HEC token; preferred. |
+| `index` | unset | splunk_hec: index for the events (else the token default). |
+| `sourcetype` | unset | splunk_hec: sourcetype; default `denali:event` / `denali:admin`. |
+| `tenant` | unset | loki: tenant (`X-Scope-OrgID`). |
+| `ca_file` | unset | PEM file with extra CA certificates (https URLs and syslog over TLS). |
+| `server_name` | unset | TLS server name when it differs from the host in `address` / `url`. |
+| `facility` | `16` | syslog facility (16 = local0). |
+| `app_name` | `"denali"` | syslog APP-NAME field. |
+| `hostname` | unset | syslog HOSTNAME field. Default: the machine's host name. |
+| `max_message_bytes` | `8192` | Longest syslog message; longer ones are cut (UDP datagrams in particular). |
 
 ## `[admin]`
 
-| Key | Default | Reload | Meaning |
-|---|---|---|---|
-| `enabled` | `true` | restart | admin listener (console, API, `/metrics`, `/healthz`) |
-| `listen` | `"127.0.0.1:9090"` | restart | a non-loopback address requires a token; Denali refuses to start otherwise |
-| `token` | unset | restart | bearer token for the API and console login |
-| `token_file` | unset | restart | file holding the token; preferred over `token` |
-| `metrics_public` | `false` | restart | serve `/metrics` without auth |
-| `session_ttl_secs` | `43200` | restart | console session lifetime |
-| `max_sse_clients` | `32` | restart | concurrent live-event streams |
-| `state_file` | unset | restart | console state (JSON). Unset: `denali-console.json` next to `audit.path`, else next to the config file |
-| `edge_lat`, `edge_lon` | unset | restart | location of this edge for the attack map |
-| `edge_name` | unset | restart | label of the edge marker |
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | admin listener (console, API, `/metrics`, `/healthz`) |
+| `listen` | `"127.0.0.1:9090"` | a non-loopback address requires a token; Denali refuses to start otherwise |
+| `token` | unset | Bearer token for the API and dashboard login. Required when listen is not loopback. |
+| `token_file` | unset | File holding the token (trailing whitespace trimmed). Preferred over `token`. |
+| `metrics_public` | `false` | Serve /metrics without auth (for a Prometheus scraper on a trusted network). |
+| `session_ttl_secs` | `43200` | Not used any more: console sessions follow `auth.session_ttl_secs` / `auth.session_idle_secs`. Kept so existing files still parse. |
+| `max_sse_clients` | `32` | Concurrent live-event (SSE) streams. |
+| `state_file` | unset | JSON file for changes made in the console (bans, AI policy, rules, under-attack mode). Default: `denali-console.json` next to the audit log (or the config file). |
+| `edge_lat` | unset | Location of this edge, for the arcs on the attack map (decimal degrees). |
+| `edge_lon` | unset | Longitude of this edge (with `edge_lat`). |
+| `edge_name` | unset | Label for the edge marker, e.g. "fra-edge-01". |
 
-`/healthz` answers `200 ok` without authentication; use it for health checks.
+## `[auth]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `public_url` | unset | Base URL of the admin console as browsers reach it, e.g. `https://waf-admin.example.com`. Needed for OIDC (the redirect URI is `{public_url}/auth/oidc/{id}/callback`). |
+| `session_ttl_secs` | `28800` | Absolute session lifetime. |
+| `session_idle_secs` | `3600` | Sign out after this long without a request. |
+| `max_sessions` | `1000` | Upper bound on live sessions (all users). |
+| `max_sessions_per_user` | `10` | Per user; the oldest session of that user is dropped when exceeded. |
+| `break_glass` | `true` | Keep the `admin.token` login as a break-glass `admin` account. |
+| `max_failures_per_ip` | `10` | Failed password logins per client IP before a lockout window. |
+| `max_failures_per_user` | `5` | Failed password logins per username (any IP) before a lockout window. |
+| `lockout_secs` | `300` | Lockout window. |
+| `oidc` | see `[[auth.oidc]]` | OpenID Connect providers, see below. |
+| `ldap` | see `[[auth.ldap]]` | LDAP / FreeIPA / Active Directory providers, see below. |
+
+## `[[auth.oidc]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `id` | required | Short id used in URLs: `/auth/oidc/{id}/login`. Letters, digits, `-`, `_`. |
+| `name` | unset | Button label on the login screen. |
+| `issuer` | required | Issuer URL exactly as the IdP puts it in `iss` (discovery is `{issuer}/.well-known/openid-configuration`). |
+| `client_id` | required | Client id registered at the IdP. |
+| `client_secret_file` | unset | File holding the client secret (readable only by denali); preferred over `client_secret`. |
+| `scopes` | `["openid", "profile", "email"]` | Default `["openid", "profile", "email"]`; `openid` is always added. |
+| `groups_claim` | `"groups"` | Claim holding the user's groups. Dotted paths reach nested claims (`realm_access.roles`). |
+| `username_claim` | `"preferred_username"` | Claim used as the display username (falls back to `email`, then `sub`). |
+| `allowed_email_domains` | `[]` | If non-empty, only these email domains may sign in. |
+| `require_verified_email` | `true` | Require `email_verified = true` for the email used by `allowed_email_domains` and `role_map.email`. Default true. |
+| `redirect_uri` | unset | Override the redirect URI (default `{public_url}/auth/oidc/{id}/callback`). |
+| `ca_file` | unset | PEM CA bundle to trust instead of the public web roots (internal IdPs). |
+| `algorithms` | `["RS256", "ES256", "EdDSA"]` | Signature algorithms accepted on ID tokens; subset of RS256, ES256, EdDSA. |
+| `default_role` | unset | Role for users that match no `role_map` entry. Unset = refuse them. |
+| `role_map` | see `role_map` | Group or email to role, see `role_map`. |
+| `timeout_secs` | `10` | HTTP timeout for discovery, JWKS and token calls. |
+
+## `[[auth.ldap]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `id` | required | Short id (`corp-ad`), used by the login form to pick the directory. |
+| `name` | unset | Label on the login form; default the id. |
+| `preset` | unset | `"freeipa"`, `"active_directory"` or `"openldap"`: defaults for the user filter, base DNs and group lookup. |
+| `urls` | required | Servers tried in order: `ldaps://dc1.example.com`, `ldap://ipa1.example.com` (StartTLS). |
+| `starttls` | `true` | Use StartTLS on `ldap://` URLs. Default true. Plain LDAP is refused except to loopback. |
+| `ca_file` | unset | PEM CA bundle to trust instead of the public web roots (FreeIPA CA, AD CS root). |
+| `base_dn` | required | Directory base, e.g. `"dc=example,dc=com"`; `{base_dn}` in other keys is replaced by it. |
+| `user_base_dn` | unset | Where users live (default: preset, else `base_dn`). `{base_dn}` is substituted. |
+| `bind_dn` | unset | Service account used to find the user's DN. Unset = anonymous search. |
+| `bind_password_file` | unset | File holding the service account password; preferred over `bind_password`. |
+| `user_filter` | unset | Filter with `{username}` (escaped per RFC 4515). Default from the preset. |
+| `group_mode` | unset | `"member_of"` (read `group_attr`), `"ad_recursive"` (AD nested groups) or `"group_search"` (search with `group_filter`). |
+| `group_attr` | unset | Attribute for `member_of` mode. Default `memberOf`. |
+| `group_base_dn` | unset | Base for group searches (default `base_dn`). `{base_dn}` is substituted. |
+| `group_filter` | unset | Filter for `group_search` mode. Default `(&(objectClass=groupOfNames)(member={dn}))`. |
+| `display_name_attr` | unset | Attributes for the display name and email. |
+| `email_attr` | unset | Attribute with the email address. |
+| `connect_timeout_secs` | `5` | Timeout for connecting to one server (then the next URL is tried). |
+| `timeout_secs` | `10` | Per-operation timeout (bind, search). |
+| `default_role` | unset | Role when no `role_map` entry matches; unset = refuse the sign-in. |
+| `role_map` | see `role_map` | Group to role, see `role_map`. |
+
+## `[[auth.oidc.role_map]] / [[auth.ldap.role_map]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `group` | unset | Group name, group path (`/waf-admins`), group DN (`cn=waf-admins,ou=groups,...`) or object ID (Entra). Case-insensitive. |
+| `email` | unset | Exact email address (for IdPs without groups, e.g. Google). Case-insensitive. |
+| `role` | required | `"viewer"`, `"operator"` or `"admin"`; the highest matching entry wins. |
 
 ## `[geoip]`
 
@@ -193,35 +344,32 @@ rewrite by someone with write access. See [Audit log verification](audit.md).
 | `country_db` | unset | MaxMind-format (`.mmdb`) country database |
 | `asn_db` | unset | MaxMind-format ASN database |
 
-See [GeoIP](geoip.md).
-
 ## `[cluster]`
-
-Off unless `peers` or `peers_dns` is set. All keys need a restart. See [Cluster](cluster.md).
 
 | Key | Default | Meaning |
 |---|---|---|
-| `node_name` | `""` (= host name) | unique name of this node |
-| `peers` | `[]` | base URLs of the other nodes' cluster endpoint, e.g. `"https://10.0.0.2:9444"`; listing this node too is allowed |
-| `peers_dns` | unset | `"host:port"` resolved every sync round; each address becomes a peer |
-| `peers_dns_scheme` | `"https"` | scheme for `peers_dns` peers |
-| `token_file` | unset | file with the shared cluster token (16+ characters, same on all nodes) |
-| `token` | unset | the token inline (prefer `token_file`) |
-| `listen` | unset | own listener for cluster traffic; unset = only on the admin listener |
-| `tls_cert`, `tls_key` | unset | server certificate on `listen` and client certificate towards peers |
-| `tls_ca` | unset | CA for peer certificates; unset = public web roots |
-| `tls_server_name` | unset | name to verify in peer certificates instead of the URL host |
-| `require_client_cert` | `false` | mutual TLS on `listen` |
-| `insecure_skip_verify` | `false` | do not verify peer certificates (testing only) |
-| `sync_interval_secs` | `5.0` | anti-entropy and heartbeat period |
-| `peer_timeout_secs` | `15.0` | a peer is live while its last sync is younger than this (at least 2 x interval) |
+| `node_name` | `""` | Unique name of this node. Empty = the host name (the pod name in Kubernetes). |
+| `peers` | `[]` | Base URLs of the other nodes' cluster endpoint, e.g. "https://10.0.0.2:9444". Listing this node too is fine (it recognises itself). Empty peers and no `peers_dns` = cluster off. |
+| `peers_dns` | unset | "host:port" resolved every sync round; every address becomes a peer (Kubernetes headless Service). |
+| `peers_dns_scheme` | `"https"` | Scheme for peers found through `peers_dns`. |
+| `token_file` | unset | File holding the shared cluster token (16+ characters, same on every node). |
+| `token` | unset | The token inline (prefer `token_file`). |
+| `listen` | unset | Own listener for cluster traffic, e.g. "0.0.0.0:9444". Unset = the endpoints are only served on the admin listener. |
+| `tls_cert` | unset | Certificate and key: server identity on `listen`, client identity towards peers. |
+| `tls_key` | unset | PEM key for `tls_cert`. |
+| `tls_ca` | unset | CA that signs peer certificates. Unset = public web roots. |
+| `tls_server_name` | unset | Name to verify in peer certificates instead of the host in the peer URL. |
+| `require_client_cert` | `false` | On `listen`, accept only peers presenting a certificate signed by `tls_ca` (mTLS). |
+| `insecure_skip_verify` | `false` | Do not verify peer certificates (the token still authenticates). Testing only. |
+| `sync_interval_secs` | `5.0` | Anti-entropy and heartbeat period. |
+| `peer_timeout_secs` | `15.0` | A peer is counted live while its last successful sync is younger than this. |
 | `request_timeout_secs` | `5.0` | per request to a peer |
-| `queue_size` | `10000` | bound of the outgoing queue and of each peer's outbox |
-| `batch_size` | `500` | changes per push |
-| `tombstone_ttl_secs` | `604800` (7 days) | how long deletes are remembered |
-| `max_clock_skew_secs` | `60` | changes stamped further in the future are rejected |
-| `state_file` | unset | replicated state; default `denali-cluster.json` next to the console state file |
-| `rate_scale` | `"none"` | `"none"` or `"divide"` (each node enforces limit / live nodes) |
+| `queue_size` | `10000` | Bound on queued changes (outgoing queue and each peer's outbox). |
+| `batch_size` | `500` | Changes per push request. |
+| `tombstone_ttl_secs` | `604800` | How long deletes are remembered. A node partitioned for longer can bring a deleted item back. |
+| `max_clock_skew_secs` | `60` | Changes stamped further than this in the future are rejected. |
+| `state_file` | unset | Replicated state. Default: `denali-cluster.json` next to the console state file. |
+| `rate_scale` | `"none"` | "none" or "divide" (each node enforces limit / live nodes). See `rate`. |
 
 ## Environment variables
 

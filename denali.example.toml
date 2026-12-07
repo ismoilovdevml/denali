@@ -5,14 +5,33 @@
 listen = "0.0.0.0:8080"                 # plain HTTP listener
 upstream = "http://127.0.0.1:3000"      # required (or use [[route]])
 max_body_bytes = 16777216               # larger bodies get 413
-inspect_body_bytes = 524288             # bytes of body the engine inspects (cost is linear)
+inspect_body_bytes = 1048576            # bytes of body the engine inspects; the rest streams through uninspected
+uninspected_body = "block"              # parseable body (JSON, form, XML) larger than that: block | log | allow
 trusted_proxies = []                    # CIDRs whose X-Forwarded-For is trusted, e.g. ["10.0.0.0/8"]
-upstream_timeout_secs = 60
+upstream_timeout_secs = 60              # time to the upstream's response headers
+# upstream = ["http://10.0.0.5:3000", "http://10.0.0.6:3000"]   # several targets: round-robin + health checks
+# health_path = "/healthz"              # active health check on every upstream target
+# upstream_http2 = false                # HTTP/2 to the upstream; "h2c://host:port" for gRPC without TLS
+# connect_timeout_secs = 5
+# upstream_total_timeout_secs = 0       # whole exchange incl. body; 0 = no limit (streams, downloads)
+# body_timeout_secs = 30                # slow-body (slowloris) protection ...
+# min_body_rate_bytes = 1024            # ... and minimum upload rate after a 5 s grace
+# header_timeout_secs = 15
+# max_connections = 10000               # all listeners; 0 = unlimited
+# max_connections_per_ip = 256          # IPv6 per /64; trusted proxies exempt
+# inspect_workers = 0                   # large-body inspection threads; 0 = one per CPU
+# inspect_overload = "block"            # inspection pool full: "block" (503) or "allow" (uninspected, logged)
+# shutdown_grace_secs = 20              # SIGTERM: time for in-flight requests to finish
 
 # [tls]
 # listen = "0.0.0.0:8443"
 # cert = "/etc/denali/fullchain.pem"
 # key = "/etc/denali/privkey.pem"
+# Several certificates chosen by SNI instead of cert/key (files re-read on SIGHUP):
+# [[tls.cert]]
+# hosts = ["shop.example.com"]
+# cert = "/etc/denali/shop.pem"
+# key = "/etc/denali/shop.key"
 
 # Host-based routing; the first match wins, otherwise server.upstream.
 # [[route]]
@@ -22,7 +41,8 @@ upstream_timeout_secs = 60
 [waf]
 mode = "block"                          # "block" or "monitor" (log only)
 block_threshold = 5                     # anomaly score that blocks (one critical finding = 5)
-log_threshold = 1
+log_threshold = 4                       # requests whose only signal is a low bot suspicion (max 3) are
+                                        # counted, not logged; any other finding is always logged
 
 [access]
 allow = []                              # CIDRs that skip every check
@@ -83,6 +103,30 @@ hmac_key_file = "/etc/denali/audit.key" # >= 16 bytes; without it the chain is p
 max_file_mb = 100
 max_files = 10
 stdout_json = false                     # also print events to stdout (Docker / Loki)
+redact = true                           # replace tokens, keys, passwords, sessions, JWTs in queries/evidence
+# redact_params = ["x-tenant-key"]      # extra parameter / header / cookie names to redact
+# stats_path = "/var/lib/denali/denali-stats.json"   # default: next to the audit log
+stats_snapshot_secs = 60                # console statistics survive restarts; 0 = keep them in memory only
+
+# SIEM streaming: bounded queue per sink, batched, retried with backoff; never slows requests.
+# [[audit.sink]]
+# type = "webhook"                      # JSON array per batch
+# url = "https://siem.example.com/denali"
+# hmac_secret_file = "/etc/denali/webhook.secret"   # X-Denali-Signature: sha256=<hex HMAC of the body>
+# [[audit.sink]]
+# type = "loki"                         # streams labelled action, category, host
+# url = "http://loki:3100/loki/api/v1/push"
+# tenant = "waf"
+# [[audit.sink]]
+# type = "splunk_hec"
+# url = "https://splunk.example.com:8088/services/collector/event"
+# token_file = "/etc/denali/splunk-hec.token"
+# [[audit.sink]]
+# type = "syslog"                       # RFC 5424
+# address = "siem.example.com:6514"
+# protocol = "tls"                      # udp | tcp | tls
+# format = "cef"                        # json | cef
+# events = "logged"                     # logged (like the disk log) | all
 
 [geoip]                                 # optional: country/ASN for the map, analytics and country rules
 # country_db = "/var/lib/denali/geoip/dbip-country-lite.mmdb"   # scripts/geoip-update.sh downloads
@@ -90,7 +134,8 @@ stdout_json = false                     # also print events to stdout (Docker / 
 
 [admin]
 listen = "127.0.0.1:9090"               # dashboard, API and /metrics
-token_file = "/etc/denali/admin.token"  # required when listen is not loopback
+token_file = "/etc/denali/admin.token"  # break-glass admin login (and Authorization: Bearer for scripts);
+                                        # a non-loopback listen needs it or an [auth] provider
 metrics_public = false
 # Changes made in the web console (bans, AI policy, rules, under-attack mode) are saved here and
 # layered over this file at startup and on reload. Default: denali-console.json next to the audit log.
@@ -99,6 +144,53 @@ metrics_public = false
 # edge_lat = 50.11
 # edge_lon = 8.68
 # edge_name = "fra-edge-01"
+
+# Console sign-in for people: OIDC single sign-on and LDAP directories, roles from groups (docs/sso.md).
+# Roles: viewer (read), operator (bans, policy, rules, mode, exports), admin (config, reload, identity).
+# [auth]
+# public_url = "https://waf-admin.example.com"   # how browsers reach the console (OIDC callback base)
+# session_ttl_secs = 28800
+# session_idle_secs = 3600
+# break_glass = true                    # keep admin.token as an emergency admin login
+#
+# [[auth.oidc]]
+# id = "keycloak"                       # callback: {public_url}/auth/oidc/keycloak/callback
+# name = "Company SSO"
+# issuer = "https://sso.example.com/realms/ops"
+# client_id = "denali"
+# client_secret_file = "/etc/denali/oidc-keycloak.secret"
+# groups_claim = "groups"
+# [[auth.oidc.role_map]]
+# group = "waf-admins"
+# role = "admin"
+# [[auth.oidc.role_map]]
+# group = "waf-operators"
+# role = "operator"
+#
+# [[auth.ldap]]
+# id = "corp"
+# name = "Corporate directory"
+# preset = "freeipa"                    # freeipa | active_directory | openldap
+# urls = ["ldaps://ipa1.example.com", "ldaps://ipa2.example.com"]
+# base_dn = "dc=example,dc=com"
+# bind_dn = "uid=denali,cn=sysaccounts,cn=etc,dc=example,dc=com"
+# bind_password_file = "/etc/denali/ldap-bind.secret"
+# [[auth.ldap.role_map]]
+# group = "waf-admins"
+# role = "admin"
+
+# Several nodes behind one load balancer: bans and console changes replicate (docs/book cluster.md).
+# Every node needs the same bot.challenge_secret and cluster token.
+# [cluster]
+# node_name = "edge-1"
+# peers = ["https://10.0.0.11:9444", "https://10.0.0.12:9444"]
+# token_file = "/etc/denali/cluster.token"
+# listen = "0.0.0.0:9444"               # optional own listener (mutual TLS); else peers use the admin listener
+# tls_cert = "/etc/denali/cluster.crt"
+# tls_key = "/etc/denali/cluster.key"
+# tls_ca = "/etc/denali/cluster-ca.crt"
+# require_client_cert = true
+# rate_scale = "none"                   # "divide": per-node rate limits / live node count
 
 # Custom rules: every condition present must match. action: allow | log | challenge | block
 [[rule]]
