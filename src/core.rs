@@ -174,6 +174,13 @@ pub struct Event {
     /// Upstream round trip, milliseconds (None if not forwarded).
     pub upstream_ms: Option<f64>,
     pub bytes_in: u64,
+    /// ISO country code of the client (needs [geoip]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asn: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_org: Option<String>,
 }
 
 pub fn now_ms() -> u64 {

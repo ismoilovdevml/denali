@@ -2,7 +2,7 @@
 
 use crate::config::Config;
 use crate::core::{Mode, now_ms};
-use crate::{audit, bot, detect, rules};
+use crate::{audit, bot, detect, geo, rules};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use serde::Serialize;
@@ -20,6 +20,7 @@ pub struct AppState {
     pub bot: bot::BotGuard,
     pub audit: audit::Auditor,
     pub bans: Bans,
+    pub geo: ArcSwap<geo::Geo>,
     mode: AtomicU8,
     pub started: Instant,
 }
@@ -30,6 +31,7 @@ impl AppState {
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let bot = bot::BotGuard::new(&cfg.bot);
         let audit = audit::Auditor::new(&cfg.audit)?;
+        let geo = geo::Geo::open(&cfg.geoip)?;
         let mode = cfg.waf.mode;
         Ok(Arc::new(Self {
             cfg: ArcSwap::from_pointee(cfg),
@@ -39,6 +41,7 @@ impl AppState {
             bot,
             audit,
             bans: Bans::default(),
+            geo: ArcSwap::from_pointee(geo),
             mode: AtomicU8::new(mode as u8),
             started: Instant::now(),
         }))
@@ -64,6 +67,8 @@ impl AppState {
             .ok_or_else(|| anyhow::anyhow!("no config file to reload"))?;
         let cfg = Config::load(path)?;
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
+        let geo = geo::Geo::open(&cfg.geoip)?;
+        self.geo.store(Arc::new(geo));
         self.detect
             .store(Arc::new(detect::Engine::new(&cfg.detect)));
         self.rules.store(Arc::new(rules));

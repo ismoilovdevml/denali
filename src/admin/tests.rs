@@ -87,6 +87,9 @@ fn sample_event(action: Action) -> Event {
         waf_us: 42,
         upstream_ms: None,
         bytes_in: 0,
+        country: None,
+        asn: None,
+        as_org: None,
     }
 }
 

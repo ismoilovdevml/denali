@@ -140,6 +140,7 @@ impl Proxy {
             tls: tls.as_deref(),
         };
 
+        let geo = state.geo.load().lookup(client_ip);
         let mut findings: Vec<Finding> = Vec::new();
         let mut forced: Option<Action>;
         let mut ban_secs: Option<u64> = None;
@@ -160,7 +161,7 @@ impl Proxy {
             if let Some(resp) = state.bot.handle_internal(&view, now) {
                 return resp.map(full);
             }
-            let ro = state.rules.load().evaluate(&view, &decoded_path);
+            let ro = state.rules.load().evaluate(&view, &decoded_path, &geo);
             bypass = ro.bypass;
             forced = ro.action;
             findings.extend(ro.findings);
@@ -231,6 +232,9 @@ impl Proxy {
             waf_us,
             upstream_ms: None,
             bytes_in: body.len() as u64,
+            country: geo.country.clone(),
+            asn: geo.asn,
+            as_org: geo.as_org.clone(),
         };
 
         let resp = match action {

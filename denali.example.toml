@@ -65,6 +65,10 @@ max_file_mb = 100
 max_files = 10
 stdout_json = false                     # also print events to stdout (Docker / Loki)
 
+[geoip]                                 # optional: country/ASN for the map, analytics and country rules
+# country_db = "/var/lib/denali/geoip/dbip-country-lite.mmdb"   # scripts/geoip-update.sh downloads
+# asn_db = "/var/lib/denali/geoip/dbip-asn-lite.mmdb"           # the free DB-IP Lite files (CC BY 4.0)
+
 [admin]
 listen = "127.0.0.1:9090"               # dashboard, API and /metrics
 token_file = "/etc/denali/admin.token"  # required when listen is not loopback
@@ -77,3 +81,5 @@ description = "Admin area only from the office network"
 action = "block"
 paths = ["/admin*"]
 not_ips = ["10.0.0.0/8"]
+# Other conditions: methods, hosts, path_regex, query_regex, user_agent_regex, headers = { name = "regex" },
+# ips, ja4, countries = ["XX"], asns = [64500]   (countries/asns need [geoip])

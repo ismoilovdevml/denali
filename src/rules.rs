@@ -14,6 +14,7 @@
 //! Every condition present in a rule must match (AND). Lists inside one condition are OR.
 
 use crate::core::{Action, Category, Finding, Location, ReqView, truncate};
+use crate::geo::GeoInfo;
 use ipnet::IpNet;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,10 @@ pub struct RuleConfig {
     pub ips: Vec<String>,
     pub not_ips: Vec<String>,
     pub ja4: Vec<String>,
+    /// ISO country codes (needs [geoip]); unknown country never matches.
+    pub countries: Vec<String>,
+    /// Autonomous system numbers (needs [geoip] asn_db).
+    pub asns: Vec<u32>,
 }
 
 struct Rule {
@@ -65,6 +70,8 @@ struct Rule {
     ips: Vec<IpNet>,
     not_ips: Vec<IpNet>,
     ja4: Vec<String>,
+    countries: Vec<String>,
+    asns: Vec<u32>,
 }
 
 #[derive(Debug, Default)]
@@ -169,6 +176,8 @@ impl RuleSet {
                 ips: parse_nets(&r.ips)?,
                 not_ips: parse_nets(&r.not_ips)?,
                 ja4: r.ja4.clone(),
+                countries: r.countries.iter().map(|c| c.to_ascii_uppercase()).collect(),
+                asns: r.asns.clone(),
                 id,
             });
         }
@@ -187,7 +196,7 @@ impl RuleSet {
             .collect()
     }
 
-    pub fn evaluate(&self, req: &ReqView, decoded_path: &str) -> RuleOutcome {
+    pub fn evaluate(&self, req: &ReqView, decoded_path: &str, geo: &GeoInfo) -> RuleOutcome {
         let mut out = RuleOutcome::default();
         let ip = req.client_ip;
         if self.allow.iter().any(|n| n.contains(&ip)) {
@@ -207,7 +216,7 @@ impl RuleSet {
             return out;
         }
         for r in &self.rules {
-            if !r.matches(req, decoded_path) {
+            if !r.matches(req, decoded_path, geo) {
                 continue;
             }
             if r.action == Some(Action::Allow) {
@@ -237,7 +246,7 @@ impl RuleSet {
 }
 
 impl Rule {
-    fn matches(&self, req: &ReqView, path: &str) -> bool {
+    fn matches(&self, req: &ReqView, path: &str, geo: &GeoInfo) -> bool {
         if !self.methods.is_empty() && !self.methods.iter().any(|m| m == req.method.as_str()) {
             return false;
         }
@@ -282,6 +291,18 @@ impl Rule {
         }
         if self.not_ips.iter().any(|n| n.contains(&ip)) {
             return false;
+        }
+        if !self.countries.is_empty() {
+            match &geo.country {
+                Some(c) if self.countries.contains(c) => {}
+                _ => return false,
+            }
+        }
+        if !self.asns.is_empty() {
+            match geo.asn {
+                Some(a) if self.asns.contains(&a) => {}
+                _ => return false,
+            }
         }
         if !self.ja4.is_empty() {
             match req.ja4() {
@@ -335,10 +356,57 @@ mod tests {
         let m = http::Method::GET;
         let u: http::Uri = "/admin/users".parse().unwrap();
         let h = http::HeaderMap::new();
-        let out = rs.evaluate(&view("8.8.8.8", &m, &u, &h), "/admin/users");
+        let out = rs.evaluate(
+            &view("8.8.8.8", &m, &u, &h),
+            "/admin/users",
+            &GeoInfo::default(),
+        );
         assert_eq!(out.action, Some(Action::Block));
-        let out = rs.evaluate(&view("10.1.2.3", &m, &u, &h), "/admin/users");
+        let out = rs.evaluate(
+            &view("10.1.2.3", &m, &u, &h),
+            "/admin/users",
+            &GeoInfo::default(),
+        );
         assert_eq!(out.action, None);
+    }
+
+    #[test]
+    fn country_and_asn_conditions() {
+        let cfg: Vec<RuleConfig> = toml::from_str::<toml::Table>(
+            "[[rule]]\nid = \"geo\"\naction = \"challenge\"\ncountries = [\"xx\"]\nasns = [64500]\n",
+        )
+        .unwrap()["rule"]
+            .clone()
+            .try_into()
+            .unwrap();
+        let rs = RuleSet::compile(&cfg, &AccessConfig::default()).unwrap();
+        let m = http::Method::GET;
+        let u: http::Uri = "/".parse().unwrap();
+        let h = http::HeaderMap::new();
+        let hit = GeoInfo {
+            country: Some("XX".into()),
+            asn: Some(64500),
+            as_org: None,
+        };
+        let wrong_asn = GeoInfo {
+            country: Some("XX".into()),
+            asn: Some(1),
+            as_org: None,
+        };
+        assert_eq!(
+            rs.evaluate(&view("8.8.8.8", &m, &u, &h), "/", &hit).action,
+            Some(Action::Challenge)
+        );
+        assert_eq!(
+            rs.evaluate(&view("8.8.8.8", &m, &u, &h), "/", &wrong_asn)
+                .action,
+            None
+        );
+        assert_eq!(
+            rs.evaluate(&view("8.8.8.8", &m, &u, &h), "/", &GeoInfo::default())
+                .action,
+            None
+        );
     }
 
     #[test]
@@ -354,9 +422,13 @@ mod tests {
         let m = http::Method::GET;
         let u: http::Uri = "/".parse().unwrap();
         let h = http::HeaderMap::new();
-        assert!(rs.evaluate(&view("192.168.1.1", &m, &u, &h), "/").bypass);
+        assert!(
+            rs.evaluate(&view("192.168.1.1", &m, &u, &h), "/", &GeoInfo::default())
+                .bypass
+        );
         assert_eq!(
-            rs.evaluate(&view("203.0.113.7", &m, &u, &h), "/").action,
+            rs.evaluate(&view("203.0.113.7", &m, &u, &h), "/", &GeoInfo::default())
+                .action,
             Some(Action::Block)
         );
     }

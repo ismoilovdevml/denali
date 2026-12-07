@@ -44,6 +44,9 @@ fn ev(i: u64, action: Action) -> Event {
         waf_us: 10 + i,
         upstream_ms: Some(1.5),
         bytes_in: 0,
+        country: None,
+        asn: None,
+        as_org: None,
     }
 }
 

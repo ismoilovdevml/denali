@@ -15,6 +15,7 @@ pub struct Config {
     pub bot: crate::bot::BotConfig,
     pub audit: crate::audit::AuditConfig,
     pub admin: crate::admin::AdminConfig,
+    pub geoip: crate::geo::GeoConfig,
     #[serde(rename = "route")]
     pub routes: Vec<RouteConfig>,
     #[serde(rename = "rule")]
