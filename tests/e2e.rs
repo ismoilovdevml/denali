@@ -188,3 +188,38 @@ async fn dead_upstream_gives_502() {
     let (st, _) = send(addr, &get("/")).await;
     assert_eq!(st, 502);
 }
+
+#[tokio::test]
+async fn trap_path_blocks_and_bans() {
+    let (addr, state) = spawn_denali("").await;
+    let (st, _) = send(addr, &get("/.env")).await;
+    assert_eq!(st, 403);
+    assert!(
+        state
+            .bans
+            .check(&"127.0.0.1".parse().unwrap(), denali::core::now_ms())
+            .is_some()
+    );
+    let (st, _) = send(addr, &get("/")).await;
+    assert_eq!(st, 403, "banned client stays blocked");
+}
+
+#[tokio::test]
+async fn rate_limit_returns_429_with_retry_after() {
+    let (addr, _) = spawn_denali("[bot]\nrate_rps = 1.0\nrate_burst = 3.0\n").await;
+    let mut codes = Vec::new();
+    for _ in 0..6 {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(get("/").as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let code: u16 = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+        if code == 429 {
+            assert!(text.to_ascii_lowercase().contains("retry-after:"), "{text}");
+        }
+        codes.push(code);
+    }
+    assert_eq!(&codes[..3], &[200, 200, 200], "{codes:?}");
+    assert!(codes[3..].iter().all(|c| *c == 429), "{codes:?}");
+}

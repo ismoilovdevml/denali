@@ -144,6 +144,7 @@ impl Proxy {
         let mut forced: Option<Action>;
         let mut ban_secs: Option<u64> = None;
         let mut bypass = false;
+        let mut block_status: Option<(u16, Option<u64>)> = None;
 
         if let Some(ban) = state.bans.check(&client_ip, now) {
             forced = Some(Action::Block);
@@ -170,6 +171,9 @@ impl Proxy {
                     forced = Some(forced.map_or(a, |c| c.max(a)));
                 }
                 ban_secs = bv.ban_secs;
+                if let Some(st) = bv.status {
+                    block_status = Some((st, bv.retry_after_secs));
+                }
                 findings.extend(state.detect.load().inspect(&view));
             }
         }
@@ -230,7 +234,10 @@ impl Proxy {
         };
 
         let resp = match action {
-            Action::Block => block_page(&ev.id, &cfg.server.server_header),
+            Action::Block => match block_status {
+                Some((429, retry)) => too_many(&ev.id, retry),
+                _ => block_page(&ev.id, &cfg.server.server_header),
+            },
             Action::Challenge => {
                 let mut r = state.bot.challenge_response(&view, now).map(full);
                 if let Ok(v) = HeaderValue::from_str(&ev.id) {
@@ -403,6 +410,19 @@ pub fn simple(status: StatusCode, msg: &'static str) -> Response<RespBody> {
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
         .body(full(Bytes::from_static(msg.as_bytes())))
+        .unwrap()
+}
+
+fn too_many(event_id: &str, retry_after: Option<u64>) -> Response<RespBody> {
+    let mut b = Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-denali-event", event_id);
+    if let Some(s) = retry_after {
+        b = b.header(header::RETRY_AFTER, s.max(1).to_string());
+    }
+    b.body(full(Bytes::from_static(b"too many requests")))
         .unwrap()
 }
 

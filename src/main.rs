@@ -131,9 +131,22 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
         });
     }
     tracing::info!(mode = ?state.mode(), "denali started");
+    // A task that returns Ok (e.g. a disabled component) is not a reason to exit; an error is.
+    let failure = async {
+        while let Some(r) = tasks.join_next().await {
+            match r {
+                Ok(Err(e)) => return Some(e),
+                Err(e) => return Some(anyhow::anyhow!("task panicked: {e}")),
+                Ok(Ok(())) => {}
+            }
+        }
+        std::future::pending::<Option<anyhow::Error>>().await
+    };
     tokio::select! {
-        r = tasks.join_next() => {
-            if let Some(Ok(Err(e))) = r { tracing::error!(error = %e, "listener failed"); state.audit.flush().await; return Err(e); }
+        Some(e) = failure => {
+            tracing::error!(error = %e, "fatal error");
+            state.audit.flush().await;
+            return Err(e);
         }
         _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
     }

@@ -17,6 +17,9 @@ path = "$TMP/audit.jsonl"
 enabled = false
 [bot]
 enabled = true
+# one client IP generates all load: lift the per-IP limit for the benchmark
+rate_rps = 1000000000.0
+rate_burst = 1000000000.0
 CFG
 ./target/release/examples/bench_upstream 127.0.0.1:3900 & sleep 0.5
 RUST_LOG=warn ./target/release/denali run -c "$TMP/denali.toml" & sleep 0.8
