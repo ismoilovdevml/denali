@@ -1,0 +1,15 @@
+{"user":{"name":"Ali","email":"ali@example.com"},"items":[{"sku":"A-1","qty":2}],"note":"Leave at door; ring bell"}
+{"query":"query { user(id: 1) { name email } }","variables":{}}
+{"query":"mutation($input: CreatePostInput!) { createPost(input: $input) { id } }","variables":{"input":{"title":"Hello","body":"It's my first post & I'm happy"}}}
+{"event":"page_view","url":"https://example.com/products?id=42","referrer":"https://www.google.com/","ts":1733565330}
+{"messages":[{"role":"user","content":"What is the capital of Uzbekistan?"}],"model":"gpt-x","temperature":0.7}
+{"filters":{"price":{"min":10,"max":100},"brand":["Nike","Adidas"]},"sort":"price_asc","page":2}
+{"comment":"Great product! Would buy again. 5/5","rating":5,"tags":["fast-shipping","good-quality"]}
+{"address":{"street":"Amir Temur ko'chasi 1","city":"Toshkent","zip":"100000"},"phone":"+998901234567"}
+{"title":"How to use SELECT in SQL","content":"Use SELECT name FROM users WHERE id = 1; to fetch a name.","draft":false}
+{"token":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123","refresh":"dGhpcyBpcyBhIHJlZnJlc2g="}
+{"items":[1,2,3],"meta":{"total":3,"next":null}}
+{"lang":"ru","text":"Привет, как дела? Всё хорошо!"}
+{"description":"<p>Our <b>new</b> collection</p>","price":"$19.99"}
+{"path":"/home/user/docs/report.pdf","size":10240}
+{"callback_url":"https://partner.example.com/webhooks/orders"}

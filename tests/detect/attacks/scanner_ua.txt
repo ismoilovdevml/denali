@@ -1,0 +1,16 @@
+sqlmap/1.7.2#stable (https://sqlmap.org)
+Mozilla/5.00 (Nikto/2.1.6) (Evasions:None) (Test:000001)
+Nuclei - Open-source project (github.com/projectdiscovery/nuclei)
+Fuzz Faster U Fool v2.1.0
+gobuster/3.6
+Mozilla/5.0 (compatible; Nmap Scripting Engine; https://nmap.org/book/nse.html)
+WPScan v3.8.22 (https://wpscan.com/wordpress-security-scanner)
+masscan/1.3 (https://github.com/robertdavidgraham/masscan)
+Mozilla/5.0 zgrab/0.x
+DirBuster-1.0-RC1 (http://www.owasp.org/index.php/Category:OWASP_DirBuster_Project)
+Arachni/v1.5.1
+Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91 Safari/537.36 Acunetix
+w3af.org
+Jaeles - The Swiss Army knife for automated Web Application Testing
+commix/v3.9
+Mozilla/5.0 (X11; Linux x86_64) Netsparker

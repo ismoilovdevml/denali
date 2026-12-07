@@ -1,0 +1,217 @@
+O'Brien
+Conan O'Brien
+D'Angelo
+O'zbekiston Respublikasi
+G'ulom aka bilan uchrashuv
+To'xtaboyev
+Sa'dulla O'g'li
+Qo'qon shahri
+Chust pichog'i
+Mustaqillik ko'chasi 12-uy
+I'd like to book a table for two, please
+It's a beautiful day, isn't it?
+She said "hello" and then left
+He's O'Brien's cousin from Donegal
+L'Oreal Paris mascara
+Moet & Chandon champagne
+Ben & Jerry's ice cream
+Marks & Spencer
+AT&T customer service
+Procter & Gamble
+Please select your preferred language
+I want to select the blue one instead
+Union Station is the main train hub
+The European Union announced new rules
+Drop me a line when you arrive
+The temperature will drop tonight
+Let's order by the window seat
+We should order by price, lowest first
+Delete the old draft and start over
+Can you delete my account please
+The committee will exec a new policy soon
+Having a great time at the beach today
+I'm having second thoughts about this
+Where are you from originally?
+I come from a small town in Wales
+This product is from Italy
+Sleep is important for your health
+I could sleep for twelve hours straight
+The baby finally fell asleep at 9pm
+Mix 2 and 3 to get 5 or maybe 6
+If x = 5 and y = 10 then x + y = 15
+The ratio is 1 and 2 to 3
+true or false: the earth is round
+Choose option A or option B below
+Pick 1 or 2 from the dropdown
+and/or clauses in the contract
+The password reset link expired
+My order number is 1=1 confirmed? no just kidding, it is 48213
+Search results for: best laptops under $1000
+Looking for: cheap flights to Tokyo
+How to make sourdough bread at home
+Why is the sky blue during the day
+Top 10 movies of 2025 ranked
+iPhone 17 Pro Max 256GB Space Black
+Samsung Galaxy S24 Ultra review
+Sony WH-1000XM6 headphones
+Nike Air Max 270 size 42
+Logitech MX Master 3S mouse
+2 < 3 and 5 > 4 are both true
+The result of a & b is a bitwise AND
+Use the | operator for pipes in Unix
+if (a && b) { return c; }
+x > y ? "yes" : "no"
+price < 100 && rating > 4
+a < b < c is confusing in math
+john.doe@example.com
+support@company.co.uk
+maria.garcia+newsletter@gmail.com
+no-reply@service.example.org
+contact@my-startup.io
+https://www.example.com/search?q=hotels&sort=price&page=2
+https://maps.google.com/?q=40.7128,-74.0060
+https://github.com/torvalds/linux/blob/master/README
+https://en.wikipedia.org/wiki/Structured_Query_Language
+https://shop.example.com/products?category=shoes&color=red&size=10
+http://localhost:3000/dashboard
+https://api.example.com/v1/users?limit=50&offset=100
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==
+SGVsbG8gV29ybGQgdGhpcyBpcyBhIHRlc3QgYmFzZTY0IHN0cmluZw==
+550e8400-e29b-41d4-a716-446655440000
+123e4567-e89b-12d3-a456-426614174000
+f47ac10b-58cc-4372-a567-0e02b2c3d479
+Tom &amp; Jerry cartoon marathon
+5 &lt; 10 is a true statement
+The &quot;best&quot; pizza in town
+Fish &amp; chips for dinner
+AT&amp;T and Verizon merger talks
+# Heading one
+Use `const x = 5;` in your code
+Run `npm install` to get started
+Here is some `inline code` for you
+```python⏎def hello():⏎    print("hi")⏎```
+```js⏎const a = [1, 2, 3];⏎a.map(x => x * 2);⏎```
+See the function `getUserById(id)` below
+The variable `user_name` holds the name
+{"name": "John", "age": 30, "city": "NYC"}
+{"items": [1, 2, 3], "total": 6}
+{"status": "ok", "code": 200}
+{"user": {"id": 42, "active": true}}
+[{"x": 1}, {"y": 2}, {"z": 3}]
+E = mc^2 is Einstein's famous equation
+The integral of x dx is x^2/2 + C
+sin(x)^2 + cos(x)^2 = 1
+(a + b) * (c - d) / e
+f(x) = 2x + 3 where x >= 0
+report_2025_final_v2.pdf
+budget-spreadsheet.xlsx
+vacation photos/beach day.jpg
+Documents/Taxes/2024/receipt.png
+C:\Users\Public\Documents\notes.txt
+/home/user/projects/app/index.js
+./src/components/Button.tsx
+annual_report.docx
+Привет, как дела? Всё хорошо?
+Москва — столица России
+Спасибо за помощь, до свидания
+你好世界，欢迎来到这里
+我喜欢喝茶和咖啡
+今天天气很好
+مرحبا بك في موقعنا
+شكرا جزيلا لك
+السلام عليكم ورحمة الله
+Assalomu alaykum, qalaysiz?
+Rahmat, hammasi joyida
+Men bugun ishga bordim
+I love this! 😍🎉
+Great job everyone 👏👏👏
+Pizza night 🍕🍺 was awesome
+See you tomorrow 👋
+Weather today ☀️🌤️
+$19.99 for the premium plan
+Total: $1,234.56 including tax
+50% off everything this weekend
+Save up to 70% on selected items
+The GDP grew by 3.2% last year
+Discount code SAVE20 gives 20% off
+€49,99 für das Jahresabo
+£9.99 per month billed annually
++1 (555) 123-4567
++998 90 123 45 67
++44 20 7946 0958
+Call us at 1-800-555-0199
+WhatsApp: +7 912 345 67 89
+Hey, are you free this evening?
+lol that was hilarious 😂
+brb gotta grab lunch
+Thanks so much, really appreciate it!
+Can we reschedule to 3pm tomorrow?
+.container { display: flex; gap: 1rem; }
+body { margin: 0; padding: 0; }
+.btn:hover { background: #3498db; }
+h1 { font-size: 2rem; color: #333; }
+@media (max-width: 768px) { .nav { display: none; } }
+color: rgba(0, 0, 0, 0.5);
+The meeting is scheduled for 2026-01-15
+Deadline: Q2 2026, no later than June
+Version 2.4.1 released on 2025-11-20
+Born on 15/03/1990 in London
+ISO date format is YYYY-MM-DD
+The author's main argument is compelling
+This novel's plot twist surprised everyone
+Shakespeare's plays are timeless classics
+The children's playground is open daily
+A women's conference on leadership
+I selected three items from the menu
+We dropped the project due to budget cuts
+Orders placed before noon ship same day
+The union negotiated better wages
+Executive summary of the quarterly report
+From dusk till dawn we talked
+Where there's a will there's a way
+She drops by every weekend for coffee
+The waterfall drops 50 meters down
+My favorite color is teal, what's yours?
+Recipe: 2 cups flour, 1 egg, pinch of salt
+Add garlic and onion, then sauté for 5 min
+Bake at 180°C for 25 minutes or until golden
+Preheat oven and grease the pan first
+The quick brown fox jumps over the lazy dog
+Lorem ipsum dolor sit amet, consectetur
+To be or not to be, that is the question
+All that glitters is not gold
+Actions speak louder than words
+Stock ticker: AAPL up 2.3% today
+BTC/USD trading at $67,432
+The S&P 500 closed higher yesterday
+NASDAQ composite index rose 1.5%
+Model: Tesla Model 3 Long Range AWD
+Flight AA123 departs at 14:30 from JFK
+Booking reference: XYZ789 confirmed
+Seat 14C, gate B22, boarding 13:45
+Hotel check-in is at 3pm, checkout 11am
+The algorithm's complexity is O(n log n)
+Big O notation describes growth rates
+A hash map gives O(1) average lookup
+Recursion needs a base case to stop
+git commit -m "fix typo in readme"
+Merged pull request #42 into main branch
+Opened issue about the login bug
+The CI pipeline passed all checks
+Deployed version 1.2.3 to staging
+Please review my changes when you can
+SELECT the right tool for the job, they said
+Union of two sets contains all elements
+The ORDER of operations matters in math
+HAVING fun at the party tonight
+Let's GROUP together for the photo
+My dog's name is Max and he's a labrador
+The cat sat on the mat quietly
+Birds migrate south for the winter
+Honeybees are essential pollinators
+2 + 2 equals 4, not 5
+The square root of 144 is 12
+Pi is approximately 3.14159
+One dozen equals twelve items
+A kilometer is 1000 meters

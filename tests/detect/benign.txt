@@ -1,0 +1,365 @@
+running shoes
+running shoes size 42
+O'Reilly
+O'Reilly Media books on Rust
+select a plan
+drop shipping
+union of workers
+1-2 hours
+rock'n'roll
+Tom's and Jerry's
+Tom & Jerry
+AT&T unlimited plan
+R&D budget 2026
+Q&A session
+C# developer jobs
+#hashtag
+"#1 seller"
+50% off everything
+100% cotton t-shirt
+price < 100
+x > 5 and y < 3
+Where is my order from?
+I can't log in; my password doesn't work
+Don't forget: bring ID; parking is free
+javascript tutorial for beginners
+JavaScript: The Good Parts
+script writing course
+How do I use <div> tags?
+on sale now!
+onload event in JavaScript explained
+I <3 New York
+a < b and c > d
+the union select committee meets on friday
+please select the union representative
+I'd like to drop the table from the plan
+Who's on first; what's on second
+it's 5 o'clock somewhere
+can't won't shouldn't
+he said 'yes' and she said 'no'
+"quoted search term"
+"exact phrase" -excluded
+best pizza near me
+cheap flights tashkent to istanbul
+how to cook plov
+weather in samarkand tomorrow
+iphone 16 pro max 256gb
+samsung galaxy s24 ultra case
+nike air max 90 white
+Levi's 501 original jeans
+Ben & Jerry's ice cream
+Macy's Thanksgiving parade
+McDonald's opening hours
+L'Oréal Paris shampoo
+Children's books ages 3-5
+women's running jacket
+men's leather wallet
+the 1990's music hits
+'90s fashion trends
+rock 'n' roll hall of fame
+"Hello, world!"
+user@example.com
+john.doe+newsletter@gmail.com
+first.last@sub.example.co.uk
+support@company.uz
++998 90 123 45 67
+(555) 123-4567
+2026-12-07
+2026-12-07T10:15:30Z
+2026-12-07T10:15:30+05:00
+12/07/2026
+10:30 AM
+550e8400-e29b-41d4-a716-446655440000
+123e4567-e89b-12d3-a456-426614174000
+f47ac10b-58cc-4372-a567-0e02b2c3d479
+eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+eyJhbGciOiJSUzI1NiIsImtpZCI6IjEifQ.eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJhdWQiOiJhcGkifQ.dGhpcyBpcyBub3QgYSByZWFsIHNpZ25hdHVyZQ
+SGVsbG8gV29ybGQh
+dGhpcyBpcyBhIGJhc2U2NCBlbmNvZGVkIHN0cmluZyB3aXRoIHBhZGRpbmc=
+iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==
+UEsDBBQAAAAIAAAAIQBn+5zLTQEAAC0EAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbA==
+/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/
+data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==
+https://www.google.com/search?q=rust+waf
+https://github.com/rust-lang/rust/blob/master/src/lib.rs#L10
+https://example.com/products?id=42&ref=home
+http://example.com:8080/path/to/page.html
+https://en.wikipedia.org/wiki/O%27Reilly_Media
+https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s
+https://maps.google.com/?q=41.2995,69.2401
+https://cdn.example.net/assets/app.min.js?v=1.2.3
+https://api.example.com/v2/users/123/orders?status=shipped&limit=50
+https://t.me/joinchat/AAAAAEkk2WdoDrB4-Q8-gg
+//cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css
+/api/v1/users/123
+/static/img/logo.png
+../images/logo.png
+./config/default.toml
+report-final-v2.pdf
+IMG_20261207_101530.jpg
+invoice #4521.pdf
+my résumé (2026).docx
+backup_2026-12-07.tar.gz
+data.json
+index.html
+style.min.css
+2*(3+4)
+x^2 + y^2 = r^2
+a = b + c; d = e - f
+3.14159
+1,234,567.89
+-42
+1e-9
+(a+b)*(a-b) = a^2 - b^2
+sum = 0; for i in 1..10 { sum += i }
+if (a < b) { return a; } else { return b; }
+f(x) = 2x + 1
+10 / 2 = 5
+5 * 5 = 25
+100 - 7 * 3
+4 or 5 people
+2 and 2 make four
+1 or 2 items per order
+version 1.2.3
+v2.0.0-beta.1
+Ubuntu 24.04 LTS
+Windows 11 Pro
+macOS 15 Sequoia
+Python 3.12
+node v22.11.0
+React 19 hooks tutorial
+how to center a div in css
+what is the difference between let and const
+rust borrow checker explained
+SQL joins explained with examples
+how to select distinct values in sql
+how to drop a column in postgres
+learning sql: select, insert, update, delete
+union vs union all in sql
+what does 1=1 mean in programming
+Toshkentda ob-havo qanday?
+O'zbekiston Respublikasi
+G'afur G'ulom ko'chasi 12-uy
+bo'lim boshlig'i
+Assalomu alaykum, qalaysiz?
+Men dasturchi bo'lib ishlayman
+Yangi yil bilan tabriklayman!
+Samarqand va Buxoro sayohati
+Привет, как дела?
+Москва — столица России
+Купить iPhone недорого
+Где находится ближайшая аптека?
+Спасибо за ваш заказ!
+你好世界
+北京欢迎你
+我想买一台新电脑
+こんにちは世界
+東京タワーの営業時間
+안녕하세요
+مرحبا بالعالم
+שלום עולם
+Γειά σου Κόσμε
+Grüße aus München
+Ça va très bien, merci
+¿Dónde está la biblioteca?
+São Paulo é uma cidade grande
+İstanbul'da hava nasıl?
+Thank you! 👍🏽
+Family time 👨‍👩‍👧‍👦 at the beach
+Flag of Scotland 🏴󠁧󠁢󠁳󠁣󠁴󠁿
+I ❤️ coffee ☕
+Tom &amp; Jerry
+5 &lt; 6 and 7 &gt; 3
+&quot;quoted&quot; text
+&copy; 2026 Example Inc.
+Use &lt;b&gt; for bold text
+caf&eacute; au lait
+&#169; 2026 All rights reserved
+Rock &amp; Roll
+The quick brown fox jumps over the lazy dog.
+Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.
+I ordered the blue one last week, but it hasn't arrived yet. Could you please check the status? Order number is 88213.
+Our team will select the best candidates and drop you a line by Friday. We value the union of experience and curiosity.
+The script was great, but the ending felt rushed. I'd give it 4 out of 5 stars.
+Please send me the invoice for order #4521 — thanks!
+Meeting notes: 1) review Q3 numbers; 2) plan Q4; 3) hire two engineers.
+The function returns null if the user is not found, otherwise it returns the user object.
+Remember: ID card, passport and 2 photos (3x4) are required.
+To whom it may concern, I'd like to request a refund for my last purchase.
+We're open Mon-Fri 9:00-18:00 & Sat 10:00-14:00.
+The cat sat on the mat; the dog sat on the log.
+She said, "I'll be there at 7 or 8 — whichever works."
+Price: $19.99 (was $29.99) — save 33%!
+Use the coupon code SAVE20 at checkout.
+Step 1: open settings. Step 2: select "Privacy". Step 3: drop the old devices.
+The union leaders and the management will select a mediator.
+Comments like "select * from life" are just jokes.
+Our "Drop Table" furniture line launches next week.
+Do you ship to Uzbekistan & Kazakhstan?
+Is it safe to sleep 8 hours after a long flight?
+Get some sleep (8 hours a night is ideal)
+My kid's school starts at 8; can we deliver before?
+Tel: +1 (555) 010-9999 ext. 12
+P.S. don't forget the milk & eggs
+Ratio 16:9 or 4:3?
+temperature -5°C to +3°C
+a/b testing results: variant b won by 3%
+read/write access for /home/user/docs
+C:\Users\Ali\Documents\report.docx
+D:\Projects\denali\README.md
+~/projects/app/src/main.rs
+/usr/local/bin/python3
+/var/www/html/index.html
+src/components/Button.tsx
+SELECT * FROM users WHERE id = 1
+SELECT name, email FROM customers ORDER BY name;
+UPDATE settings SET theme = 'dark' WHERE user_id = 7;
+```js⏎const res = await fetch('/api/items?id=' + id);⏎const data = await res.json();⏎```
+```python⏎def add(a, b):⏎    return a + b⏎print(add(2, 3))⏎```
+```rust⏎fn main() {⏎    println!("Hello, world!");⏎}⏎```
+```css⏎.btn { color: red; margin: 0 auto; }⏎```
+Use `git status` to see changes, then `git commit -m "fix"`.
+Run `npm install` then `npm start` to launch the dev server.
+Call `useEffect(() => {}, [])` once on mount.
+## Installation⏎⏎1. Clone the repo⏎2. Run the setup script⏎3. Enjoy!
+**Bold** and _italic_ and [a link](https://example.com)
+> Quote: "Simplicity is prerequisite for reliability."
+- item one⏎- item two⏎- item three
+| Name | Age |⏎|------|-----|⏎| Ali  | 30  |
+$(document).ready(function() { init(); });
+const total = items.reduce((a, b) => a + b.price, 0);
+let x = y ? 1 : 0;
+for (let i = 0; i < 10; i++) { console.log(i); }
+user.name === 'admin' ? showPanel() : hidePanel()
+Hello {{name}}, your order is ready.
+{% if user %}Welcome back{% endif %}
+Total: ${price} USD
+Dear #{customer_name}
+<p>Hello <b>world</b></p>
+<div class="card">Card body</div>
+<a href="https://example.com">Example</a>
+<img src="photo.jpg" alt="A photo of a sunset">
+<br>
+<ul><li>one</li><li>two</li></ul>
+config.yaml
+self-driving cars
+request for proposal
+the system prompt engineering course
+how do LLM system prompts work?
+ignore the noise and focus
+please ignore my previous email
+data: 12, 13, 14
+the conversion rate is 3:1
+on Monday or Tuesday
+online=yes
+one-on-one meeting
+onion rings
+Ontario, Canada
+Order by phone: 1-800-FLOWERS
+group by age range 18-25
+having fun in the sun
+like and subscribe
+between 5 and 10 dollars
+sleep apnea treatment
+benchmark results for M4 chip
+information about our schema design
+exec summary for Q4
+execute order 66
+cat food 5kg
+ls means list in Unix
+id card replacement
+whoami is a command that prints the user
+echo chamber effect
+ping pong table
+curl hair tutorial
+wget vs curl comparison
+type of music: jazz
+dir en grey band
+net income 2026
+sh*t happens
+the find command in linux
+eval of the new policy
+system requirements: 8GB RAM
+exec chair for office
+passthrough adapter
+include tax in price
+require signature on delivery
+os version 14.2
+process improvement plan
+runtime error in my app
+java.util.List tutorial
+Class loader basics
+template literals in JavaScript
+${HOME}/projects
+the $where clause in docs
+price $ne 0
+db backup schedule
+this.state in React
+x == y comparison
+rO0 is a typo
+O:8 schedule
+http://localhost.example.com
+https://127.example.com/page
+https://metadata-service.example.com/docs
+http://192.168.example.org
+a-b-c-d-e
+foo_bar_baz
+CamelCaseIdentifier
+snake_case_identifier
+kebab-case-identifier
+SKU-12345-XL-BLUE
+ABC123XYZ
+4111 1111 1111 1111
+TR33 0006 1005 1978 6457 8413 26
+GB82WEST12345698765432
+#ff5733
+rgb(255, 87, 51)
+hsl(120, 100%, 50%)
+font-family: "Helvetica Neue", Arial, sans-serif
+margin: 0 auto; padding: 10px;
+width: calc(100% - 20px)
+@media (max-width: 600px) { .nav { display: none; } }
+key=value&other=thing
+name=John%20Doe
+utm_source=google&utm_medium=cpc
+1;2;3;4
+a|b|c
+yes/no/maybe
+true
+false
+null
+0
+undefined
+NaN
+[]
+{}
+[1, 2, 3]
+{"a": 1}
+{"name": "Ali", "city": "Tashkent"}
+{"query": "SELECT plans", "page": 1}
+<3
+:-)
+;-)
+^_^
+¯\_(ツ)_/¯
+...
+--
+---
+***
+=====
+!!!
+???
+@channel please review
+@john can you check this?
+RT @user: great news!
+mailto:info@example.com
+tel:+998901234567
+sms:+15550100
+geo:41.2995,69.2401
+urn:isbn:0451450523
+ftp://ftp.example.com/pub/file.txt
+ws://example.com/socket
+wss://stream.example.com/v1
+s3://my-bucket/path/to/object
+git@github.com:org/repo.git
+ssh://git@gitlab.example.com:2222/group/project.git

