@@ -61,9 +61,11 @@ start/modsec)
     -e PORT=$port -e BACKEND=http://$up -e PARANOIA=$pl -e BLOCKING_PARANOIA=$pl -e ANOMALY_INBOUND=5 \
     -e MODSEC_RULE_ENGINE=On -e MODSEC_AUDIT_ENGINE=Off -e NGINX_WORKER_PROCESSES=4 -e SERVER_NAME=localhost \
     docker.io/owasp/modsecurity-crs:nginx >/dev/null ;;
+start/safeline) : ;;   # always-on stack, configured in its console; just wait for the port below
+stop/safeline) : ;;
 stop/modsec) podman rm -f "denali-v3-modsec-$port" >/dev/null 2>&1 || true ;;
 stop/*) [ -f "$dir/pid" ] && kill "$(cat "$dir/pid")" 2>/dev/null || true ;;
-*) echo "usage: $0 start|stop denali|coraza|modsec port [upstream] [paranoia]" >&2; exit 2 ;;
+*) echo "usage: $0 start|stop denali|coraza|modsec|safeline port [upstream] [paranoia]" >&2; exit 2 ;;
 esac
 if [ "$cmd" = start ]; then
   for _ in $(seq 60); do curl -s -o /dev/null "http://127.0.0.1:$port/" && exit 0; sleep 0.5; done

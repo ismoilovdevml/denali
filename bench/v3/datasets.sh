@@ -12,10 +12,16 @@ UP=127.0.0.1:37190
 taskset -c 4-7 "$ROOT/target/release/examples/bench_upstream" $UP 2>/dev/null & UPID=$!
 trap 'kill $UPID 2>/dev/null' EXIT
 sleep 0.5
-port=37200
+port=${PORT_BASE:-37200}
 for waf in $WAFS; do
   for pl in 1 2; do
     port=$((port+1))
+    if [ "$waf" = safeline ]; then
+      # SafeLine is configured in its own console (application "bench-payload-suites": :37103 -> $UP,
+      # defense mode, default protection). It has no paranoia levels, so it runs once.
+      [ "$pl" = 2 ] && continue
+      port=${SAFELINE_PORT:-37103}
+    fi
     echo "== $waf PL$pl on :$port"
     "$ROOT/bench/v3/wafs.sh" start "$waf" $port $UP $pl || { echo "skip $waf"; continue; }
     [ -z "${SKIP_GTW:-}" ] && (cd "$TOOLS/gotestwaf" && timeout 1800 taskset -c 8-15 ./gotestwaf-linux --url "http://127.0.0.1:$port/" \
