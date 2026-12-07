@@ -1,5 +1,6 @@
 //! Process-wide state shared by the proxy and the admin API.
 
+use crate::admin::overrides::{Overrides, SavedBan};
 use crate::config::Config;
 use crate::core::{Mode, now_ms};
 use crate::{audit, bot, detect, geo, rules};
@@ -23,16 +24,44 @@ pub struct AppState {
     pub geo: ArcSwap<geo::Geo>,
     mode: AtomicU8,
     pub started: Instant,
+    /// Config as read from the file, before console overrides.
+    pub base_cfg: ArcSwap<Config>,
+    /// Changes made in the web console, layered over the file config.
+    pub overrides: parking_lot::Mutex<Overrides>,
+    /// Where `overrides` is persisted (None = memory only).
+    pub overrides_path: Option<PathBuf>,
 }
 
 impl AppState {
-    pub fn new(cfg: Config, cfg_path: Option<PathBuf>) -> anyhow::Result<Arc<Self>> {
+    pub fn new(base: Config, cfg_path: Option<PathBuf>) -> anyhow::Result<Arc<Self>> {
+        let overrides_path = crate::admin::overrides::resolve_path(&base, cfg_path.as_deref());
+        let overrides = match &overrides_path {
+            Some(p) => Overrides::load(p)?,
+            None => Overrides::default(),
+        };
+        let mut cfg = base.clone();
+        overrides.apply(&mut cfg);
         let detect = detect::Engine::new(&cfg.detect);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let bot = bot::BotGuard::new(&cfg.bot);
         let audit = audit::Auditor::new(&cfg.audit)?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         let mode = cfg.waf.mode;
+        let bans = Bans::default();
+        let now = now_ms();
+        for b in &overrides.bans {
+            if b.until_ms == 0 || b.until_ms > now {
+                bans.restore(b);
+            }
+        }
+        if !overrides.is_empty() {
+            tracing::info!(
+                path = ?overrides_path,
+                rules = overrides.rules.len(),
+                bans = overrides.bans.len(),
+                "console overrides loaded"
+            );
+        }
         Ok(Arc::new(Self {
             cfg: ArcSwap::from_pointee(cfg),
             cfg_path,
@@ -40,10 +69,13 @@ impl AppState {
             rules: ArcSwap::from_pointee(rules),
             bot,
             audit,
-            bans: Bans::default(),
+            bans,
             geo: ArcSwap::from_pointee(geo),
             mode: AtomicU8::new(mode as u8),
             started: Instant::now(),
+            base_cfg: ArcSwap::from_pointee(base),
+            overrides: parking_lot::Mutex::new(overrides),
+            overrides_path,
         }))
     }
 
@@ -65,7 +97,9 @@ impl AppState {
             .cfg_path
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("no config file to reload"))?;
-        let cfg = Config::load(path)?;
+        let base = Config::load(path)?;
+        let mut cfg = base.clone();
+        self.overrides.lock().apply(&mut cfg);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         self.geo.store(Arc::new(geo));
@@ -75,6 +109,29 @@ impl AppState {
         self.bot.reconfigure(&cfg.bot);
         self.set_mode(cfg.waf.mode);
         self.cfg.store(Arc::new(cfg));
+        self.base_cfg.store(Arc::new(base));
+        Ok(())
+    }
+
+    /// Change the console overrides: validate the result, persist it atomically, then apply it to
+    /// the running rules, bot policy and mode. Nothing changes if validation or saving fails.
+    pub fn update_overrides(&self, f: impl FnOnce(&mut Overrides)) -> anyhow::Result<()> {
+        let mut guard = self.overrides.lock();
+        let mut next = guard.clone();
+        f(&mut next);
+        next.version = next.version.wrapping_add(1);
+        next.updated_ms = now_ms();
+        let mut cfg = (**self.base_cfg.load()).clone();
+        next.apply(&mut cfg);
+        let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
+        if let Some(p) = &self.overrides_path {
+            next.save(p)?;
+        }
+        self.rules.store(Arc::new(rules));
+        self.bot.reconfigure(&cfg.bot);
+        self.set_mode(cfg.waf.mode);
+        self.cfg.store(Arc::new(cfg));
+        *guard = next;
         Ok(())
     }
 }
@@ -103,6 +160,18 @@ impl Bans {
                 created_ms: now,
                 until_ms: until,
                 reason: reason.into(),
+            },
+        );
+    }
+
+    /// Re-insert a ban saved by the console (keeps its original times).
+    pub fn restore(&self, b: &SavedBan) {
+        self.map.insert(
+            b.ip,
+            BanEntry {
+                created_ms: b.created_ms,
+                until_ms: b.until_ms,
+                reason: b.reason.clone(),
             },
         );
     }

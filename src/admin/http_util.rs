@@ -45,8 +45,8 @@ pub fn err(status: StatusCode, msg: &str) -> Resp {
     json_resp(status, &serde_json::json!({ "error": msg }))
 }
 
-pub fn asset(body: &'static str, ctype: &'static str) -> Resp {
-    let mut r = Response::new(full(Bytes::from_static(body.as_bytes())));
+pub fn asset(body: &'static [u8], ctype: &'static str) -> Resp {
+    let mut r = Response::new(full(Bytes::from_static(body)));
     let h = r.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
     // Assets are embedded in the binary: revalidate so an upgrade is picked up immediately.

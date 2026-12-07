@@ -73,6 +73,13 @@ stdout_json = false                     # also print events to stdout (Docker / 
 listen = "127.0.0.1:9090"               # dashboard, API and /metrics
 token_file = "/etc/denali/admin.token"  # required when listen is not loopback
 metrics_public = false
+# Changes made in the web console (bans, AI policy, rules, under-attack mode) are saved here and
+# layered over this file at startup and on reload. Default: denali-console.json next to the audit log.
+# state_file = "/var/lib/denali/denali-console.json"
+# Where this edge is, for the arcs on the console's attack map (needs [geoip]).
+# edge_lat = 50.11
+# edge_lon = 8.68
+# edge_name = "fra-edge-01"
 
 # Custom rules: every condition present must match. action: allow | log | challenge | block
 [[rule]]
