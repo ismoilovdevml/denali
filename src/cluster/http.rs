@@ -1,0 +1,202 @@
+//! Cluster endpoints. Served on `cluster.listen` (with optional mutual TLS) and, when the
+//! integrator mounts them, on the admin listener.
+//!
+//! | method | path                   | body / answer                                         |
+//! |--------|------------------------|-------------------------------------------------------|
+//! | POST   | `/cluster/v1/changes`  | `{from, instance, changes:[{key,value,hlc}]}` -> counts |
+//! | GET    | `/cluster/v1/digest`   | `{protocol, node, instance, version, buckets[64], ...}` |
+//! | GET    | `/cluster/v1/snapshot` | `?buckets=1,5` optional -> `{node, changes}`          |
+//! | GET    | `/cluster/v1/status`   | `cluster::status()`                                   |
+//!
+//! All need `Authorization: Bearer <cluster token>` (constant-time compare). With
+//! `require_client_cert`, requests that did not arrive over verified mutual TLS are refused.
+
+use super::{Cluster, PushRequest, get, store::BUCKETS};
+use crate::audit::chain::ct_eq;
+use bytes::Bytes;
+use http::{Method, Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Body;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+
+const MAX_PUSH_BODY: usize = 16 * 1024 * 1024;
+
+pub fn is_cluster_path(path: &str) -> bool {
+    path.starts_with("/cluster/")
+}
+
+fn reply(status: StatusCode, v: &Value) -> Response<Full<Bytes>> {
+    let mut r = Response::new(Full::new(Bytes::from(
+        serde_json::to_vec(v).unwrap_or_default(),
+    )));
+    *r.status_mut() = status;
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/json"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    r
+}
+
+fn error(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    reply(status, &json!({ "error": msg }))
+}
+
+/// Entry point for the admin listener: `if cluster::is_cluster_path(path) { return cluster::handle(req).await }`
+/// (map the body with `.map(|b| b.boxed())` if the caller needs a boxed body). The admin listener is
+/// plain HTTP, so a node with `require_client_cert` refuses cluster calls here.
+pub async fn handle<B>(req: Request<B>) -> Response<Full<Bytes>>
+where
+    B: Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match get() {
+        Some(c) => c.handle(req, false).await,
+        None => error(
+            StatusCode::NOT_FOUND,
+            "cluster mode is not enabled on this node",
+        ),
+    }
+}
+
+impl Cluster {
+    pub async fn handle<B>(self: &Arc<Self>, req: Request<B>, mtls: bool) -> Response<Full<Bytes>>
+    where
+        B: Body,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        if self.cfg.require_client_cert && !mtls {
+            return error(
+                StatusCode::FORBIDDEN,
+                "this node requires mutual TLS for cluster traffic: use its cluster.listen address",
+            );
+        }
+        let authed = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+            .is_some_and(|t| ct_eq(t.trim().as_bytes(), self.token.as_bytes()));
+        if !authed {
+            return error(StatusCode::UNAUTHORIZED, "cluster token required");
+        }
+        let path = req.uri().path().to_string();
+        let query = req.uri().query().unwrap_or("").to_string();
+        match (req.method().clone(), path.as_str()) {
+            (Method::GET, "/cluster/v1/digest") => reply(StatusCode::OK, &json!(self.digest())),
+            (Method::GET, "/cluster/v1/snapshot") => {
+                let buckets = match parse_buckets(&query) {
+                    Ok(b) => b,
+                    Err(e) => return error(StatusCode::BAD_REQUEST, &e),
+                };
+                reply(StatusCode::OK, &json!(self.snapshot(buckets)))
+            }
+            (Method::GET, "/cluster/v1/status") => reply(StatusCode::OK, &json!(self.status())),
+            (Method::POST, "/cluster/v1/changes") => {
+                let body = match Limited::new(req.into_body(), MAX_PUSH_BODY).collect().await {
+                    Ok(b) => b.to_bytes(),
+                    Err(e) => {
+                        return error(StatusCode::PAYLOAD_TOO_LARGE, &format!("body: {e}"));
+                    }
+                };
+                let p: PushRequest = match serde_json::from_slice(&body) {
+                    Ok(p) => p,
+                    Err(e) => return error(StatusCode::BAD_REQUEST, &format!("json: {e}")),
+                };
+                if p.instance == self.instance {
+                    return error(StatusCode::CONFLICT, "push from this node to itself");
+                }
+                let r = self.apply_remote_async(p.from, p.changes).await;
+                reply(StatusCode::OK, &r)
+            }
+            _ => error(StatusCode::NOT_FOUND, "no such cluster endpoint"),
+        }
+    }
+
+    /// Accept loop for `cluster.listen`.
+    pub(super) async fn serve(self: Arc<Self>, l: TcpListener, tls: Option<TlsAcceptor>) {
+        let mtls = tls.is_some() && self.cfg.require_client_cert;
+        tracing::info!(addr = ?l.local_addr().ok(), tls = tls.is_some(), mtls, "cluster listener up");
+        loop {
+            let (stream, peer) = match l.accept().await {
+                Ok(x) => x,
+                Err(e) => {
+                    tracing::warn!(error = %e, "cluster accept failed");
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+            };
+            let me = self.clone();
+            let tls = tls.clone();
+            tokio::spawn(async move {
+                let svc = {
+                    let me = me.clone();
+                    hyper::service::service_fn(move |req| {
+                        let me = me.clone();
+                        async move { Ok::<_, std::convert::Infallible>(me.handle(req, mtls).await) }
+                    })
+                };
+                let mut b = hyper::server::conn::http1::Builder::new();
+                b.timer(TokioTimer::new())
+                    .header_read_timeout(Duration::from_secs(10));
+                let r = match tls {
+                    Some(acc) => {
+                        match tokio::time::timeout(Duration::from_secs(10), acc.accept(stream))
+                            .await
+                        {
+                            Ok(Ok(s)) => b.serve_connection(TokioIo::new(s), svc).await,
+                            Ok(Err(e)) => {
+                                tracing::debug!(error = %e, %peer, "cluster TLS handshake failed");
+                                return;
+                            }
+                            Err(_) => return,
+                        }
+                    }
+                    None => b.serve_connection(TokioIo::new(stream), svc).await,
+                };
+                if let Err(e) = r {
+                    tracing::debug!(error = %e, %peer, "cluster connection error");
+                }
+            });
+        }
+    }
+}
+
+fn parse_buckets(query: &str) -> Result<Option<Vec<usize>>, String> {
+    let Some(v) = query.split('&').find_map(|kv| kv.strip_prefix("buckets=")) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for s in v.split(',').filter(|s| !s.is_empty()) {
+        let b: usize = s.parse().map_err(|_| format!("bucket {s:?}"))?;
+        if b >= BUCKETS {
+            return Err(format!("bucket {b} out of range"));
+        }
+        if !out.contains(&b) {
+            out.push(b);
+        }
+    }
+    Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_query() {
+        assert_eq!(parse_buckets(""), Ok(None));
+        assert_eq!(parse_buckets("buckets=1,5,5"), Ok(Some(vec![1, 5])));
+        assert!(parse_buckets("buckets=64").is_err());
+        assert!(parse_buckets("buckets=x").is_err());
+    }
+}

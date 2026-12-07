@@ -1,0 +1,10 @@
+# One pod per node behind a LoadBalancer that keeps the client IP, cluster without TLS.
+kind: DaemonSet
+upstream: http://app.default.svc.cluster.local:8080
+challengeSecret: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+cluster:
+  enabled: true
+  rateScale: none
+service:
+  type: LoadBalancer
+  externalTrafficPolicy: Local

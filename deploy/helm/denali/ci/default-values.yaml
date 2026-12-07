@@ -1,0 +1,2 @@
+# Minimal install: one pod in front of one Service.
+upstream: http://app.default.svc.cluster.local:8080

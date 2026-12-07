@@ -17,6 +17,7 @@ pub struct Config {
     pub admin: crate::admin::AdminConfig,
     pub auth: crate::auth::AuthConfig,
     pub geoip: crate::geo::GeoConfig,
+    pub cluster: crate::cluster::ClusterConfig,
     #[serde(rename = "route")]
     pub routes: Vec<RouteConfig>,
     #[serde(rename = "rule")]
