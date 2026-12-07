@@ -94,6 +94,7 @@ function openEvent(ev) {
         ['Method', ev.method, true], ['Host', ev.host || '—', true], ['Path', ev.path, true], ['Query', ev.query || '—', true],
         ['User agent', ev.user_agent || '—', true], ['JA4', ev.ja4 || '—', true], ['Body bytes', fmtInt(ev.bytes_in)],
       ])),
+      /\[REDACTED\]/.test(JSON.stringify([ev.query, (ev.findings || []).map((f) => f.evidence)])) ? h('p', { class: 'notice', role: 'note', text: 'Credentials in this request were replaced with [REDACTED] before it was stored.' }) : null,
       h('section', null, h('h3', { text: `Findings (${(ev.findings || []).length})` }),
         (ev.findings || []).length ? h('div', { class: 'col' }, ev.findings.map((f) => h('div', { class: 'finding' },
           h('div', { class: 'row wrap' }, h('span', { class: 'tag', text: f.rule_id }), h('span', { class: 'badge soft', text: catLabel(f.category) }), h('span', { class: 'small muted', text: `score ${f.score} · ${loc(f.location)}` })),

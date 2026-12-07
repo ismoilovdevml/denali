@@ -485,6 +485,32 @@ fn topk_is_bounded_and_keeps_heavy_hitters() {
     assert_eq!(t.top(1)[0].0, "attacker");
 }
 
+/// Keys over 300 bytes are stored truncated; repeats must find that entry (no insert, last_ms kept).
+#[test]
+fn topk_long_keys_hit_the_existing_entry() {
+    let t = stats::TopK::new(64);
+    let long = format!("/{}", "a".repeat(400));
+    for i in 0..100 {
+        t.add(&long, 1000 + i);
+    }
+    let top = t.top(1);
+    assert_eq!(top.len(), 1);
+    assert_eq!(top[0].1, 100);
+    assert_eq!(top[0].2, 1099, "last_ms must follow the newest hit");
+    assert_eq!(t.count(&long), 100, "count() takes the untruncated key");
+    assert_eq!(
+        t.inserts(),
+        1,
+        "repeats of a long key must not take the insert path"
+    );
+    // Multi-byte characters across the cut must not split a char or create a second entry.
+    let wide = "é".repeat(200);
+    t.add(&wide, 5);
+    t.add(&wide, 6);
+    assert_eq!(t.count(&wide), 2);
+    assert_eq!(t.len(), 2);
+}
+
 #[test]
 fn prometheus_text_format_parses() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -620,4 +646,291 @@ pub(crate) fn check_prometheus(text: &str) {
         assert!(last.0.is_infinite(), "{name} has no +Inf bucket");
         assert_eq!(Some(&last.1), counts.get(name), "{name} +Inf != _count");
     }
+}
+
+#[test]
+fn geo_stats_concurrent_one_country_is_exact() {
+    let g = geo_stats::GeoStats::default();
+    let base = now_ms();
+    std::thread::scope(|s| {
+        for t in 0..16u64 {
+            let g = &g;
+            s.spawn(move || {
+                for i in 0..5_000u64 {
+                    let mut e = ev(t * 5_000 + i, Action::Block);
+                    e.ts_ms = base;
+                    e.country = Some("DE".into());
+                    e.asn = Some(64496 + (i % 3) as u32);
+                    e.as_org = Some(format!("Net {}", i % 3));
+                    g.observe(&e);
+                }
+            });
+        }
+    });
+    let c = g.countries_json(10);
+    assert_eq!(c[0]["cc"], "DE");
+    assert_eq!(c[0]["hits"], 80_000);
+    assert_eq!(c[0]["groups"]["exploit"], 80_000);
+    assert_eq!(c[0]["categories"][0]["category"], "sqli");
+    assert_eq!(c[0]["categories"][0]["count"], 80_000);
+    assert_eq!(c[0]["unique_ips"], 250);
+    assert_eq!(c[0]["asn_count"], 3);
+    let top_asn_sum: u64 = c[0]["top_asns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["count"].as_u64().unwrap())
+        .sum();
+    assert_eq!(top_asn_sum, 80_000);
+    let b = g.buckets_json(base);
+    let last = b["buckets"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["countries"]["DE"][0], 80_000);
+    assert_eq!(g.asn_name(64497).as_deref(), Some("Net 1"));
+    // Bad codes are counted as dropped, not stored.
+    let mut e = ev(1, Action::Block);
+    e.country = Some("EUR".into());
+    g.observe(&e);
+    assert_eq!(g.dropped(), 1);
+    assert_eq!(g.country_count(), 1);
+}
+
+#[test]
+fn geo_stats_rollover_folds_into_the_timeline() {
+    let g = geo_stats::GeoStats::default();
+    let t0 = 1_800_000_000_000u64 / geo_stats::BUCKET_MS * geo_stats::BUCKET_MS;
+    for (dt, n) in [
+        (0u64, 3u64),
+        (geo_stats::BUCKET_MS, 2),
+        (2 * geo_stats::BUCKET_MS, 1),
+    ] {
+        for i in 0..n {
+            let mut e = ev(i, Action::Block);
+            e.ts_ms = t0 + dt + 5;
+            e.country = Some("FR".into());
+            g.observe(&e);
+        }
+    }
+    let b = g.buckets_json(t0 + 2 * geo_stats::BUCKET_MS + 10);
+    let bk = b["buckets"].as_array().unwrap();
+    let n = bk.len();
+    assert_eq!(bk[n - 3]["countries"]["FR"][0], 3);
+    assert_eq!(bk[n - 2]["countries"]["FR"][0], 2);
+    assert_eq!(bk[n - 1]["countries"]["FR"][0], 1);
+    // Snapshot round trip keeps aggregates and the timeline.
+    let snap = g.snapshot(t0 + 2 * geo_stats::BUCKET_MS + 10);
+    let g2 = geo_stats::GeoStats::default();
+    g2.restore(&snap, t0 + 2 * geo_stats::BUCKET_MS + 10);
+    assert_eq!(g2.buckets_json(t0 + 2 * geo_stats::BUCKET_MS + 10), b);
+    assert_eq!(g2.countries_json(5), g.countries_json(5));
+}
+
+const JWT: &str =
+    "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJhbGljZSIsImV4cCI6MTk5OTk5OTk5OX0.c2lnbmF0dXJlLXNpZ25hdHVyZQ";
+
+/// A `?token=…&q=1' or 1=1` event keeps the attack evidence but never the token: not in the ring,
+/// the live feed, the chained file (which still verifies) or an export.
+#[tokio::test]
+async fn secrets_are_redacted_before_ring_disk_and_export() {
+    let d = tmpdir("redact");
+    let p = d.join("audit.jsonl");
+    let cfg = AuditConfig {
+        path: Some(p.display().to_string()),
+        hmac_key: Some(String::from_utf8(KEY.to_vec()).unwrap()),
+        ..Default::default()
+    };
+    let a = Auditor::new(&cfg).unwrap();
+    let mut sub = a.subscribe();
+    let mut e = ev(1, Action::Block);
+    e.query = format!("token={JWT}&q=1' or 1=1&api_key=abc123&page=2");
+    e.findings[0].location = Location::Query("q".into());
+    e.findings[0].evidence = "1' or 1=1".into();
+    let mut sess = e.findings[0].clone();
+    sess.location = Location::Cookie("session".into());
+    sess.evidence = "s3cr3t-session-value".into();
+    e.findings.push(sess);
+    a.record(e);
+    a.flush().await;
+
+    let check = |q: &str, ev0: &str, ev1: &str, what: &str| {
+        assert!(
+            !q.contains(JWT) && !q.contains("abc123"),
+            "{what}: token left in {q}"
+        );
+        assert!(q.contains("q=1' or 1=1"), "{what}: attack lost in {q}");
+        assert!(q.contains("page=2"), "{what}: {q}");
+        assert_eq!(ev0, "1' or 1=1", "{what}: attack evidence must stay");
+        assert!(
+            !ev1.contains("s3cr3t"),
+            "{what}: cookie evidence left: {ev1}"
+        );
+    };
+    let r = a.get("ev0001").unwrap();
+    check(
+        &r.query,
+        &r.findings[0].evidence,
+        &r.findings[1].evidence,
+        "ring",
+    );
+    let live = sub.recv().await.unwrap();
+    check(
+        &live.query,
+        &live.findings[0].evidence,
+        &live.findings[1].evidence,
+        "live",
+    );
+
+    let text = std::fs::read_to_string(&p).unwrap();
+    assert!(!text.contains(JWT) && !text.contains("s3cr3t") && !text.contains("abc123"));
+    let v: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    check(
+        v["query"].as_str().unwrap(),
+        v["findings"][0]["evidence"].as_str().unwrap(),
+        v["findings"][1]["evidence"].as_str().unwrap(),
+        "disk",
+    );
+    let r = verify_with_key(&p, Some(KEY)).unwrap();
+    assert!(r.ok, "the chain hashes what is written: {}", r.message);
+
+    // Exports from the ring and from the file.
+    let row = export::csv_row(&a.get("ev0001").unwrap());
+    assert!(!row.contains(JWT) && row.contains("or 1=1"), "{row}");
+    let mut seen = 0;
+    export::scan_audit_file(&p, &export::Window::default(), 10, |ev| {
+        check(
+            &ev.query,
+            &ev.findings[0].evidence,
+            &ev.findings[1].evidence,
+            "file export",
+        );
+        seen += 1;
+        true
+    })
+    .unwrap();
+    assert_eq!(seen, 1);
+}
+
+/// A restart must not reset the overview: totals, series (incl. the daily one), top lists, geo and
+/// the data start are reloaded from the snapshot.
+#[tokio::test]
+async fn statistics_survive_a_restart() {
+    let d = tmpdir("persist");
+    let cfg = AuditConfig {
+        path: Some(d.join("audit.jsonl").display().to_string()),
+        ..Default::default()
+    };
+    assert_eq!(cfg.stats_file(), Some(d.join(persist::FILE_NAME)));
+    let (since, before) = {
+        let a = Auditor::new(&cfg).unwrap();
+        for i in 0..40 {
+            let mut e = ev(
+                i,
+                if i % 4 == 0 {
+                    Action::Block
+                } else {
+                    Action::Allow
+                },
+            );
+            e.country = Some("NL".into());
+            e.asn = Some(64500);
+            e.as_org = Some("Example AS".into());
+            a.record(e);
+        }
+        a.count_low_signal();
+        a.count_low_signal();
+        a.flush().await;
+        let s = a.stats();
+        (s["since_ms"].as_u64().unwrap(), s)
+    };
+    let saved = std::fs::read(d.join(persist::FILE_NAME)).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(v["format"], persist::FORMAT);
+    assert_eq!(v["version"], persist::VERSION);
+    let leftovers = std::fs::read_dir(&d)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .count();
+    assert_eq!(leftovers, 0);
+
+    std::thread::sleep(Duration::from_millis(5));
+    let a = Auditor::new(&cfg).unwrap();
+    let after = a.stats();
+    assert_eq!(
+        after["since_ms"].as_u64().unwrap(),
+        since,
+        "data start is kept"
+    );
+    for k in [
+        "requests",
+        "allow",
+        "block",
+        "findings",
+        "low_signal_allowed",
+    ] {
+        assert_eq!(after["totals"][k], before["totals"][k], "totals.{k}");
+    }
+    assert_eq!(after["totals"]["low_signal_allowed"], 2);
+    for k in ["1m", "1h", "1d"] {
+        let sum = |v: &serde_json::Value| -> u64 {
+            v["series"][k]["requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|x| x.as_u64().unwrap())
+                .sum()
+        };
+        assert_eq!(sum(&after), 40, "series {k}");
+    }
+    assert_eq!(
+        after["series"]["1d"]["requests"].as_array().unwrap().len(),
+        30
+    );
+    assert_eq!(after["top"]["rules"], before["top"]["rules"]);
+    assert_eq!(after["top"]["countries"][0]["key"], "NL");
+    assert_eq!(after["categories"], before["categories"]);
+    assert_eq!(after["latency"]["waf_us"]["count"], 40);
+    let g = a.geo(10);
+    assert_eq!(g["countries"][0]["cc"], "NL");
+    assert_eq!(g["countries"][0]["hits"], 10);
+    assert_eq!(a.persist_json()["loaded_snapshot_saved_ms"], v["saved_ms"]);
+
+    // Another version is ignored, not misread.
+    drop(a);
+    let mut bad = v.clone();
+    bad["version"] = serde_json::json!(persist::VERSION + 1);
+    std::fs::write(d.join(persist::FILE_NAME), bad.to_string()).unwrap();
+    let a = Auditor::new(&cfg).unwrap();
+    assert_eq!(a.stats()["totals"]["requests"], 0);
+    assert!(
+        a.persist_json()["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("version")
+    );
+}
+
+#[tokio::test]
+async fn statistics_are_saved_periodically() {
+    let d = tmpdir("persist-tick");
+    let cfg = AuditConfig {
+        path: None,
+        stats_path: Some(d.join("s.json").display().to_string()),
+        stats_snapshot_secs: 1,
+        ..Default::default()
+    };
+    let a = Auditor::new(&cfg).unwrap();
+    a.record(ev(1, Action::Block));
+    let t = Instant::now();
+    while !d.join("s.json").exists() && t.elapsed() < Duration::from_secs(5) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, snap) = persist::decode(&std::fs::read(d.join("s.json")).unwrap()).unwrap();
+    assert_eq!(snap.actions[Action::Block as usize], 1);
+    assert!(a.persist_json()["saves"].as_u64().unwrap() >= 1);
+    // stats_snapshot_secs = 0 turns persistence off.
+    let off = AuditConfig {
+        stats_snapshot_secs: 0,
+        ..cfg.clone()
+    };
+    assert!(off.stats_file().is_none());
 }

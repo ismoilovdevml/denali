@@ -350,3 +350,34 @@ export function userBusy(root) {
   if (a.matches('input, textarea, select')) return true;
   try { return a.matches(':focus-visible'); } catch { return false; }
 }
+
+// ------------------------------------------------------------------ data coverage (30-day range)
+/** Whether the statistics reach far enough back for the 30-day range, with a reason when not. */
+export function rangeCoverage(st, key) {
+  if (key !== '30d' || !st) return { ok: true, why: '' };
+  const have = st.now_ms - st.since_ms;
+  if (have > 7 * 86400e3) return { ok: true, why: '' };
+  const p = (st.audit && st.audit.stats_persistence) || {};
+  const kept = p.enabled ? 'Statistics are saved every ' + (p.interval_secs || 60) + ' s and survive restarts, so this fills in over time.'
+    : 'Statistics are not saved (no audit log path or stats_path), so a restart starts them again.';
+  return { ok: false, why: `30 days needs more than 7 days of statistics; they start ${fmtTime(st.since_ms, true)} (${fmtAgo(st.since_ms)}). ${kept}` };
+}
+
+/** Grey out range buttons the data does not cover; returns the range to use (falls back to 7d). */
+export function applyCoverage(group, st, current, fallback = '7d') {
+  let use = current;
+  for (const b of group.querySelectorAll('button')) {
+    const c = rangeCoverage(st, b.dataset.v);
+    b.disabled = !c.ok;
+    b.classList.toggle('na', !c.ok);
+    b.title = c.ok ? (b.dataset.title || '') : c.why;
+    if (!c.ok && b.dataset.v === current) use = fallback;
+  }
+  if (use !== current) {
+    for (const b of group.querySelectorAll('button')) {
+      b.setAttribute('aria-checked', String(b.dataset.v === use));
+      b.tabIndex = b.dataset.v === use ? 0 : -1;
+    }
+  }
+  return use;
+}

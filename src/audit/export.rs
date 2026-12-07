@@ -109,6 +109,9 @@ pub struct Window {
     pub from_ms: u64,
     /// 0 = open-ended.
     pub to_ms: u64,
+    /// Applied to records read from the audit file, so files written before redaction was on (or
+    /// with fewer names) are exported redacted too.
+    pub redactor: Option<super::redact::Redactor>,
 }
 
 impl Window {
@@ -143,9 +146,12 @@ pub fn scan_audit_file(
             if line.starts_with("{\"action\":") || line.contains("\"kind\":\"admin\"") {
                 continue;
             }
-            let Ok(ev) = serde_json::from_str::<Event>(&line) else {
+            let Ok(mut ev) = serde_json::from_str::<Event>(&line) else {
                 continue;
             };
+            if let Some(r) = &w.redactor {
+                r.event(&mut ev);
+            }
             if !w.matches(&ev) {
                 continue;
             }

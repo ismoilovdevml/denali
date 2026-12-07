@@ -1,14 +1,14 @@
 // Reports & export: printable report (browser "Save as PDF"), event export (CSV / JSON) with
 // filters, event explorer and the audit chain head.
-import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, badge, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL } from '../lib.js';
+import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, badge, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL, applyCoverage } from '../lib.js';
 import { downsample } from '../charts.js';
 
-const PERIODS = { '1h': ['Last hour', '10s', 3600e3], '24h': ['Last 24 hours', '1m', 86400e3], '7d': ['Last 7 days', '1h', 7 * 86400e3] };
+const PERIODS = { '1h': ['Last hour', '10s', 3600e3], '24h': ['Last 24 hours', '1m', 86400e3], '7d': ['Last 7 days', '1h', 7 * 86400e3], '30d': ['Last 30 days', '1d', 30 * 86400e3] };
 const SECTIONS = [['kpis', 'Key figures'], ['traffic', 'Traffic chart'], ['attacks', 'Top attack types'], ['countries', 'Top source countries'], ['bots', 'AI agents'], ['ips', 'Top offending IPs'], ['audit', 'Audit chain head']];
 const sum = (a) => a.reduce((x, y) => x + y, 0);
 
 export function render(root, ctx, params) {
-  ctx.setHeader('Reports & export', 'A printable summary for a period, and the raw events as CSV or JSON.');
+  ctx.setHeader('Reports & export', 'A summary for a period as XLSX, PDF or print, and the raw events as CSV or JSON.');
   let period = '24h';
   const on = new Set(SECTIONS.map((x) => x[0]));
   let audit = null;
@@ -16,26 +16,40 @@ export function render(root, ctx, params) {
 
   // ---------------------------------------------------------------- builder
   const periodSeg = radioGroup(Object.entries(PERIODS).map(([k, v]) => [k, v[0]]), period, (v) => { period = v; drawPaper(); }, { label: 'Report period' });
+  let repSource = 'memory';
+  const repSrcSeg = radioGroup([['memory', 'Recent (memory)'], ['audit', 'Audit log on disk']], repSource, (v) => { repSource = v; setReportLinks(); }, { label: 'Event table source' });
+  const xlsxBtn = h('a', { class: 'btn', download: '' }, icon('download', 16), 'Download XLSX');
+  const pdfBtn = h('a', { class: 'btn', download: '' }, icon('download', 16), 'Download PDF');
+  function setReportLinks() {
+    const p = { period, source: repSource, events: 200 };
+    xlsxBtn.href = '/api/report?' + qs({ ...p, format: 'xlsx' });
+    pdfBtn.href = '/api/report?' + qs({ ...p, format: 'pdf' });
+    xlsxBtn.setAttribute('aria-label', `Download the ${PERIODS[period][0].toLowerCase()} report as an Excel workbook`);
+    pdfBtn.setAttribute('aria-label', `Download the ${PERIODS[period][0].toLowerCase()} report as PDF`);
+  }
   const checks = h('div', { class: 'col' }, SECTIONS.map(([k, l]) => {
     const c = h('input', { type: 'checkbox', checked: true, id: 'sec-' + k });
     c.addEventListener('change', () => { if (c.checked) on.add(k); else on.delete(k); drawPaper(); });
     return h('label', { class: 'row', for: 'sec-' + k, style: { 'min-height': '32px', 'font-weight': '600' } }, c, l);
   }));
-  const printBtn = h('button', { class: 'btn primary', type: 'button' }, icon('print', 16), 'Print / Save as PDF');
+  const printBtn = h('button', { class: 'btn primary', type: 'button' }, icon('print', 16), 'Print preview');
   printBtn.addEventListener('click', () => window.print());
+  const statsNote = h('p', { class: 'small muted' });
   const builder = h('section', { class: 'glass card card-in no-print' },
-    h('div', null, h('h2', { text: 'Build a report' }), h('p', { class: 'card-sub', text: 'The preview is the report. Your browser saves it as PDF from the print dialog.' })),
+    h('div', null, h('h2', { text: 'Build a report' }), h('p', { class: 'card-sub', text: 'Download it as a workbook or a PDF made by the server, or print the preview.' })),
     h('div', { class: 'col' }, h('b', { class: 'small', text: 'Period' }), periodSeg),
-    h('div', { class: 'col' }, h('b', { class: 'small', text: 'Sections' }), checks),
-    printBtn,
-    h('p', { class: 'small muted', text: 'Figures come from the in-memory counters of this process (since it started); the audit log on disk holds the full history.' }));
+    h('div', { class: 'col' }, h('b', { class: 'small', text: 'Sections (preview and print)' }), checks),
+    h('div', { class: 'col' }, h('b', { class: 'small', text: 'Most severe events from' }), repSrcSeg),
+    h('div', { class: 'row wrap' }, xlsxBtn, pdfBtn, printBtn),
+    h('p', { class: 'small muted', text: 'XLSX and PDF hold the key figures, top attack types, countries, AI agents, offending IPs and the 200 most severe events of the period. Spreadsheet cells that would run as formulas are neutralised.' }),
+    statsNote);
 
   // ---------------------------------------------------------------- export
   const f = { action: params.action || '', category: params.category || '', ip: params.ip || '', country: params.country || '', q: params.q || '', span: params.ip || params.q || params.country ? 'all' : '24h', format: 'csv', source: 'memory' };
   const ctl = (el, k) => { el.value = f[k]; el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { f[k] = el.value; refresh(); }); return el; };
   const action = ctl(h('select', { 'aria-label': 'Action' }, [['', 'All actions'], ['!allow', 'Not allowed'], ['block', 'Blocked'], ['challenge', 'Challenged'], ['log', 'Logged'], ['allow', 'Allowed'], ['monitored', 'Would block (monitor)']].map(([v, l]) => h('option', { value: v, text: l }))), 'action');
   const category = ctl(h('select', { 'aria-label': 'Category' }, h('option', { value: '', text: 'All categories' }), Object.keys(CATEGORY).map((c) => h('option', { value: c, text: catLabel(c) }))), 'category');
-  const span = ctl(h('select', { 'aria-label': 'Period' }, [['1h', 'Last hour'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['all', 'Everything']].map(([v, l]) => h('option', { value: v, text: l }))), 'span');
+  const span = ctl(h('select', { 'aria-label': 'Period' }, [['1h', 'Last hour'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days'], ['all', 'Everything']].map(([v, l]) => h('option', { value: v, text: l }))), 'span');
   const ip = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'IP (end with * for a prefix)', 'aria-label': 'Client IP' }), 'ip');
   const country = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'Country, e.g. DE', maxlength: 2, 'aria-label': 'Country code', style: { width: '130px' } }), 'country');
   const q = ctl(h('input', { type: 'search', class: 'grow', placeholder: 'Search path, query, user agent, rule, evidence, event id', 'aria-label': 'Search' }), 'q');
@@ -44,8 +58,10 @@ export function render(root, ctx, params) {
   const download = h('a', { class: 'btn primary', download: '' }, icon('download', 16), 'Download');
   const previewInfo = h('p', { class: 'small muted', 'aria-live': 'polite' });
   const table = h('div', { class: 'table-wrap', style: { 'max-height': '560px', 'overflow-y': 'auto' } });
+  const redactNote = h('p', { class: 'notice', role: 'note', hidden: true });
   const exportCard = h('section', { class: 'glass card card-in no-print' },
     h('div', null, h('h2', { text: 'Export events' }), h('p', { class: 'card-sub', text: 'Streams straight from the server. CSV cells that a spreadsheet would run as formulas are neutralised.' })),
+    redactNote,
     h('div', { class: 'row wrap' }, action, category, span, ip, country, q),
     h('div', { class: 'row wrap between' }, h('div', { class: 'row wrap' }, fmtSeg, srcSeg), download),
     previewInfo, table);
@@ -55,7 +71,7 @@ export function render(root, ctx, params) {
   mount(root, h('div', { class: 'grid g-2-1' }, builder, h('div', { class: 'wide col gap16' }, paper)), exportCard, auditCard);
 
   function windowMs() {
-    const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3 }[f.span];
+    const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 }[f.span];
     return span ? Date.now() - span : 0;
   }
   async function refresh() {
@@ -84,6 +100,17 @@ export function render(root, ctx, params) {
   function drawPaper() {
     const st = ctx.stats;
     if (!st) return;
+    period = applyCoverage(periodSeg, st, period);
+    setReportLinks();
+    const pers = (st.audit && st.audit.stats_persistence) || {};
+    statsNote.textContent = `Figures come from the statistics counters, which start ${fmtTime(st.since_ms, true)}${pers.enabled ? ' and are saved every ' + (pers.interval_secs || 60) + ' s, so restarts keep them' : ' and live in memory: a restart starts them again'}. The audit log on disk holds every non-allowed event.`;
+    const red = st.audit && st.audit.redaction;
+    redactNote.hidden = !red;
+    if (red) {
+      mount(redactNote, red.enabled
+        ? h('span', null, h('b', { text: 'Secrets are redacted. ' }), `Values of ${red.params.slice(0, 8).join(', ')}${red.params.length > 8 ? ` and ${red.params.length - 8} more` : ''} and similar parameters, JWTs and long hex or base64 strings in queries and evidence are stored as ${red.mark} (${fmtInt(red.events_redacted)} events so far). Exports never contain the original values.`)
+        : h('span', null, h('b', { text: 'Redaction is off. ' }), 'Tokens, keys and passwords in query strings are stored as sent. Set [audit] redact = true.'));
+    }
     const [label, key, spanMs] = PERIODS[period];
     const ser = st.series[key];
     const req = sum(ser.requests), blk = sum(ser.blocked), chl = sum(ser.challenged), lg = sum(ser.logged);

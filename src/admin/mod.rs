@@ -13,6 +13,7 @@ mod console;
 mod export;
 mod http_util;
 pub mod overrides;
+mod report;
 #[cfg(test)]
 mod tests;
 
@@ -314,8 +315,14 @@ impl Admin {
                 let id = percent_decode(&p["/api/rules/".len()..]);
                 console::delete_rule(st, &id, &actor).await
             }
+            (&Method::PUT, p) if p.starts_with("/api/rules/") => {
+                let id = percent_decode(&p["/api/rules/".len()..]);
+                console::update_rule(st, &id, req, &actor).await
+            }
             (&Method::POST, "/api/inspect") => console::inspect(st, req).await,
             (&Method::GET, "/api/export") => export::export(st, &query),
+            (&Method::GET, "/api/report") => report::report(st, &query).await,
+            (&Method::GET, "/api/sinks") => json_ok(&st.audit.sinks_json()),
             (&Method::GET, "/api/overrides") => json_ok(&console::overrides_json(st)),
             (&Method::DELETE, "/api/overrides") => {
                 let section = parse_query(&query)

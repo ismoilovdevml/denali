@@ -1,9 +1,9 @@
 // Overview: KPIs, traffic, posture, live map, event stream and top lists. Every figure is real.
-import { h, s, mount, icon, api, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, badge, barRow, radioGroup, POLICY_LABEL, userBusy } from '../lib.js';
+import { h, s, mount, icon, api, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage } from '../lib.js';
 import { areaChart, sparkline, ring, downsample } from '../charts.js';
 import { centroid, proj, arcPath } from '../geo.js';
 
-const RANGES = { '1h': { label: 'Last hour', key: '10s', points: 360 }, '24h': { label: 'Last 24 hours', key: '1m', points: 1440 }, '7d': { label: 'Last 7 days', key: '1h', points: 168 } };
+const RANGES = { '1h': { label: 'Last hour', key: '10s', points: 360 }, '24h': { label: 'Last 24 hours', key: '1m', points: 1440 }, '7d': { label: 'Last 7 days', key: '1h', points: 168 }, '30d': { label: 'Last 30 days', key: '1d', points: 30 } };
 let range = '24h';
 
 function greeting() {
@@ -18,7 +18,7 @@ function rangeTotals(st) {
   const ser = st.series[RANGES[range].key];
   const req = sum(ser.requests), blk = sum(ser.blocked), chl = sum(ser.challenged);
   let prev = null;
-  const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3 }[range];
+  const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 }[range];
   const covered = st.now_ms - st.since_ms >= 2 * span;
   if (covered && range === '1h') {
     const m = st.series['1m'];
@@ -48,7 +48,7 @@ export function render(root, ctx) {
   // ---------------------------------------------------------------- toolbar
   const rangeSeg = radioGroup(Object.entries(RANGES).map(([k, v]) => [k, k]), range, (k) => { range = k; if (ctx.stats) update(ctx.stats); },
     { cls: 'seg glass-dark', label: 'Time range' });
-  for (const b of rangeSeg.querySelectorAll('button')) b.title = RANGES[b.dataset.v].label;
+  for (const b of rangeSeg.querySelectorAll('button')) { b.dataset.title = RANGES[b.dataset.v].label; b.title = b.dataset.title; }
   const uam = h('button', { class: 'uam glass-dark', type: 'button', role: 'switch', 'aria-checked': 'false' }, icon('bolt', 16), 'Under-attack mode', h('span', { class: 'switch', 'aria-hidden': 'true' }));
   uam.addEventListener('click', async () => {
     const next = uam.getAttribute('aria-checked') !== 'true';
@@ -123,12 +123,13 @@ export function render(root, ctx) {
   // ---------------------------------------------------------------- render functions
   function update(st) {
     const sys = st.system || {};
+    range = applyCoverage(rangeSeg, st, range);
     const t = rangeTotals(st);
     const R = RANGES[range];
     ctx.setHeader(`${greeting()}, Admin`,
       [st.mode === 'monitor' ? 'Monitor mode: nothing is blocked' : 'Blocking mode', sys.under_attack ? 'under-attack mode on' : null,
         `${fmtInt(sys.custom_rules || 0)} custom rule${sys.custom_rules === 1 ? '' : 's'}`, sys.geoip ? 'GeoIP on' : 'GeoIP off',
-        `up ${fmtDur(st.uptime_secs)}`].filter(Boolean).join(' · '));
+        `up ${fmtDur(st.uptime_secs)}`, st.audit && st.audit.stats_persistence && st.audit.stats_persistence.loaded_ms ? 'statistics restored after restart' : null].filter(Boolean).join(' · '));
     uam.setAttribute('aria-checked', String(!!sys.under_attack));
     uam.title = sys.challenge_enabled === false ? 'The proof-of-work challenge is switched off in AI Bot Shield, so under-attack mode has no effect.' : '';
 
@@ -145,7 +146,9 @@ export function render(root, ctx) {
     k3.val.textContent = fmtInt(t.chl);
     mount(k3.spark, sparkline(ds(t.ser.challenged), 'var(--c-ai)'));
     const aiHits = Object.values((st.bot && st.bot.ai_crawlers) || {}).reduce((a, b) => a + b, 0);
-    k3.note.textContent = `${fmtNum(aiHits)} AI-crawler requests since start`;
+    const low = (st.totals && st.totals.low_signal_allowed) || 0;
+    k3.note.textContent = `${fmtNum(aiHits)} AI-crawler requests · ${fmtNum(low)} allowed with a low bot signal`;
+    k3.note.title = 'Allowed requests whose only finding was a low bot-suspicion score are counted here instead of being logged as events.';
     const w = st.latency.waf_us;
     k4.val.textContent = w.recent.count ? fmtUs(w.recent.p95) : w.count ? fmtUs(w.p95) : '—';
     mount(k4.spark, null);
@@ -157,7 +160,7 @@ export function render(root, ctx) {
     const reqs = dsF(t.ser.requests), blk = dsF(t.ser.blocked), chl = dsF(t.ser.challenged);
     const allowed = reqs.map((v, i) => Math.max(0, v - blk[i] - chl[i]));
     const step = t.ser.step_ms * factor;
-    parts.chartSub.textContent = `${R.label} · requests per ${step >= 3600e3 ? 'hour' : step >= 60e3 ? step / 60e3 + ' min' : step / 1e3 + ' s'}${st.since_ms > t.ser.start_ms ? ' · data since start ' + fmtAgo(st.since_ms) : ''}`;
+    parts.chartSub.textContent = `${R.label} · requests per ${step >= 86400e3 ? 'day' : step >= 3600e3 ? 'hour' : step >= 60e3 ? step / 60e3 + ' min' : step / 1e3 + ' s'}${st.since_ms > t.ser.start_ms ? ' · data since ' + fmtAgo(st.since_ms) : ''}`;
     disposeChart();
     disposeChart = areaChart(parts.chart, {
       series: [
@@ -171,7 +174,7 @@ export function render(root, ctx) {
     for (let i = 0; i <= 6; i++) {
       const ms = t.ser.start_ms + ((t.ser.requests.length * t.ser.step_ms) * i) / 6;
       const d = new Date(ms);
-      labels.push(i === 6 ? 'now' : range === '7d' ? d.toLocaleDateString('en-GB', { weekday: 'short' }) : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
+      labels.push(i === 6 ? 'now' : range === '30d' ? d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : range === '7d' ? d.toLocaleDateString('en-GB', { weekday: 'short' }) : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
     }
     mount(parts.axis, labels.map((l) => h('span', { text: l })));
 
