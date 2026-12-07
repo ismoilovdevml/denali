@@ -1,6 +1,6 @@
 // Rules & policies: detection catalog, custom rules + builder (dry run, TOML), request tester,
 // rate limits and IP bans.
-import { h, mount, icon, api, toast, confirmBox, copyText, fmtInt, fmtNum, fmtAgo, fmtDur, fmtTime, catLabel, badge, radioGroup, debounce, POLICY_LABEL } from '../lib.js';
+import { h, mount, icon, api, toast, confirmBox, copyText, fmtInt, fmtNum, fmtAgo, fmtDur, fmtTime, catLabel, badge, radioGroup, debounce, POLICY_LABEL, can, cannotText } from '../lib.js';
 
 // Condition fields of a [[rule]] (src/rules.rs). list = comma-separated values, map = header name + regex.
 const FIELDS = [
@@ -50,7 +50,7 @@ export function render(root, ctx, params) {
     h('div', { class: 'grid g-2-1' },
       h('section', { class: 'glass card card-in' },
         h('div', { class: 'row between' }, h('div', null, h('h2', { text: 'Custom rules' }), h('p', { class: 'card-sub', text: 'Evaluated top to bottom, before the detection engine.' })),
-          h('button', { class: 'btn deep sm', type: 'button', onclick: () => { selected = null; editing = null; draft = blankDraft(); drawList(); drawEditor(); } }, icon('plus', 15), 'New rule')),
+          h('button', { class: 'btn deep sm', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => { selected = null; editing = null; draft = blankDraft(); drawList(); drawEditor(); } }, icon('plus', 15), 'New rule')),
         listBox),
       h('section', { class: 'glass card card-in wide' }, editor)),
     h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Test a request' }), h('p', { class: 'card-sub', text: 'Runs your custom rules and the detection engine on a request you write. Nothing is sent to the upstream.' })), tester),
@@ -97,6 +97,10 @@ export function render(root, ctx, params) {
   const tomlBox = h('pre', { class: 'code', hidden: true });
   const runDry = debounce(async () => {
     const rule = draftRule();
+    if (!can('analyze')) {
+      mount(dryBox, h('b', { text: 'Dry run against the events in memory' }), h('span', { text: cannotText('analyze') }));
+      return;
+    }
     if (!draft.conds.some((c) => (c.value || '').trim())) {
       mount(dryBox, h('b', { text: 'Dry run against the events in memory' }), h('span', { text: 'Fill in a condition to see which recent requests the rule would match.' }));
       return;
@@ -128,9 +132,9 @@ export function render(root, ctx, params) {
         h('dl', { class: 'kv' }, h('dt', { text: 'Priority' }), h('dd', { text: String(r.priority) }), h('dt', { text: 'Hits since start' }), h('dd', { text: fmtInt(r.hits) }), h('dt', { text: 'State' }), h('dd', { text: r.enabled ? 'enabled' : 'disabled (enabled = false)' })),
         h('div', { class: 'col' }, h('div', { class: 'row between' }, h('b', { class: 'small', text: 'As TOML' }), h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(r.toml) }, icon('copy', 15), 'Copy')), h('pre', { class: 'code', text: r.toml })),
         h('div', { class: 'row wrap' },
-          r.source === 'console' ? h('button', { class: 'btn primary', type: 'button', onclick: () => { draft = fromRule(r.rule); draft.id = r.id; editing = r.id; selected = null; drawList(); drawEditor(); } }, 'Edit') : null,
-          h('button', { class: 'btn', type: 'button', onclick: () => { draft = fromRule(r.rule); draft.id = r.id + '-copy'; selected = null; editing = null; drawList(); drawEditor(); } }, 'Duplicate into a new rule'),
-          r.source === 'console' ? h('button', { class: 'btn danger', type: 'button', onclick: () => del(r.id) }, icon('trash', 15), 'Delete') : h('span', { class: 'small muted', text: 'Edit denali.toml and reload to change this rule.' })));
+          r.source === 'console' ? h('button', { class: 'btn primary', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => { draft = fromRule(r.rule); draft.id = r.id; editing = r.id; selected = null; drawList(); drawEditor(); } }, 'Edit') : null,
+          h('button', { class: 'btn', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => { draft = fromRule(r.rule); draft.id = r.id + '-copy'; selected = null; editing = null; drawList(); drawEditor(); } }, 'Duplicate into a new rule'),
+          r.source === 'console' ? h('button', { class: 'btn danger', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => del(r.id) }, icon('trash', 15), 'Delete') : h('span', { class: 'small muted', text: 'Edit denali.toml and reload to change this rule.' })));
       return;
     }
     const editRule = editing && data.custom.find((r) => r.id === editing);
@@ -162,7 +166,7 @@ export function render(root, ctx, params) {
       if (!tomlBox.hidden) { tomlBox.hidden = true; toml.textContent = 'View as TOML'; return; }
       try { const r = await api('/api/rules/toml', { method: 'POST', json: { rule: draftRule() } }); tomlBox.textContent = r.toml; tomlBox.hidden = false; toml.textContent = 'Hide TOML'; } catch (e) { toast(e.message, true); }
     });
-    const save = h('button', { class: 'btn primary', type: 'submit', text: editing ? 'Save changes' : 'Create rule' });
+    const save = h('button', { class: 'btn primary', type: 'submit', dataset: { need: 'manage_rules' }, text: editing ? 'Save changes' : 'Create rule' });
     const cancel = editing ? h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => { selected = editing; editing = null; draft = blankDraft(); drawList(); drawEditor(); } }) : null;
     const form = h('form', { class: 'col gap16' },
       h('div', null, h('span', { class: 'small', style: { color: 'var(--link)', 'font-weight': '700', 'letter-spacing': '.08em', 'text-transform': 'uppercase' }, text: editing ? `Editing · priority ${editRule.priority}` : 'New rule' }), h('h2', { text: editing ? `Edit ${editing}` : 'Rule builder' })),
@@ -216,7 +220,7 @@ export function render(root, ctx, params) {
     const headers = h('textarea', { rows: 3, placeholder: 'User-Agent: curl/8\nContent-Type: application/json', 'aria-label': 'Headers, one per line' });
     const body = h('textarea', { rows: 3, placeholder: 'Request body (optional)', 'aria-label': 'Body' });
     const out = h('div', { class: 'col gap12', 'aria-live': 'polite' });
-    const run = h('button', { class: 'btn primary', type: 'submit', text: 'Inspect' });
+    const run = h('button', { class: 'btn primary', type: 'submit', dataset: { need: 'analyze' }, text: 'Inspect' });
     const form = h('form', { class: 'col gap12' },
       h('div', { class: 'row wrap' }, method, url, ip, run),
       h('div', { class: 'grid g-2-1' }, h('label', { class: 'field' }, h('span', { text: 'Headers' }), headers), h('label', { class: 'field' }, h('span', { text: 'Body' }), body)), out);
@@ -286,7 +290,7 @@ export function render(root, ctx, params) {
     const ip = h('input', { type: 'text', class: 'mono', placeholder: '203.0.113.7 or 2001:db8::1', 'aria-label': 'IP address to ban', required: true });
     const dur = h('select', { 'aria-label': 'Ban duration' }, [[600, '10 minutes'], [3600, '1 hour'], [86400, '24 hours'], [604800, '7 days'], [0, 'Permanent']].map(([v, l]) => h('option', { value: v, text: l, selected: v === 3600 })));
     const reason = h('input', { type: 'text', class: 'grow', placeholder: 'Reason (optional)', 'aria-label': 'Reason', maxlength: 200 });
-    const form = h('form', { class: 'row wrap' }, ip, dur, reason, h('button', { class: 'btn danger', type: 'submit', text: 'Ban IP' }));
+    const form = h('form', { class: 'row wrap', dataset: { need: 'manage_bans' } }, ip, dur, reason, h('button', { class: 'btn danger', type: 'submit', text: 'Ban IP' }));
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       try { await api('/api/bans', { method: 'POST', json: { ip: ip.value.trim(), secs: Number(dur.value), reason: reason.value } }); toast(`${ip.value.trim()} banned`); drawBans(); ctx.refreshStats(); } catch (er) { toast(er.message, true); }
@@ -298,7 +302,7 @@ export function render(root, ctx, params) {
         const exp = h('td', { class: 'num nowrap' });
         cells.push([exp, b.until_ms ? b.until_ms + skew : 0]);
         return h('tr', null, h('td', { class: 'mono nowrap', text: b.ip }), h('td', { class: 'path' }, h('span', { title: b.reason, text: b.reason })), h('td', { class: 'small nowrap', text: fmtTime(b.created_ms, true) }), exp,
-          h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', text: 'Lift ban', 'aria-label': `Lift the ban on ${b.ip}`, onclick: () => lift(b.ip) })));
+          h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_bans' }, text: 'Lift ban', 'aria-label': `Lift the ban on ${b.ip}`, onclick: () => lift(b.ip) })));
       })))) : h('p', { class: 'empty', text: 'No active bans.' }));
     const tick = () => { for (const [el, until] of cells) el.textContent = until ? (until > Date.now() ? fmtDur((until - Date.now()) / 1000) : 'expired') : 'permanent'; };
     tick();

@@ -1119,3 +1119,24 @@ async fn websocket_survives_until_shutdown_deadline() {
     );
     assert!(t.elapsed() < Duration::from_millis(500));
 }
+
+/// Under-attack mode refuses a client that cannot run the browser check with an explanation page
+/// (the bot guard's message), not the generic block page.
+#[tokio::test]
+async fn under_attack_non_browser_gets_the_explanation_page() {
+    let (addr, state) = spawn_denali(
+        "[bot]\nchallenge_all = true\nchallenge_enabled = true\nheuristics_enabled = false\n",
+    )
+    .await;
+    let req = "GET /data HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+    let (st, body) = send(addr, req).await;
+    assert_eq!(st, 403, "{body}");
+    assert!(body.contains(denali::bot::NO_JS_MESSAGE), "{body}");
+    assert!(body.contains("Reference: "), "{body}");
+    let ev = &state.audit.recent(&Default::default())[0];
+    assert!(body.contains(&ev.id), "the page names the event id");
+    // A browser navigation still gets the challenge, not the explanation.
+    let (_, body) = send(addr, &get("/")).await;
+    assert!(body.contains("Checking your browser"), "{body}");
+    assert!(!body.contains(denali::bot::NO_JS_MESSAGE));
+}

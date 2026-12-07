@@ -1,5 +1,5 @@
 // Settings: appearance, protection mode, console overrides, configuration, session and audit.
-import { h, mount, icon, api, store, toast, confirmBox, copyText, fmtInt, fmtTime, fmtAgo, THEMES, currentTheme, setTheme, radioGroup } from '../lib.js';
+import { h, mount, icon, api, store, toast, confirmBox, copyText, fmtInt, fmtTime, fmtAgo, fmtDur, THEMES, currentTheme, setTheme, radioGroup, can, cannotText } from '../lib.js';
 
 let tab = 'appearance';
 
@@ -7,9 +7,10 @@ export function render(root, ctx) {
   ctx.setHeader('Settings', 'Look and feel, enforcement mode, changes made in the console, configuration and audit trail.');
   const panel = h('div', { class: 'col gap16', role: 'tabpanel', id: 'settings-panel' });
   const tabs = h('div', { class: 'tabs glass-dark', role: 'tablist', 'aria-label': 'Settings sections' });
-  const TABS = [['appearance', 'Appearance'], ['protection', 'Protection'], ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy']];
+  const TABS = [['appearance', 'Appearance'], ['protection', 'Protection'], ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy'], ...(store.authRequired && can('manage_auth') ? [['identity', 'Identity']] : [])];
+  if (!TABS.some((t) => t[0] === tab)) tab = 'appearance';
   const btns = TABS.map(([k, l], i) => {
-    const b = h('button', { class: 'seg-tab', type: 'button', role: 'tab', id: 'tab-' + k, 'aria-controls': 'settings-panel', 'aria-selected': String(k === tab), tabindex: k === tab ? '0' : '-1', text: l });
+    const b = h('button', { class: 'seg-tab', type: 'button', role: 'tab', id: 'tab-' + k, 'aria-controls': 'settings-panel', 'aria-selected': String(k === tab), tabindex: k === tab ? '0' : '-1', text: l, dataset: k === 'config' ? { need: 'read_config' } : undefined });
     b.addEventListener('click', () => select(k));
     b.addEventListener('keydown', (e) => {
       const d = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
@@ -25,7 +26,7 @@ export function render(root, ctx) {
     tab = k;
     for (const b of btns) { const on = b.id === 'tab-' + k; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; }
     panel.setAttribute('aria-labelledby', 'tab-' + k);
-    ({ appearance, protection, config, audit, sinks })[k]();
+    ({ appearance, protection, config, audit, sinks, identity })[k]();
   }
 
   function appearance() {
@@ -54,7 +55,8 @@ export function render(root, ctx) {
       ctx.refreshStats();
       protection();
     }, { label: 'Enforcement mode' });
-    const reload = h('button', { class: 'btn', type: 'button' }, icon('refresh', 16), 'Reload denali.toml');
+    modeSeg.dataset.need = 'set_mode';
+    const reload = h('button', { class: 'btn', type: 'button', dataset: { need: 'reload_config' } }, icon('refresh', 16), 'Reload denali.toml');
     reload.addEventListener('click', async () => {
       reload.disabled = true;
       try { await api('/api/reload', { method: 'POST' }); toast('Configuration reloaded; console changes kept on top'); ctx.refreshStats(); } catch (e) { toast(e.message, true); } finally { reload.disabled = false; }
@@ -65,7 +67,7 @@ export function render(root, ctx) {
       if (!(await confirmBox(`Discard ${label}?`, 'Denali falls back to what denali.toml says. Bans made in the console are lifted.', 'Discard', true))) return;
       try { await api('/api/overrides?section=' + section, { method: 'DELETE' }); toast('Console changes discarded'); ctx.refreshStats(); protection(); } catch (e) { toast(e.message, true); }
     };
-    const row = (label, value, section) => [h('dt', { text: label }), h('dd', { class: 'row between' }, h('span', { text: value }), section && value !== 'none' ? h('button', { class: 'linkbtn', type: 'button', text: 'Discard', 'aria-label': `Discard ${label}`, onclick: () => discard(section, label.toLowerCase()) }) : null)];
+    const row = (label, value, section) => [h('dt', { text: label }), h('dd', { class: 'row between' }, h('span', { text: value }), section && value !== 'none' ? h('button', { class: 'linkbtn', type: 'button', dataset: { need: 'clear_overrides' }, text: 'Discard', 'aria-label': `Discard ${label}`, onclick: () => discard(section, label.toLowerCase()) }) : null)];
     mount(panel,
       h('div', { class: 'grid g-2-1' },
         h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Enforcement mode' }), h('p', { class: 'card-sub', text: mode.mode === 'monitor' ? 'Monitor: everything is inspected and logged, nothing is blocked.' : 'Block: requests over the anomaly threshold are blocked; bots may be challenged.' })), modeSeg),
@@ -79,10 +81,11 @@ export function render(root, ctx) {
           row('Rules', o.rules.length ? `${o.rules.length}: ${o.rules.map((r) => r.id).join(', ')}` : 'none', 'rules'),
           row('Bans', o.bans.length ? String(o.bans.length) : 'none', 'bans'),
           h('dt', { text: 'Last change' }), h('dd', { text: o.updated_ms ? fmtTime(o.updated_ms, true) : 'never' })),
-        !ov.empty ? h('button', { class: 'btn danger', type: 'button', onclick: () => discard('all', 'all console changes') }, 'Discard all console changes') : null));
+        !ov.empty ? h('button', { class: 'btn danger', type: 'button', dataset: { need: 'clear_overrides' }, onclick: () => discard('all', 'all console changes') }, 'Discard all console changes') : null));
   }
 
   async function config() {
+    if (!can('read_config')) { mount(panel, h('p', { class: 'empty-box glass', text: cannotText('read_config') })); return; }
     let cfg;
     try { cfg = await api('/api/config'); } catch (e) { mount(panel, h('p', { class: 'form-err', text: e.message })); return; }
     const text = JSON.stringify(cfg, null, 2);
@@ -155,6 +158,66 @@ export function render(root, ctx) {
             h('dt', { text: 'Loaded at start' }), h('dd', { text: per.loaded_ms ? `snapshot from ${fmtTime(per.loaded_snapshot_saved_ms, true)}` : 'no snapshot' }),
             per.last_error ? h('dt', { text: 'Last error' }) : null, per.last_error ? h('dd', { class: 'sink-err', text: per.last_error }) : null))));
     sinkTimer = setInterval(() => { if (tab === 'sinks' && panel.isConnected && !document.hidden) sinks(); else if (!panel.isConnected) clearInterval(sinkTimer); }, 5000);
+  }
+
+  // ---------------------------------------------------------------- identity (admin)
+  async function identity() {
+    clearInterval(sinkTimer);
+    let p, ss;
+    try { [p, ss] = await Promise.all([api('/api/identity/providers'), api('/api/identity/sessions')]); } catch (e) { mount(panel, h('p', { class: 'form-err', text: e.message })); return; }
+    if (tab !== 'identity') return;
+    const ago = (secs) => (secs == null ? 'not yet' : `${fmtDur(secs)} ago`);
+    const provCard = (x) => {
+      const rows = [['Kind', x.kind === 'oidc' ? 'OpenID Connect' : x.kind === 'ldap' ? 'LDAP directory' : 'Break-glass token']];
+      if (x.oidc) {
+        rows.push(['Issuer', x.oidc.issuer, true], ['Client id', x.oidc.client_id, true], ['Redirect URI', x.oidc.redirect_uri, true],
+          ['Client secret', x.oidc.client_secret_set ? 'set (write-only)' : 'none (public client)'],
+          ['Discovery fetched', ago(x.oidc.discovery_age_secs)], ['Signing keys (JWKS)', x.oidc.jwks_age_secs == null ? 'not fetched yet (on the first sign-in)' : `${x.oidc.jwks_keys} key${x.oidc.jwks_keys === 1 ? '' : 's'}, fetched ${ago(x.oidc.jwks_age_secs)}`]);
+      }
+      if (x.ldap) {
+        rows.push(['Servers', x.ldap.urls.join(', '), true], ['Base DN', x.ldap.base_dn, true], ['User filter', x.ldap.user_filter, true],
+          ['Groups', x.ldap.group_mode], ['Service account', x.ldap.bind_dn ? `${x.ldap.bind_dn} (password ${x.ldap.bind_password_set ? 'set' : 'not set'})` : 'anonymous / direct bind', !!x.ldap.bind_dn]);
+      }
+      if (x.kind === 'break_glass') rows.push(['Role', 'admin, always'], ['Use', 'Emergencies and scripts (Authorization: Bearer).']);
+      const out = h('div', { class: 'col gap4', 'aria-live': 'polite' });
+      const test = x.kind === 'ldap' ? h('button', { class: 'btn sm', type: 'button', text: 'Test connection', onclick: async () => {
+        test.disabled = true;
+        mount(out, h('span', { class: 'small muted', text: 'Connecting…' }));
+        try {
+          const r = await api(`/api/identity/ldap/${encodeURIComponent(x.id)}/test`, { method: 'POST' });
+          mount(out, r.servers.map((c) => h('div', { class: 'small' }, h('b', { class: c.ok ? 'node-up' : 'node-down', text: c.ok ? 'OK ' : 'FAILED ' }), h('span', { class: 'mono', text: `${c.url} · ${c.latency_ms} ms` }), c.detail ? h('div', { class: 'muted', text: c.detail }) : null)));
+        } catch (e) { mount(out, h('p', { class: 'form-err', text: e.message })); } finally { test.disabled = false; }
+      } }) : null;
+      return h('section', { class: 'glass card card-in' },
+        h('div', { class: 'row between' }, h('div', null, h('h2', { text: x.name }), h('p', { class: 'card-sub mono', text: x.id })), test),
+        h('dl', { class: 'kv' }, rows.map(([k, v, mono]) => [h('dt', { text: k }), h('dd', { class: mono ? 'mono' : null, text: v || '—' })])), out);
+    };
+    const maps = p.role_maps.map((m) => h('tr', null, h('td', null, h('b', { text: m.provider }), h('span', { class: 'small muted', text: ` · ${m.kind}` })),
+      h('td', null, m.role_map.length ? h('div', { class: 'col gap4' }, m.role_map.map((e) => h('span', { class: 'small' }, h('span', { class: 'mono', text: e.group ? `group ${e.group}` : `email ${e.email}` }), ' → ', h('span', { class: 'role-chip', text: e.role })))) : h('span', { class: 'small muted', text: 'no entries' })),
+      h('td', { class: 'small', text: m.default_role || 'none (refused)' })));
+    const st = p.settings || {};
+    const sessRows = ss.sessions.map((x) => h('tr', null,
+      h('td', null, h('b', { text: x.display_name || x.username }), x.current ? h('span', { class: 'small muted', text: ' (you)' }) : null, h('div', { class: 'small muted mono', text: `${x.provider} · ${x.ip}` })),
+      h('td', null, h('span', { class: 'role-chip', text: x.role })),
+      h('td', { class: 'small nowrap', text: fmtTime(x.created_ms, true) }),
+      h('td', { class: 'small nowrap', text: fmtAgo(x.last_seen_ms) }),
+      h('td', { class: 'small nowrap', text: fmtTime(x.expires_ms, true) }),
+      h('td', { class: 'right' }, h('button', { class: 'btn sm danger', type: 'button', text: x.current ? 'Sign out' : 'Revoke', 'aria-label': `Revoke the session of ${x.username}`, onclick: async () => {
+        if (!(await confirmBox(`Revoke ${x.username}'s session?`, 'They are signed out at their next request.', 'Revoke', true))) return;
+        try { await api('/api/identity/sessions/' + encodeURIComponent(x.id), { method: 'DELETE' }); toast('Session revoked'); if (x.current) location.reload(); else identity(); } catch (e) { toast(e.message, true); }
+      } }))));
+    mount(panel,
+      h('div', { class: 'grid g-3' }, p.providers.map(provCard)),
+      h('section', { class: 'glass card card-in' },
+        h('div', null, h('h2', { text: 'Role mapping' }), h('p', { class: 'card-sub', text: 'Groups (or emails) from the identity provider decide the role at each sign-in; the highest match wins. Change it in [[auth.*.role_map]] in denali.toml.' })),
+        maps.length ? h('div', { class: 'table-wrap' }, h('table', null, h('thead', null, h('tr', null, h('th', { text: 'Provider' }), h('th', { text: 'Mapping' }), h('th', { text: 'Default role' }))), h('tbody', null, maps)))
+          : h('p', { class: 'empty', text: 'No SSO or directory providers: only the break-glass token can sign in.' }),
+        h('p', { class: 'small muted', text: `Sessions last ${fmtDur(st.session_ttl_secs || 0)} (idle ${fmtDur(st.session_idle_secs || 0)}); ${st.max_sessions_per_user} per user. Break-glass token ${st.break_glass ? 'on' : 'off'}.` })),
+      h('section', { class: 'glass card card-in' },
+        h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: `Active sessions (${ss.sessions.length})` }), h('p', { class: 'card-sub', text: 'Every signed-in browser. Revoking signs that browser out at once; the action is written to the audit chain.' }))),
+        ss.sessions.length ? h('div', { class: 'table-wrap' }, h('table', null,
+          h('thead', null, h('tr', null, ['User', 'Role', 'Signed in', 'Last request', 'Expires'].map((t) => h('th', { text: t })), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
+          h('tbody', null, sessRows))) : h('p', { class: 'empty', text: 'No browser sessions (bearer-token calls do not create one).' })));
   }
 
   select(tab);

@@ -7,9 +7,10 @@ OpenLDAP / 389-DS), all at the same time. Groups from the identity provider or d
 
 Everything is pure Rust and ends up in the same static binary: no OpenSSL, libldap, libxmlsec1 or libgssapi.
 
-> Status: the `src/auth` module (config, providers, sessions, roles, audit events) is complete and tested.
-> Wiring it into the admin listener and the console's login screen is the next step; until then the console
-> still uses the token login only.
+The console's login screen shows a "Continue with ..." button per OIDC provider, a directory form when LDAP is
+configured, and the break-glass token. Admins see providers, the role mapping and every live session (with revoke)
+under Settings, Identity. Every API call is checked against the endpoint table below; the console disables what
+the signed-in role cannot use.
 
 ## Roles
 
@@ -25,12 +26,12 @@ Break-glass (`admin.token`, as a password on the login form or as `Authorization
 
 | Method | Path | Role |
 |---|---|---|
-| GET | `/metrics`, `/api/stats`, `/api/events`, `/api/events/stream`, `/api/events/{id}`, `/api/bans`, `/api/geo`, `/api/system`, `/api/bot`, `/api/rules`, `/api/overrides`, `/api/mode`, `/api/audit` | viewer |
+| GET | `/metrics`, `/api/stats`, `/api/events`, `/api/events/stream`, `/api/events/{id}`, `/api/bans`, `/api/geo`, `/api/system`, `/api/bot`, `/api/rules`, `/api/overrides`, `/api/mode`, `/api/audit`, `/api/sinks`, `/api/cluster` | viewer |
 | POST / DELETE | `/api/bans`, `/api/bans/{ip}` | operator |
 | PUT | `/api/bot/policy` | operator |
-| POST / DELETE | `/api/rules`, `/api/rules/{id}` | operator |
+| POST / PUT / DELETE | `/api/rules`, `/api/rules/{id}` | operator |
 | POST | `/api/rules/dry-run`, `/api/rules/toml`, `/api/inspect` | operator |
-| GET | `/api/export` | operator |
+| GET | `/api/export`, `/api/report` | operator |
 | PUT | `/api/mode` | operator |
 | DELETE | `/api/overrides` | operator |
 | GET | `/api/config` | admin |
@@ -38,7 +39,10 @@ Break-glass (`admin.token`, as a password on the login form or as `Authorization
 | any | `/api/identity/*` | admin |
 | any | an endpoint not in this table | admin (fails closed) |
 
-Any signed-in user may call `/api/session` and `/logout`. The table lives in code as `auth::ENDPOINTS`;
+Any signed-in user may call `/api/session`, `/logout` and `POST /api/session/logout-everywhere`. Public:
+`/auth/providers` (the login screen's list), `/auth/oidc/{id}/login`, `/auth/oidc/{id}/callback` and `POST /login`
+(`{"provider": "corp", "username": "...", "password": "..."}`; `{"provider": "break-glass", "password": "<token>"}`
+or the old `token=<token>` form). `/cluster/*` uses the cluster token instead. The table lives in code as `auth::ENDPOINTS`;
 `auth::required_action(method, path)` looks it up and `role.can(action)` decides.
 
 ## Role mapping

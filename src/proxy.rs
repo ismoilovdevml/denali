@@ -150,6 +150,8 @@ struct Verdict {
     skip_detect: bool,
     /// Status instead of the default block page (429 rate limit, 503 inspection overload).
     block_status: Option<(u16, Option<u64>)>,
+    /// Explanation for a client the bot guard refused (non-browser under attack mode).
+    message: Option<&'static str>,
 }
 
 /// Request data owned for inspection on the blocking pool.
@@ -397,6 +399,7 @@ impl Proxy {
                     if let Some(st) = bv.status {
                         v.block_status = Some((st, bv.retry_after_secs));
                     }
+                    v.message = bv.message;
                 } else {
                     v.skip_detect = true;
                 }
@@ -560,7 +563,8 @@ impl Proxy {
                 })
                 .map(|f| f.message.clone())
                 .unwrap_or_else(|| "automatic ban".into());
-            state.bans.ban(client_ip, secs, reason);
+            // Replicated to the other nodes when [cluster] is on.
+            state.auto_ban(client_ip, secs, reason);
         }
         let waf_us = t0.elapsed().as_micros() as u64;
         let host = parts
@@ -602,9 +606,10 @@ impl Proxy {
         };
 
         let mut resp = match action {
-            Action::Block => match v.block_status {
-                Some((429, retry)) => too_many(&ev.id, retry),
-                Some((503, retry)) => busy(&ev.id, retry),
+            Action::Block => match (v.block_status, v.message) {
+                (Some((429, retry)), _) => too_many(&ev.id, retry),
+                (Some((503, retry)), _) => busy(&ev.id, retry),
+                (_, Some(m)) => crate::bot::no_js_response(&ev.id, m).map(full),
                 _ => block_page(&ev.id, &cfg.server.server_header),
             },
             Action::Challenge => {
@@ -656,6 +661,15 @@ impl Proxy {
         ev.status = resp.status().as_u16();
         if !v.bypass {
             state.bot.observe(client_ip, &path, ev.status, now);
+        }
+        // Allowed although the bot guard had a (low) suspicion: counted separately; the event is
+        // still recorded so the totals stay right.
+        if ev.action == Action::Allow
+            && !ev.monitored
+            && !ev.findings.is_empty()
+            && ev.findings.iter().all(is_low_signal)
+        {
+            state.audit.count_low_signal();
         }
         state.audit.record(ev);
         resp

@@ -62,6 +62,8 @@ impl Config {
         {
             anyhow::bail!("server.health_path must start with '/'");
         }
+        self.auth.validate()?;
+        crate::cluster::validate(self)?;
         Ok(())
     }
 

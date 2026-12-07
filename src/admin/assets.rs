@@ -22,6 +22,7 @@ assets! {
     "js/views/rules.js" => "text/javascript; charset=utf-8",
     "js/views/reports.js" => "text/javascript; charset=utf-8",
     "js/views/settings.js" => "text/javascript; charset=utf-8",
+    "js/views/nodes.js" => "text/javascript; charset=utf-8",
     "img/w_sunrise.svg" => "image/svg+xml",
     "img/w_ocean.svg" => "image/svg+xml",
     "img/w_hawaii.svg" => "image/svg+xml",

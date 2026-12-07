@@ -387,6 +387,9 @@ pub fn get() -> Option<&'static Arc<Cluster>> {
 pub async fn start(state: &Arc<AppState>) -> anyhow::Result<()> {
     match Cluster::start(state.clone()).await {
         Ok(Some(c)) => {
+            // The state's own handle drives the hooks (several nodes can share a process in tests);
+            // the process-wide one serves `get()` / `handle()` / `status()`.
+            let _ = state.cluster.set(c.clone());
             let _ = GLOBAL.set(c);
             Ok(())
         }
@@ -426,6 +429,22 @@ pub fn effective_bot(cfg: &BotConfig) -> BotConfig {
     match get() {
         Some(c) => scale_bot(cfg, c.cfg.rate_scale, c.live_nodes()),
         None => cfg.clone(),
+    }
+}
+
+/// [`effective_bot`] for a given cluster handle (`AppState::cluster()`).
+pub fn effective_bot_for(c: Option<&Arc<Cluster>>, cfg: &BotConfig) -> BotConfig {
+    match c {
+        Some(c) => scale_bot(cfg, c.cfg.rate_scale, c.live_nodes()),
+        None => cfg.clone(),
+    }
+}
+
+/// Status of a given cluster handle, or the "off" status.
+pub fn status_for(c: Option<&Arc<Cluster>>) -> ClusterStatus {
+    match c {
+        Some(c) => c.status(),
+        None => status(),
     }
 }
 

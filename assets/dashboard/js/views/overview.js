@@ -49,7 +49,7 @@ export function render(root, ctx) {
   const rangeSeg = radioGroup(Object.entries(RANGES).map(([k, v]) => [k, k]), range, (k) => { range = k; if (ctx.stats) update(ctx.stats); },
     { cls: 'seg glass-dark', label: 'Time range' });
   for (const b of rangeSeg.querySelectorAll('button')) { b.dataset.title = RANGES[b.dataset.v].label; b.title = b.dataset.title; }
-  const uam = h('button', { class: 'uam glass-dark', type: 'button', role: 'switch', 'aria-checked': 'false' }, icon('bolt', 16), 'Under-attack mode', h('span', { class: 'switch', 'aria-hidden': 'true' }));
+  const uam = h('button', { class: 'uam glass-dark', type: 'button', role: 'switch', 'aria-checked': 'false', dataset: { need: 'manage_policies' } }, icon('bolt', 16), 'Under-attack mode', h('span', { class: 'switch', 'aria-hidden': 'true' }));
   uam.addEventListener('click', async () => {
     const next = uam.getAttribute('aria-checked') !== 'true';
     const ok = await confirmBox(next ? 'Turn on under-attack mode?' : 'Turn off under-attack mode?',
@@ -258,7 +258,7 @@ export function render(root, ctx) {
         h('td', { class: 'muted nowrap', text: fmtAgo(r.last_ms) }),
         h('td', { class: 'right nowrap' },
           h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events for ${r.key}`, onclick: () => ctx.navigate('reports', isIp ? { ip: r.key } : { q: r.key }) }), ' ',
-          isIp ? h('button', { class: 'btn sm danger', type: 'button', text: 'Ban', 'aria-label': `Ban ${r.key}`, onclick: () => ctx.banIp(r.key, 'top offender') }) : null))))));
+          isIp ? h('button', { class: 'btn sm danger', type: 'button', dataset: { need: 'manage_bans' }, text: 'Ban', 'aria-label': `Ban ${r.key}`, onclick: () => ctx.banIp(r.key, 'top offender') }) : null))))));
   }
 
   function renderMap(st) {

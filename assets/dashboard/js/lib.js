@@ -71,6 +71,8 @@ const ICONS = {
   trash: [['path', { d: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3' }]],
   refresh: [['path', { d: 'M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6' }]],
   close: [['path', { d: 'M6 6l12 12M18 6L6 18' }]],
+  nodes: [['rect', { x: 3, y: 3, width: 7, height: 7, rx: 1.5 }], ['rect', { x: 14, y: 3, width: 7, height: 7, rx: 1.5 }], ['rect', { x: 8.5, y: 14, width: 7, height: 7, rx: 1.5 }], ['path', { d: 'M6.5 10v2h11v-2M12 12v2' }]],
+  key: [['circle', { cx: 8, cy: 15, r: 4 }], ['path', { d: 'M11 12l9-9M17 6l3 3M15 8l2 2' }]],
 };
 
 export function icon(name, size = 18, extra = {}) {
@@ -207,7 +209,7 @@ export function setTheme(t) {
 }
 
 // ------------------------------------------------------------------ API
-export const store = { csrf: null, authRequired: true, stats: null, system: null, onUnauthorized: null };
+export const store = { csrf: null, authRequired: true, stats: null, system: null, session: null, onUnauthorized: null };
 
 export class ApiError extends Error {
   constructor(status, msg) { super(msg); this.status = status; }
@@ -380,4 +382,41 @@ export function applyCoverage(group, st, current, fallback = '7d') {
     }
   }
   return use;
+}
+
+// ------------------------------------------------------------------ roles (viewer / operator / admin)
+/** Minimum role per action (mirrors auth::Action::min_role). */
+export const ROLE_OF = {
+  read: 'viewer', read_audit: 'viewer', export: 'operator', analyze: 'operator', manage_bans: 'operator',
+  manage_policies: 'operator', manage_rules: 'operator', set_mode: 'operator', clear_overrides: 'operator',
+  read_config: 'admin', reload_config: 'admin', manage_auth: 'admin',
+};
+const ACTION_TEXT = {
+  export: 'download exports and reports', analyze: 'run the rule test tools', manage_bans: 'ban or unban IPs',
+  manage_policies: 'change the bot policy', manage_rules: 'change custom rules', set_mode: 'switch the enforcement mode',
+  clear_overrides: 'discard console changes', read_config: 'read the configuration', reload_config: 'reload the configuration',
+  manage_auth: 'manage sign-in and sessions',
+};
+/** Whether the signed-in role may perform `action` (true until the session is known). */
+export function can(action) {
+  const p = store.session && store.session.permissions;
+  return !p || p[action] !== false;
+}
+export function cannotText(action) {
+  const role = (store.session && store.session.role) || 'viewer';
+  return `Your role (${role}) cannot ${ACTION_TEXT[action] || action}: it needs ${ROLE_OF[action] || 'admin'}.`;
+}
+/** Mark an element as needing `action`; `applyPermissions` disables it for roles without it. */
+export function need(action, el) { if (el) el.dataset.need = action; return el; }
+/** Disable every `[data-need]` control the role cannot use, with a tooltip saying why. */
+export function applyPermissions(root = document) {
+  for (const el of root.querySelectorAll('[data-need]')) {
+    if (can(el.dataset.need)) continue;
+    const why = cannotText(el.dataset.need);
+    el.classList.add('is-disabled');
+    el.setAttribute('aria-disabled', 'true');
+    el.title = why;
+    const ctrls = el.matches('button,input,select,textarea') ? [el] : [...el.querySelectorAll('button,input,select,textarea')];
+    for (const c of ctrls) { c.disabled = true; c.title = why; }
+  }
 }
