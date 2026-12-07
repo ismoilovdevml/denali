@@ -53,7 +53,9 @@ webpki-roots = "1.0.12"
 # In-process fake LDAP server and test PKI for the auth tests.
 futures-util = { version = "0.3.34", features = ["sink"] }
 ldap3_proto = "0.9.0"
-rcgen = "0.14.11"
+rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "pem", "ring"] }
+# Builds br-compressed test bodies for the detection tests.
+brotli = "9.1.5"
 # RS256 test keys (ring cannot generate RSA keys). Test-only.
 rsa = { version = "0.9.10", features = ["getrandom"] }
 tokio-util = { version = "0.7.20", features = ["codec"] }
@@ -68,7 +70,3 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = true
-
-[dev-dependencies]
-rcgen = { version = "0.14.7", default-features = false, features = ["crypto", "pem", "ring"] }
-brotli = "9.1.5"
