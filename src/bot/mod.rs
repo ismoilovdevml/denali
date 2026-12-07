@@ -225,6 +225,26 @@ pub struct BotConfig {
     // Proof-of-work challenge.
     pub challenge_enabled: bool,
     /// Leading zero bits for an ordinary challenge.
+    ///
+    /// Defaults come from measurements on 2026-12-07 (lab VM, real challenge page under its CSP,
+    /// Playwright 1.57 headless browsers, CPU limited with `podman --cpus`, solutions re-checked
+    /// server side; n = 20/20/12/8 challenges at 16/18/20/22 bits). Mean / p95 solve time,
+    /// page load included:
+    ///
+    /// | bits | Chromium 143, 4 cores | Chromium, 1 core | Firefox 144, 4 cores | Firefox, 1 core |
+    /// |------|-----------------------|------------------|----------------------|-----------------|
+    /// | 16   | 69 / 96 ms            | 110 / 258 ms     | 73 / 112 ms          | 194 / 407 ms    |
+    /// | 18   | 189 / 370 ms          | 273 / 616 ms     | 92 / 170 ms          | 258 / 629 ms    |
+    /// | 20   | 433 / 990 ms          | 687 / 1426 ms    | 251 / 704 ms         | 1265 / 3230 ms  |
+    /// | 22   | 1151 / 2864 ms        | 2344 / 5710 ms   | 640 / 1109 ms        | 3709 / 7290 ms  |
+    ///
+    /// The previous single-threaded WebCrypto loop needed 0.7-0.9 s at 16 bits, 5.3 s at 18 and
+    /// 12 s at 20 bits on 4-core Chromium (0.05-0.1 M hashes/s). A native solver does about 9 M
+    /// hashes/s per core (Rust) or 1.1 M (Python), so the challenge prices scripted solving at
+    /// 0.1-1 s of CPU per pass at these levels; its job is cost and attribution, not a wall.
+    ///
+    /// Rule: the default is the highest level with a 4-core Chromium mean <= 1 s and p95 <= 2.5 s
+    /// (20 bits); the maximum is the highest measured level with a mean <= 4 s (22 bits).
     pub challenge_difficulty: u8,
     /// Raise the difficulty by 2 bits under attack (`challenge_all`) and by 2 more for clients
     /// whose suspicion is high, up to `challenge_difficulty_max`.
@@ -301,7 +321,7 @@ impl Default for BotConfig {
             ja4_db: String::new(),
             block_scanner_agents: true,
             challenge_enabled: true,
-            challenge_difficulty: 18,
+            challenge_difficulty: 20,
             adaptive_difficulty: true,
             challenge_difficulty_max: 22,
             challenge_secret: String::new(),
@@ -1141,6 +1161,9 @@ impl BotGuard {
 
     /// Serves internal endpoints under `/.denali/` (challenge verify, assets). None = not ours.
     pub fn handle_internal(&self, req: &ReqView, now_ms: u64) -> Option<http::Response<Bytes>> {
+        if req.path == challenge::WORKER_PATH {
+            return Some(worker_response());
+        }
         if req.path != VERIFY_PATH {
             return None;
         }
@@ -1339,6 +1362,29 @@ fn signature_agent_name(req: &ReqView) -> Option<&'static str> {
     } else {
         "web-bot-auth agent"
     })
+}
+
+/// The proof-of-work worker script: static, cacheable, under its own strict CSP.
+fn worker_response() -> http::Response<Bytes> {
+    let mut r = http::Response::new(Bytes::from_static(challenge::WORKER_JS.as_bytes()));
+    let h = r.headers_mut();
+    h.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    h.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("public, max-age=86400"),
+    );
+    h.insert(
+        http::header::CONTENT_SECURITY_POLICY,
+        http::HeaderValue::from_static(challenge::WORKER_CSP),
+    );
+    h.insert(
+        "x-content-type-options",
+        http::HeaderValue::from_static("nosniff"),
+    );
+    r
 }
 
 fn simple(status: u16, ctype: &'static str, body: String) -> http::Response<Bytes> {

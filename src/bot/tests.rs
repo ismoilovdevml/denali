@@ -123,7 +123,8 @@ fn contract_types() {
     let d = BotConfig::default();
     assert!(d.enabled);
     assert_eq!(d.ai_default_action, Action::Log);
-    assert_eq!(d.challenge_difficulty, 18);
+    assert_eq!(d.challenge_difficulty, 20);
+    assert_eq!(d.challenge_difficulty_max, 22);
     // serde: empty and partial sections fill in defaults.
     let c: BotConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(c, d);

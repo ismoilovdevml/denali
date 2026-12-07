@@ -216,7 +216,7 @@ fn solved_token_is_single_use() {
 
 #[test]
 fn difficulty_defaults_and_adapts() {
-    assert_eq!(BotConfig::default().challenge_difficulty, 18);
+    assert_eq!(BotConfig::default().challenge_difficulty, 20);
     let d = |g: &BotGuard, r: &Req| {
         let resp = g.challenge_response(&r.view(), T0);
         attr(std::str::from_utf8(resp.body()).unwrap(), "data-d")
@@ -224,9 +224,23 @@ fn difficulty_defaults_and_adapts() {
             .unwrap()
     };
     let normal = guard(|_| {});
-    assert_eq!(d(&normal, &Req::browser("203.0.113.61", "/")), 18);
+    assert_eq!(d(&normal, &Req::browser("203.0.113.61", "/")), 20);
     let under_attack = guard(|c| c.challenge_all = true);
-    assert_eq!(d(&under_attack, &Req::browser("203.0.113.61", "/")), 20);
+    assert_eq!(d(&under_attack, &Req::browser("203.0.113.61", "/")), 22);
+    // Never above the maximum, even for a suspicious client under attack.
+    let r = fake_chrome("203.0.113.62", "/page");
+    assert_eq!(
+        under_attack.check(&r.view(), T0).action,
+        Some(Action::Challenge)
+    );
+    assert_eq!(d(&under_attack, &r), 22);
+    // A lower base leaves room for both steps: 16 + 2 (attack) + 2 (suspicion).
+    let low = guard(|c| {
+        c.challenge_all = true;
+        c.challenge_difficulty = 16;
+    });
+    assert_eq!(low.check(&r.view(), T0).action, Some(Action::Challenge));
+    assert_eq!(d(&low, &r), 20);
 }
 
 #[test]
@@ -295,6 +309,56 @@ fn pass_cookie_can_bind_to_ja4() {
         g.check(&other.view(), T0 + 2000).action,
         Some(Action::Challenge)
     );
+}
+
+#[test]
+fn worker_script_is_served_under_strict_csp() {
+    let g = guard(|c| c.challenge_all = true);
+    let r = g
+        .handle_internal(
+            &Req::browser("203.0.113.70", challenge::WORKER_PATH).view(),
+            T0,
+        )
+        .expect("worker path is ours");
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["content-type"],
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(r.headers()["content-security-policy"], "default-src 'none'");
+    assert!(
+        r.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("max-age")
+    );
+    let js = std::str::from_utf8(r.body()).unwrap();
+    assert!(
+        js.contains("self.onmessage") && !js.contains("eval(") && !js.contains("importScripts")
+    );
+    // The challenge page allows exactly this worker and points at it.
+    let page = g.challenge_response(&Req::browser("203.0.113.70", "/").view(), T0);
+    let csp = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("worker-src 'self'") && !csp.contains("blob:") && !csp.contains("unsafe"));
+    let html = std::str::from_utf8(page.body()).unwrap();
+    assert_eq!(attr(html, "data-w"), challenge::WORKER_PATH);
+    assert!(html.contains("<progress id=\"denali-p\""));
+}
+
+/// Writes the real challenge page (token placeholder), its CSP and the worker script for the
+/// browser timing harness: `DENALI_DUMP_DIR=... cargo test --lib dump_challenge_assets -- --ignored`.
+#[test]
+#[ignore]
+fn dump_challenge_assets() {
+    let dir = std::path::PathBuf::from(std::env::var("DENALI_DUMP_DIR").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("page.html"),
+        challenge::render_page("@@TOKEN@@", 99, "/"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("csp.txt"), challenge::PageAssets::new().csp).unwrap();
+    std::fs::write(dir.join("worker.js"), challenge::WORKER_JS).unwrap();
 }
 
 // ---------------------------------------------------------------------------------------------
