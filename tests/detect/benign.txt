@@ -363,3 +363,54 @@ wss://stream.example.com/v1
 s3://my-bucket/path/to/object
 git@github.com:org/repo.git
 ssh://git@gitlab.example.com:2222/group/project.git
+apikey_prod_51HqLyjWDarjtT1zdp7dcXdC5Sbq8dSo6r3
+ghp_16C7e42F292c6912E7710c838347Ae178B4a
+AKIAIOSFODNN7EXAMPLE
+wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
+d41d8cd98f00b204e9800998ecf8427e
+da39a3ee5e6b4b0d3255bfef95601890afd80709
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+$2b$12$KIXQJQvYk1V2Qn8cOYjXduV7sJ0QhC0j5Yb8rWkz8dE0mN9x1aBcO
+$argon2id$v=19$m=65536,t=3,p=4$c29tZXNhbHQ$RdescudvJCsgt3ub+b+dWRWJTmaaJObG
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl ali@laptop
+SGVsbG8sIHdvcmxkIQ==
+eyJ0aGVtZSI6ImRhcmsiLCJsYW5nIjoidXoifQ
+T1JlaWxseSBNZWRpYSBib29rcw==
+U2VsZWN0IGEgcGxhbiBhbmQgZHJvcCBzaGlwcGluZw==
+TG9yZW0gaXBzdW0gZG9sb3Igc2l0IGFtZXQsIGNvbnNlY3RldHVyIGFkaXBpc2NpbmcgZWxpdC4=
+dGhlIHF1aWNrIGJyb3duIGZveCBqdW1wcyBvdmVyIHRoZSBsYXp5IGRvZw
+MTIzNDU2Nzg5MA==
+YWxpQGV4YW1wbGUuY29t
+QmVhcmVyIHRva2VuIGZvciB0ZXN0aW5n
+R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==
+data:image/gif;base64,R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw==
+data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIxIiBoZWlnaHQ9IjEiLz4=
+UEsDBBQACAgIAAAAIQAAAAAAAAAAAAAAAAAJAAAAZG9jUHJvcHMv
+-----BEGIN PGP SIGNATURE-----
+iQEzBAEBCAAdFiEE8X1Rk9Pp2a0yE+6c9nUxs6bVwYAFAmVr5uIACgkQ9nUxs6bV
+dQw4w9WgXcQ
+Rm9vQmFyQmF6MTIz
+cmVwb3J0LWZpbmFsLXYyLnBkZg
+Red Alert 2 review
+price alert (daily) for flights
+confirm (yes/no) before you pay
+prompt engineering 101
+set an alarm; set 2 plates on the table
+Prep: chop onions; set aside for 5 minutes
+I'm going to ping you tomorrow
+Please call 127.0.0.1 your home in networking class
+http://localhost:3000/dashboard
+http://127.0.0.1:8000/api/docs
+http://0.0.0.0:5173/
+redirect_uri=http://localhost:8080/callback
+Dear team,⏎list of items:⏎milk⏎bread
+Hello⏎To: John⏎From: Ali⏎Subject: lunch
+(a|b) or (c&d)
+x*(y+z) = xy + xz
+the !(a && b) rule
+Server time is 10:30; data saved
+user[name]=Ali&user[age]=30
+filters[price][min]=10
+<!-- just an html comment -->
+our __proto__ discussion in the JS meetup
+Function constructor is discouraged in modern JS

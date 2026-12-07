@@ -1084,7 +1084,48 @@ fn versioned_comment(lower: &str, out: &mut Vec<Hit>) {
     }
 }
 
+/// Values longer than this are also scanned in overlapping windows, so a payload after padding is
+/// still tokenized (each window is bounded by MAX_TOKENS: cost stays linear in the value length).
+const WINDOW: usize = 1024;
+const OVERLAP: usize = 192;
+
 pub fn scan(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
+    scan_one(lower, paranoia, out);
+    if lower.len() <= WINDOW {
+        return;
+    }
+    let mut start = WINDOW - OVERLAP;
+    while start < lower.len() {
+        let mut s = start;
+        while !lower.is_char_boundary(s) {
+            s += 1;
+        }
+        // Begin windows at a token boundary.
+        if let Some(ws) =
+            lower[s..].find(|c: char| c.is_ascii_whitespace() || c == '\'' || c == '"')
+        {
+            if ws < 64 {
+                s += ws;
+            }
+        }
+        let mut e = (s + WINDOW).min(lower.len());
+        while !lower.is_char_boundary(e) {
+            e -= 1;
+        }
+        let before = out.len();
+        scan_one(&lower[s..e], paranoia, out);
+        for h in &mut out[before..] {
+            h.start += s;
+            h.end += s;
+        }
+        if out.len() > before + 8 {
+            return;
+        }
+        start = s + WINDOW - OVERLAP;
+    }
+}
+
+fn scan_one(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
     if lower.contains("/*!") {
         versioned_comment(lower, out);
     }

@@ -125,17 +125,35 @@ pub struct Xss {
     css: Regex,
     js_ctx: Regex,
     sink: Regex,
+    sink_call: Regex,
+    split_tag: Regex,
 }
 
 impl Xss {
     pub fn new() -> Self {
         Xss {
-            css: Regex::new(r":\s*expression\s*\(|-moz-binding\s*:|behavior\s*:\s*url\s*\(|@import\s*['\x22]?\s*javascript").unwrap(),
-            js_ctx: Regex::new(
+            css: super::re(
+                r":\s*expression\s*\(|-moz-binding\s*:|behavior\s*:\s*url\s*\(|@import\s*['\x22]?\s*javascript",
+            ),
+            js_ctx: super::re(
                 r#"['"`]\s*(?:[-+*/;,|&^%]|\)\s*;?|\}\s*;?)\s*(?:alert|prompt|confirm|eval|print|fetch|settimeout|setinterval|function\s*\(|document\s*\.|window\s*[.\[]|top\s*\[|self\s*\[|this\s*\[|constructor|import\s*\(|location\s*=)"#,
-            )
-            .unwrap(),
-            sink: Regex::new(r"\b(?:alert|prompt|confirm)\s*(?:\(|`)|document\s*\.\s*(?:cookie|domain|write)").unwrap(),
+            ),
+            sink: super::re(
+                r"\b(?:alert|prompt|confirm)\s*(?:\(|`)|document\s*\.\s*(?:cookie|domain|write)",
+            ),
+            // Only call shapes that do not occur in prose: a sink called with a probe-like argument,
+            // .call/.apply, parenthesised or optional calls, tagged templates, bracket property access
+            // on document/window, eval of decoded strings, and Function-constructor invocation.
+            sink_call: super::re(concat!(
+                r#"\b(?:alert|prompt|confirm)\s*(?:\?\.\s*)?\(\s*(?:document|window|self|top|parent|this|location|globalthis|frames|[0-9]+\s*\)|/[^/\n]{1,40}/\s*\)|`)"#,
+                r#"|\b(?:alert|prompt|confirm|eval)\s*\.\s*(?:call|apply|bind)\s*\("#,
+                r#"|\(\s*(?:alert|prompt|confirm|eval)\s*\)\s*\(|\b(?:alert|prompt|confirm)\s*\?\.\s*\("#,
+                r#"|(?:^|[^`\w])(?:alert|prompt|confirm)`[^`\s]{0,40}`"#,
+                r#"|\b(?:document|window|self|top|parent|frames|globalthis)\s*\[\s*['"`]"#,
+                r#"|\b(?:eval|settimeout|setinterval|function|execscript)\s*\(\s*(?:atob|unescape|decodeuri(?:component)?|string\.fromcharcode|escape)\s*\("#,
+                r#"|constructor\s*\(\s*['"`][^'"`]{1,200}['"`]\s*\)\s*\("#
+            )),
+            split_tag: super::re(r"<[a-z]{1,3}>"),
         }
     }
 
@@ -159,6 +177,34 @@ impl Xss {
                     end: m.end(),
                 });
             }
+        }
+        if memchr::memchr2(b'(', b'`', b).is_some() || memchr::memchr(b'[', b).is_some() {
+            if let Some(m) = self.sink_call.find(lower) {
+                out.push(Hit {
+                    rule: Rule::XssSinkCall,
+                    start: m.start(),
+                    end: m.end(),
+                });
+            }
+        }
+        // Tag-splitting obfuscation: `o<x>nfocus=alert<x>(1)`.
+        if memchr::memchr(b'<', b).is_some() && self.split_tag.is_match(lower) {
+            let stripped = self.split_tag.replace_all(lower, "");
+            let mut extra = Vec::new();
+            attr_breakout(&stripped, &mut extra);
+            if let Some(m) = self.sink_call.find(&stripped) {
+                extra.push(Hit {
+                    rule: Rule::XssSinkCall,
+                    start: m.start(),
+                    end: m.end(),
+                });
+            }
+            // Offsets refer to the stripped text; point the evidence at the value start instead.
+            out.extend(extra.into_iter().map(|h| Hit {
+                rule: h.rule,
+                start: 0,
+                end: lower.len().min(80),
+            }));
         }
         if paranoia >= 2 {
             if let Some(m) = self.js_ctx.find(lower) {
@@ -362,9 +408,10 @@ fn schemes(s: &str, out: &mut Vec<Hit>) {
                         | "text/xml"
                         | "application/xhtml+xml"
                         | "text/vbscript"
-                ) || mime == "image/svg+xml"
-                    && (rest.contains("<script") || rest.contains("onload"))
-                {
+                ) || mime == "image/svg+xml" && {
+                    let uri = &rest[..rest.find(char::is_whitespace).unwrap_or(rest.len())];
+                    uri.contains("<script") || uri.contains("onload")
+                } {
                     out.push(Hit {
                         rule: Rule::XssDataUri,
                         start: at,
@@ -381,6 +428,9 @@ fn schemes(s: &str, out: &mut Vec<Hit>) {
             }
             let codey = if k >= b.len() {
                 false
+            } else if k == end && b[k].is_ascii_alphabetic() {
+                // "javascript:alert..." with nothing in between is code, prose puts a space there.
+                true
             } else if b[k].is_ascii_alphabetic() || b[k] == b'_' || b[k] == b'$' {
                 let mut m = k;
                 while m < b.len() && (b[m].is_ascii_alphanumeric() || b[m] == b'_' || b[m] == b'$')

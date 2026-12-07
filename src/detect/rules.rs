@@ -69,6 +69,7 @@ rules! {
     XssSrcdoc => ("xss-008", Xss, CRITICAL, 1, "srcdoc/formaction attribute inside an HTML tag"),
     XssJsContext => ("xss-009", Xss, CRITICAL, 2, "JavaScript string-context break-out (\"-alert(1)-\")"),
     XssJsSink => ("xss-010", Xss, WARNING, 2, "JavaScript sink call (alert/prompt/confirm, document.cookie)"),
+    XssSinkCall => ("xss-011", Xss, CRITICAL, 1, "JavaScript sink invocation (alert(1), alert.call(), (alert)(1), alert?.(), document[\"cookie\"], eval(atob()), Function constructor)"),
 
     // Remote code execution
     RceShellCommand => ("rce-001", Rce, CRITICAL, 1, "Shell metacharacter followed by a system command"),
@@ -86,6 +87,10 @@ rules! {
     RceGadgetDeser => ("rce-013", Rce, CRITICAL, 1, ".NET/YAML deserialization gadget"),
     RceWebshellUpload => ("rce-014", Rce, CRITICAL, 1, "Server-side script in an uploaded file"),
     RceShellshock => ("rce-015", Rce, CRITICAL, 1, "Shellshock function definition () { :; };"),
+    RceProtoPollution => ("rce-016", Rce, CRITICAL, 1, "Prototype pollution (__proto__[...], constructor[prototype])"),
+    RceAspShell => ("rce-017", Rce, CRITICAL, 1, "ASP/VBScript web shell code (Execute(Request), Server.ScriptTimeout + On Error Resume Next, WScript.Shell)"),
+    SsiDirective => ("ssi-001", Rce, CRITICAL, 1, "Server-side include directive (<!--#exec, <!--#include, <!--#echo ...); category rce"),
+    LdapInjection => ("ldap-001", Rce, CRITICAL, 1, "LDAP filter injection (*)(|(objectclass=*)), (&(...)(!(...))), extensible match :oid:=); category rce"),
 
     // Local file inclusion / path traversal
     LfiTraversalSensitive => ("lfi-001", Lfi, CRITICAL, 1, "Path traversal to a sensitive file"),
@@ -94,6 +99,7 @@ rules! {
     LfiWrapper => ("lfi-004", Lfi, CRITICAL, 1, "Stream wrapper (php://, file://, phar://, zip://, expect://, data://)"),
     LfiTraversal => ("lfi-005", Lfi, WARNING, 2, "Path traversal (2 levels)"),
     LfiTraversalAny => ("lfi-006", Lfi, NOTICE, 3, "Any ../ sequence"),
+    LfiUncShare => ("lfi-007", Lfi, CRITICAL, 1, "UNC path to an administrative share or user profile hive (\\\\host\\c$\\..., ntuser.dat)"),
 
     // Server-side request forgery
     SsrfMetadata => ("ssrf-001", Ssrf, CRITICAL, 1, "URL targets a cloud metadata service"),
@@ -101,6 +107,7 @@ rules! {
     SsrfScheme => ("ssrf-003", Ssrf, CRITICAL, 1, "Dangerous URL scheme (gopher, dict, ldap, tftp, netdoc, jar)"),
     SsrfPrivate => ("ssrf-004", Ssrf, CRITICAL, 1, "URL targets a private/link-local network"),
     SsrfEmbedded => ("ssrf-005", Ssrf, WARNING, 2, "Internal URL embedded inside a longer value"),
+    SsrfPlainLoopback => ("ssrf-006", Ssrf, CRITICAL, 2, "URL to plain localhost/127.0.0.1 on a web port (dev URLs are common, so paranoia 2)"),
 
     // Template injection, JNDI, XXE, NoSQL
     SstiProbe => ("ssti-001", Ssti, CRITICAL, 1, "Template expression probe ({{7*7}}, ${7*7}, <%= 7*7 %>)"),
@@ -112,9 +119,12 @@ rules! {
     XxeExternalEntity => ("xxe-001", Xxe, CRITICAL, 1, "XML external entity (<!ENTITY ... SYSTEM/PUBLIC>)"),
     XxeEntityExpansion => ("xxe-002", Xxe, CRITICAL, 1, "XML entity expansion (billion laughs)"),
     XxeXinclude => ("xxe-003", Xxe, CRITICAL, 1, "XInclude"),
+    XxeSchemaInclude => ("xxe-004", Xxe, CRITICAL, 1, "XML Schema include/import/redefine of a remote schema"),
+    XxeSchemaLocation => ("xxe-005", Xxe, CRITICAL, 2, "xsi:schemaLocation pointing to a remote URL"),
     NosqliOperator => ("nosqli-001", Nosqli, CRITICAL, 1, "MongoDB query operator in JSON ($ne, $gt, $regex ...)"),
     NosqliBracket => ("nosqli-002", Nosqli, CRITICAL, 1, "MongoDB operator via bracket parameter (user[$ne]=)"),
     NosqliJs => ("nosqli-003", Nosqli, CRITICAL, 1, "Server-side JavaScript ($where, $function) or JS tautology"),
+    NosqliJsStatement => ("nosqli-004", Nosqli, CRITICAL, 1, "JavaScript statement injection (;var x = new Date(); busy loop)"),
 
     // Protocol anomalies
     ProtoCrlf => ("proto-001", Protocol, CRITICAL, 1, "CRLF injection (header-like text after CR/LF)"),
@@ -124,6 +134,7 @@ rules! {
     ProtoNulPath => ("proto-005", Protocol, CRITICAL, 1, "NUL byte in path"),
     ProtoNulValue => ("proto-006", Protocol, CRITICAL, 1, "NUL byte in a parameter value"),
     ProtoBadTe => ("proto-007", Protocol, CRITICAL, 1, "Malformed or obfuscated Transfer-Encoding"),
+    MailInjection => ("mail-001", Protocol, CRITICAL, 1, "IMAP/SMTP command or mail header injection after CR/LF; category protocol"),
 
     // Scanners
     ScanUserAgent => ("scan-001", Scanner, CRITICAL, 1, "Known security scanner User-Agent"),

@@ -16,6 +16,8 @@ pub struct Invisible {
     pub zw_hard: u32,
     /// Longest run of consecutive zero-width characters of any kind.
     pub zw_run: u32,
+    /// Look-alike characters folded to ASCII (fullwidth, circled digits, ...): a sign of evasion.
+    pub mapped: u32,
 }
 
 pub struct Normalized<'a> {
@@ -394,6 +396,9 @@ fn fold_unicode(s: &str, inv: &mut Invisible) -> Option<String> {
             Some(m) => {
                 out.push(m);
                 changed = true;
+                if !m.is_whitespace() {
+                    inv.mapped += 1;
+                }
             }
             None => out.push(c),
         }

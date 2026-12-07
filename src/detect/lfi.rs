@@ -165,10 +165,20 @@ fn traversals(s: &str) -> (usize, usize) {
 pub fn scan(lower: &str, out: &mut Vec<Hit>) {
     let s = canonical(lower);
     if s.contains("..") {
-        let (n, first) = traversals(&s);
-        if n > 0 {
-            let tail = &s[first..];
-            let sensitive = SENSITIVE.iter().any(|t| tail.contains(t));
+        // Judge each path-like token on its own: separate "../x" mentions in a long text do not add up.
+        let mut best: Option<(Rule, usize)> = None;
+        let mut off = 0;
+        for tok in s.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>')) {
+            let here = off;
+            off += tok.len() + 1;
+            if !tok.contains("..") {
+                continue;
+            }
+            let (n, first) = traversals(tok);
+            if n == 0 {
+                continue;
+            }
+            let sensitive = SENSITIVE.iter().any(|t| tok[first..].contains(t));
             let rule = if sensitive {
                 Rule::LfiTraversalSensitive
             } else if n >= 3 {
@@ -178,12 +188,30 @@ pub fn scan(lower: &str, out: &mut Vec<Hit>) {
             } else {
                 Rule::LfiTraversalAny
             };
+            let rank = |r: Rule| r.def().score;
+            if best.is_none_or(|(b, _)| rank(rule) > rank(b)) {
+                best = Some((rule, here + first));
+            }
+        }
+        if let Some((rule, at)) = best {
             out.push(Hit {
                 rule,
-                start: first.min(lower.len()),
-                end: (first + 64).min(lower.len()),
+                start: at.min(lower.len()),
+                end: (at + 64).min(lower.len()),
             });
         }
+    }
+    // UNC path to an administrative share (\\\\host\\c$\\...) or a registry hive.
+    let sb = s.as_bytes();
+    let admin_share = sb
+        .windows(4)
+        .position(|w| w[0] == b'/' && w[1].is_ascii_alphabetic() && w[2] == b'$' && w[3] == b'/');
+    if let Some(p) = admin_share.or_else(|| s.find("ntuser.dat")) {
+        out.push(Hit {
+            rule: Rule::LfiUncShare,
+            start: p.min(lower.len()),
+            end: (p + 40).min(lower.len()),
+        });
     }
     for a in ABSOLUTE {
         if let Some(p) = s.find(a) {

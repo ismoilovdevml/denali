@@ -17,11 +17,12 @@ pub struct Misc {
     nosql_bracket: Regex,
     nosql_value: Regex,
     nosql_js: Regex,
+    nosql_stmt: Regex,
+    xxe_schema: Regex,
+    xxe_schemaloc: Regex,
 }
 
-fn re(s: &str) -> Regex {
-    Regex::new(s).unwrap_or_else(|e| panic!("bad regex {s}: {e}"))
-}
+use super::re;
 
 const NOSQL_OPS: &[&str] = &[
     "$ne",
@@ -96,6 +97,16 @@ impl Misc {
                 r#"\$where\s*["']?\s*:|\bthis\.\w+\s*(?:==|!=|\.match\s*\()|['"]\s*\|\|\s*['"]?\w+['"]?\s*===?\s*['"]?\w|['"]\s*;\s*return\s+(?:true|1)\b"#,
                 r#"|\bdb\.\w+\.(?:find|drop|insert|remove|update)\s*\(|['"]\s*;\s*while\s*\(\s*(?:true|1)\s*\)|['"]\s*&&\s*this\."#
             )),
+            // A value that *starts* by terminating a JS expression and declaring a variable.
+            nosql_stmt: re(
+                r#"^\s*['"]?\s*[0-9a-z]{0,12}\s*['"]?\s*\)?\s*;\s*(?:var|let|const)\s+[a-z_$][\w$]*\s*=|\bdo\s*\{[^}]{0,200}\}\s*while\s*\(\s*[a-z_$][\w$]*\s*-\s*[a-z_$][\w$]*"#,
+            ),
+            xxe_schema: re(
+                r#"<(?:[a-z0-9_-]+:)?(?:include|import|redefine|override)\b[^>]{0,300}\b(?:schemalocation|namespace)\s*=\s*["'](?:https?|ftp|file)?:?//"#,
+            ),
+            xxe_schemaloc: re(
+                r#"\bxsi:(?:no)?(?:namespace)?schemalocation\s*=\s*["'][^"']{0,200}(?:https?|ftp|file)://"#,
+            ),
         }
     }
 
@@ -167,6 +178,24 @@ impl Misc {
                 });
             }
         }
+        if lower.contains("schema")
+            && let Some(m) = self.xxe_schema.find(lower)
+        {
+            out.push(Hit {
+                rule: Rule::XxeSchemaInclude,
+                start: m.start(),
+                end: m.end(),
+            });
+        }
+        if lower.contains("schemalocation")
+            && let Some(m) = self.xxe_schemaloc.find(lower)
+        {
+            out.push(Hit {
+                rule: Rule::XxeSchemaLocation,
+                start: m.start(),
+                end: m.end(),
+            });
+        }
         if let Some(m) = self.xxe_xinclude.find(lower) {
             out.push(Hit {
                 rule: Rule::XxeXinclude,
@@ -218,6 +247,15 @@ impl Misc {
         if let Some(m) = self.nosql_js.find(lower) {
             out.push(Hit {
                 rule: Rule::NosqliJs,
+                start: m.start(),
+                end: m.end(),
+            });
+        }
+        if lower.contains(';')
+            && let Some(m) = self.nosql_stmt.find(lower)
+        {
+            out.push(Hit {
+                rule: Rule::NosqliJsStatement,
                 start: m.start(),
                 end: m.end(),
             });

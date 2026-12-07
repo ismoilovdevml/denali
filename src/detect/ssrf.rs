@@ -212,6 +212,99 @@ fn split_url(s: &str) -> Option<(&str, &str, usize)> {
     Some((scheme, host, rest_at + auth_end))
 }
 
+/// Loopback written the obvious way (`localhost`, `127.0.0.1`, `[::1]`, `0.0.0.0`): developers paste
+/// these all the time, unlike `2130706433` or `0x7f.1`, which only show up in SSRF attempts.
+fn plain_loopback(host: &str) -> bool {
+    let h = host.trim_end_matches('.');
+    if matches!(
+        h,
+        "localhost"
+            | "localhost.localdomain"
+            | "ip6-localhost"
+            | "ip6-loopback"
+            | "[::1]"
+            | "0.0.0.0"
+    ) {
+        return true;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    parts.len() == 4
+        && parts[0] == "127"
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && (p.len() == 1 || !p.starts_with('0'))
+        })
+}
+
+/// Port of `[scheme:]//[user@]host:port` / `host:port` text up to the end of the authority.
+fn port_in(auth: &str) -> Option<u16> {
+    let a = auth.rsplit("//").next().unwrap_or(auth);
+    let hp = a.rsplit('@').next().unwrap_or(a);
+    let tail = if hp.starts_with('[') {
+        hp.split(']').nth(1)?
+    } else {
+        hp
+    };
+    tail.rsplit_once(':').and_then(|(_, p)| p.parse().ok())
+}
+
+/// Internal services that are SSRF targets, not web apps a developer would link to.
+fn service_port(p: u16) -> bool {
+    matches!(
+        p,
+        21 | 22
+            | 23
+            | 25
+            | 110
+            | 111
+            | 135
+            | 139
+            | 143
+            | 445
+            | 1433
+            | 1521
+            | 2049
+            | 2375
+            | 2376
+            | 2379
+            | 3306
+            | 4369
+            | 5432
+            | 5984
+            | 6379
+            | 6443
+            | 7001
+            | 8500
+            | 9042
+            | 9092
+            | 9200
+            | 9300
+            | 10250
+            | 10255
+            | 11211
+            | 15672
+            | 27017
+            | 50070
+    )
+}
+
+fn host_rule(host: &str, auth: &str, obfuscated: bool) -> Option<Rule> {
+    let c = classify_host(host);
+    // `user@host` tricks are evasion, not a pasted dev URL.
+    let userinfo = auth.rsplit("//").next().unwrap_or(auth).contains('@');
+    if c == HostClass::Loopback
+        && plain_loopback(host)
+        && !userinfo
+        && !obfuscated
+        && !port_in(auth).is_some_and(service_port)
+    {
+        return Some(Rule::SsrfPlainLoopback);
+    }
+    class_rule(c)
+}
+
 fn class_rule(c: HostClass) -> Option<Rule> {
     match c {
         HostClass::Metadata => Some(Rule::SsrfMetadata),
@@ -221,7 +314,8 @@ fn class_rule(c: HostClass) -> Option<Rule> {
     }
 }
 
-pub fn scan(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
+/// `obfuscated`: the value contained look-alike characters folded to ASCII (e.g. circled digits).
+pub fn scan(lower: &str, paranoia: u8, obfuscated: bool, out: &mut Vec<Hit>) {
     let t = lower.trim();
     let off = lower.len() - lower.trim_start().len();
     for p in METADATA_PATHS {
@@ -251,7 +345,7 @@ pub fn scan(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
             });
             return;
         }
-        if let Some(r) = class_rule(classify_host(host)) {
+        if let Some(r) = host_rule(host, &t[..end], obfuscated) {
             out.push(Hit {
                 rule: r,
                 start: off,
@@ -275,7 +369,7 @@ pub fn scan(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
                 }
                 _ => alt,
             };
-            if let Some(r) = class_rule(classify_host(alt)) {
+            if let Some(r) = host_rule(alt, &head[at..], obfuscated) {
                 out.push(Hit {
                     rule: r,
                     start: off,
@@ -305,10 +399,14 @@ pub fn scan(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
             "localhost" | "metadata.google.internal" | "instance-data"
         ) || host.starts_with('[');
         if (dotted || named)
-            && let c @ (HostClass::Metadata | HostClass::Loopback) = classify_host(host)
+            && matches!(
+                classify_host(host),
+                HostClass::Metadata | HostClass::Loopback
+            )
+            && let Some(rule) = host_rule(host, hp, obfuscated)
         {
             out.push(Hit {
-                rule: class_rule(c).unwrap(),
+                rule,
                 start: off,
                 end: off + host_end,
             });
@@ -371,7 +469,7 @@ mod tests {
 
     fn ids(s: &str) -> Vec<&'static str> {
         let mut out = Vec::new();
-        scan(&s.to_ascii_lowercase(), 1, &mut out);
+        scan(&s.to_ascii_lowercase(), 1, false, &mut out);
         out.iter().map(|h| h.rule.id()).collect()
     }
 
@@ -386,6 +484,9 @@ mod tests {
         assert_eq!(ids("https://www.example.com/path?x=1"), Vec::<&str>::new());
         assert_eq!(ids("I run it on localhost all day"), Vec::<&str>::new());
         assert_eq!(ids("2130706433"), Vec::<&str>::new());
-        assert_eq!(ids("127.0.0.1"), vec!["ssrf-002"]);
+        assert_eq!(ids("127.0.0.1"), vec!["ssrf-006"]);
+        assert_eq!(ids("http://localhost:3000/dashboard"), vec!["ssrf-006"]);
+        assert_eq!(ids("http://127.0.0.1:6379/"), vec!["ssrf-002"]);
+        assert_eq!(ids("http://0x7f000001/"), vec!["ssrf-002"]);
     }
 }

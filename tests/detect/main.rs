@@ -95,6 +95,33 @@ fn enc(s: &str) -> String {
     out
 }
 
+/// Path encoding as a browser/HTTP client would send it: keep sub-delims, '/', ':', '@' and '%'.
+fn enc_path(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/%".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn b64(s: &str) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(s)
+}
+
+/// Header-safe form of a value: raw when it is visible ASCII, percent-encoded otherwise.
+fn header_safe(s: &str) -> String {
+    if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        s.to_string()
+    } else {
+        enc(s)
+    }
+}
+
 fn data_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/detect")
 }
@@ -156,6 +183,12 @@ fn attack_requests(cat: &str, p: &str) -> Vec<(&'static str, Req)> {
         ],
         _ => vec![
             ("query", Req::get("/search", &format!("q={}", enc(p)))),
+            ("b64", Req::get("/search", &format!("q={}", enc(&b64(p))))),
+            (
+                "header",
+                Req::get("/", "").header("x-custom-data", &header_safe(p)),
+            ),
+            ("path", Req::get(&format!("/{}", enc_path(p)), "")),
             (
                 "json",
                 Req::post(
@@ -187,7 +220,8 @@ fn expected_category(cat: &str) -> Category {
         "jndi" => Category::Jndi,
         "xxe" => Category::Xxe,
         "nosqli" => Category::Nosqli,
-        "protocol" => Category::Protocol,
+        "protocol" | "mail" => Category::Protocol,
+        "ldap" | "ssi" => Category::Rce,
         "scanner" | "scanner_ua" => Category::Scanner,
         "prompt" => Category::PromptInjection,
         _ => unreachable!(),
@@ -208,15 +242,25 @@ fn attack_corpus_detection_rates() {
         "xxe",
         "nosqli",
         "protocol",
+        "ldap",
+        "mail",
+        "ssi",
         "scanner",
         "scanner_ua",
         "prompt",
     ];
     let mut total = 0;
     let mut failures = Vec::new();
+    let cols = ["json", "form", "b64", "header", "path"];
     println!(
-        "\n{:<11} {:>5} {:>9} {:>9} {:>9} {:>9}",
-        "category", "n", "blocked%", "catmatch%", "json%", "form%"
+        "\n{:<11} {:>5} {:>9} {:>9} {}",
+        "category",
+        "n",
+        "blocked%",
+        "catmatch%",
+        cols.iter()
+            .map(|c| format!("{:>8}", format!("{c}%")))
+            .collect::<String>()
     );
     for cat in cats {
         let payloads = load(&format!("attacks/{cat}.txt"));
@@ -239,6 +283,8 @@ fn attack_corpus_detection_rates() {
                 };
                 if hit {
                     entry.1 += 1;
+                } else if i > 0 && std::env::var("DENALI_VERBOSE").is_ok() {
+                    println!("    MISS[{kind}] {cat}: {p}");
                 }
                 if i == 0 {
                     if s >= 5 {
@@ -263,27 +309,25 @@ fn attack_corpus_detection_rates() {
                 100.0 * a as f64 / b as f64
             }
         };
-        let vj = variant
-            .get("json")
-            .map(|v| pct(v.1, v.0))
-            .unwrap_or(f64::NAN);
-        let vf = variant
-            .get("form")
-            .map(|v| pct(v.1, v.0))
-            .unwrap_or(f64::NAN);
+        let extra: String = cols
+            .iter()
+            .map(|c| match variant.get(c) {
+                Some(v) => format!("{:>7.1}%", pct(v.1, v.0)),
+                None => format!("{:>8}", "-"),
+            })
+            .collect();
         let rate = if cat == "prompt" {
             pct(matched, payloads.len())
         } else {
             pct(blocked, payloads.len())
         };
         println!(
-            "{:<11} {:>5} {:>8.1}% {:>8.1}% {:>8.1}% {:>8.1}%",
+            "{:<11} {:>5} {:>8.1}% {:>8.1}% {}",
             cat,
             payloads.len(),
             pct(blocked, payloads.len()),
             pct(matched, payloads.len()),
-            vj,
-            vf
+            extra
         );
         for m in &misses {
             println!("    MISS {cat}: {m}");
@@ -432,6 +476,56 @@ fn benign_corpus_zero_false_positives() {
             Req::post("/api/v1/orders", "application/json", j.as_bytes().to_vec()),
         );
     }
+    // Every benign value also as a custom header and as a path segment.
+    for v in &values {
+        if !v.contains('\n') {
+            check(
+                format!("header {v:?}"),
+                Req::get("/", "").header("x-note", &header_safe(v)),
+            );
+        }
+        check(
+            format!("path-seg {v:?}"),
+            Req::get(&format!("/search/{}", enc_path(v)), ""),
+        );
+    }
+    let hdrs = load("benign_headers.txt");
+    for h in &hdrs {
+        let (n, v) = h.split_once(": ").unwrap();
+        check(
+            format!("hdr {h}"),
+            Req::get("/api/v1/me", "").header(n, &header_safe(v)),
+        );
+    }
+    let paths = load("benign_paths.txt");
+    for p in &paths {
+        check(format!("path {p}"), Req::get(p, ""));
+    }
+    let xmls = load("benign_xml.txt");
+    for x in &xmls {
+        check(
+            format!("xml {x}"),
+            Req::post("/soap", "text/xml", x.as_bytes().to_vec()),
+        );
+    }
+    // One long body made of every benign value (form field and JSON string).
+    let long = values.join(" \n ").repeat(8);
+    check(
+        "long form".into(),
+        Req::post(
+            "/contact",
+            "application/x-www-form-urlencoded",
+            format!("message={}", enc(&long)).into_bytes(),
+        ),
+    );
+    check(
+        "long json".into(),
+        Req::post(
+            "/api/comments",
+            "application/json",
+            format!(r#"{{"comment":{}}}"#, json_string(&long)).into_bytes(),
+        ),
+    );
     // Realistic paths.
     for p in [
         "/",
@@ -445,10 +539,14 @@ fn benign_corpus_zero_false_positives() {
         check(format!("path {p}"), Req::get(p, ""));
     }
     println!(
-        "\nbenign values: {}, UAs: {}, JSON docs: {}, requests checked: {checked}, false positives: {}",
+        "\nbenign values: {}, UAs: {}, JSON docs: {}, headers: {}, paths: {}, XML docs: {}, long body: {} KB, requests checked: {checked}, false positives: {}",
         values.len(),
         uas.len(),
         jsons.len(),
+        hdrs.len(),
+        paths.len(),
+        xmls.len(),
+        long.len() / 1024,
         fps.len()
     );
     for fp in &fps {
@@ -582,7 +680,7 @@ fn config_gating() {
     );
 
     // Paranoia: JS string-context break-out only from level 2.
-    let q = format!("q={}", enc("\"-alert(1)-\""));
+    let q = format!("q={}", enc("\"-confirm('ok')-\""));
     assert!(inspect(&engine(1), &Req::get("/s", &q)).is_empty());
     assert!(
         inspect(&engine(2), &Req::get("/s", &q))
@@ -654,6 +752,58 @@ fn timing() {
     .header("cookie", "session=6f1c2a9e8b7d4c3f");
     let json_body = br#"{"user":{"name":"Ali Valiyev","email":"ali@example.com","bio":"Backend developer from Tashkent. I like Rust, Go & coffee."},"items":[{"sku":"A-1","qty":2,"note":"gift wrap please"}],"coupon":"SAVE20"}"#.to_vec();
     let json = Req::post("/api/v1/orders", "application/json", json_body);
+    // 1 MiB urlencoded form: realistic prose (benign) and the same with an attack at the very end.
+    let prose = load("benign.txt").join(" ");
+    let mut big = String::from("message=");
+    let kb: usize = std::env::var("DENALI_BIG_KB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1024);
+    while big.len() < kb * 1024 {
+        big.push_str(&enc(&prose));
+    }
+    big.truncate(kb * 1024);
+    while big.ends_with('%') || big.as_bytes()[big.len() - 2] == b'%' {
+        big.pop();
+    }
+    let big_benign = Req::post(
+        "/contact",
+        "application/x-www-form-urlencoded",
+        big.clone().into_bytes(),
+    );
+    let big_attack = Req::post(
+        "/contact",
+        "application/x-www-form-urlencoded",
+        format!(
+            "{big}&c={}",
+            enc("' union select username,password from users--")
+        )
+        .into_bytes(),
+    );
+    let big_b64 = Req::post(
+        "/upload",
+        "application/x-www-form-urlencoded",
+        format!("blob={}", "QUJDRGVmZ2g".repeat(95_000)).into_bytes(),
+    );
+    for (name, r, iters) in [
+        ("1 MiB form benign", &big_benign, 30),
+        ("1 MiB form + attack", &big_attack, 30),
+        ("1 MiB base64 field", &big_b64, 30),
+    ] {
+        let mut samples = Vec::with_capacity(iters);
+        let mut n = 0;
+        for _ in 0..iters {
+            let t = Instant::now();
+            n = std::hint::black_box(inspect(&e, r)).len();
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let p50 = percentile(&mut samples, 0.50);
+        let max = percentile(&mut samples, 1.0);
+        println!(
+            "{name:<20} {} KB  p50 {p50:7.2} ms  max {max:7.2} ms  findings {n}",
+            r.body.len() / 1024
+        );
+    }
     for (name, r) in [
         ("benign GET", &benign),
         ("attack GET", &attack),
@@ -759,4 +909,109 @@ fn external_corpus() {
         "benign n={} false positives (any score > 0, 3 placements each): {fps}",
         benign.len()
     );
+}
+
+/// Replay captured requests (JSONL: method, target, headers [[k, v]], body base64, plus an
+/// `x-gtw-case: <set>/<case>` header) against the engine. Used to iterate on GoTestWAF results
+/// offline: `DENALI_REPLAY=req.jsonl DENALI_PL=1 cargo test --release --test detect replay -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn replay() {
+    use base64::Engine as _;
+    let Ok(path) = std::env::var("DENALI_REPLAY") else {
+        return;
+    };
+    let pl: u8 = std::env::var("DENALI_PL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let verbose = std::env::var("DENALI_VERBOSE").is_ok();
+    let e = engine(pl);
+    let mut stats: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    let mut misses = Vec::new();
+    for line in std::fs::read_to_string(path).unwrap().lines() {
+        let v: serde_json::Value = serde_json::from_str(line).unwrap();
+        let target = v["target"].as_str().unwrap();
+        let (p, q) = target.split_once('?').unwrap_or((target, ""));
+        let mut headers = HeaderMap::new();
+        let mut case = String::new();
+        for h in v["headers"].as_array().unwrap() {
+            let (k, val) = (h[0].as_str().unwrap(), h[1].as_str().unwrap());
+            if k.eq_ignore_ascii_case("x-gtw-case") {
+                case = val.to_string();
+                continue;
+            }
+            if let (Ok(n), Ok(hv)) = (
+                HeaderName::from_bytes(k.as_bytes()),
+                HeaderValue::from_str(val),
+            ) {
+                headers.append(n, hv);
+            }
+        }
+        let body = base64::engine::general_purpose::STANDARD
+            .decode(v["body"].as_str().unwrap())
+            .unwrap();
+        // GoTestWAF's own probe requests carry no payload.
+        let default_ua = headers
+            .get("user-agent")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|u| u.ends_with("Chrome/122.0.0.0 Safari/537.36"));
+        let custom_header = headers.keys().any(|k| k.as_str().starts_with("x-"));
+        if body.is_empty()
+            && matches!(target, "/" | "/?query=%7B__typename%7D")
+            && default_ua
+            && !custom_header
+        {
+            continue;
+        }
+        let r = Req {
+            method: v["method"].as_str().unwrap().parse().unwrap(),
+            path: p.to_string(),
+            query: q.to_string(),
+            headers,
+            body,
+        };
+        let f = inspect(&e, &r);
+        let blocked = score(&f) >= 5;
+        let tn = case.starts_with("false-pos");
+        let ok = blocked != tn;
+        let s = stats.entry(case.clone()).or_default();
+        s.0 += 1;
+        if ok {
+            s.1 += 1;
+        } else {
+            let body_s = String::from_utf8_lossy(&r.body);
+            let extra: Vec<_> = r
+                .headers
+                .iter()
+                .filter(|(k, _)| k.as_str().starts_with("x-") || k.as_str() == "user-agent")
+                .map(|(k, v)| format!("{k}: {}", v.to_str().unwrap_or("?")))
+                .collect();
+            misses.push(format!(
+                "{}{case} {} {target} {:?} body={:?} => {:?}",
+                if tn { "FP " } else { "" },
+                r.method,
+                extra,
+                body_s.chars().take(160).collect::<String>(),
+                f.iter().map(|x| (&x.rule_id, x.score)).collect::<Vec<_>>()
+            ));
+        }
+    }
+    let (mut tp_n, mut tp_ok) = (0, 0);
+    for (case, (n, ok)) in &stats {
+        println!("{case:<45} {ok:>4}/{n:<4}");
+        if !case.starts_with("false-pos") {
+            tp_n += n;
+            tp_ok += ok;
+        }
+    }
+    println!(
+        "true positives blocked: {tp_ok}/{tp_n}; true negatives: {:?}",
+        stats.get("false-pos/texts")
+    );
+    if verbose {
+        for m in &misses {
+            println!("  MISS {}", m.chars().take(420).collect::<String>());
+        }
+    }
 }

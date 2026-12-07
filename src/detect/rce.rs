@@ -129,6 +129,7 @@ const ARGCMD: &[&str] = &[
     "eval",
     "exec",
     "export",
+    "set",
 ];
 
 pub struct Rce {
@@ -146,11 +147,13 @@ pub struct Rce {
     gadget: Regex,
     shellshock: Regex,
     webshell: Regex,
+    proto_pollution: Regex,
+    asp_shell: Regex,
+    ssi: Regex,
+    ldap: Regex,
 }
 
-fn re(s: &str) -> Regex {
-    Regex::new(s).unwrap_or_else(|e| panic!("bad regex {s}: {e}"))
-}
+use super::re;
 
 impl Rce {
     pub fn new() -> Self {
@@ -217,6 +220,20 @@ impl Rce {
                 r"<\?php|<\?=|<%@\s*page[^%]{0,200}%>[\s\S]{0,4000}(?:runtime|processbuilder|exec)",
                 r#"|<%[\s\S]{0,400}request\.getparameter[\s\S]{0,400}(?:exec|runtime)|<script\s+runat\s*=\s*["']?server|eval\s*\(\s*request\s*[\(\.\[]"#
             )),
+            proto_pollution: re(
+                r#"__proto__\s*(?:\[|\.\s*[a-z_$]|["']?\s*[:\]])|^\s*__proto__\s*$|\bconstructor\s*(?:\[\s*["']?|\.\s*)prototype\b"#,
+            ),
+            asp_shell: re(concat!(
+                r"server\.scripttimeout\s*=.{0,80}on\s+error\s+resume\s+next|\bexecute(?:global)?\s*\(\s*request\b",
+                r#"|\beval\s*\(\s*request\b|createobject\s*\(\s*["']wscript\.shell"#
+            )),
+            ssi: re(
+                r"<!--\s*#\s*(?:exec|include|echo|config|set|printenv|fsize|flastmod|if|elif)\b",
+            ),
+            ldap: re(concat!(
+                r"\(\s*[&|!]\s*\(\s*[a-z][\w.;-]*\s*[~<>]?=|\*\s*\)\s*\(\s*[|&!]?\s*\(?\s*[a-z][\w.;-]*\s*[~<>]?=",
+                r"|\)\s*\(\s*[|&!]\s*\(|\*\s*\)\s*\(\s*\(\s*[|&!]|\)\s*\(\s*[&|]\s*\)|\b[a-z][\w-]*(?::dn)?:[0-9]+(?:\.[0-9]+){2,}:=|\bobjectclass\s*=\s*\*"
+            )),
         }
     }
 
@@ -278,6 +295,24 @@ impl Rce {
         }
         if let Some(m) = self.java.find(lower) {
             push(out, Rule::RceJavaExpr, m);
+        }
+        if (lower.contains("__proto__") || lower.contains("prototype"))
+            && let Some(m) = self.proto_pollution.find(lower)
+        {
+            push(out, Rule::RceProtoPollution, m);
+        }
+        if let Some(m) = self.asp_shell.find(lower) {
+            push(out, Rule::RceAspShell, m);
+        }
+        if lower.contains("<!--")
+            && let Some(m) = self.ssi.find(lower)
+        {
+            push(out, Rule::SsiDirective, m);
+        }
+        if (memchr::memchr(b'(', b).is_some() || lower.contains(":="))
+            && let Some(m) = self.ldap.find(lower)
+        {
+            push(out, Rule::LdapInjection, m);
         }
         deser_markers(text, lower, out);
         if (lower.contains(":\"") || lower.contains(":{"))
@@ -476,7 +511,10 @@ fn shell_commands(lower: &str, out: &mut Vec<Hit>) {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        let is_meta = matches!(c, b';' | b'|' | b'&' | b'\n' | b'\r');
+        // A line break separates commands only when it is injected at the very start of the value
+        // (`%0aid`); inside multi-line text ("Requirements:\nPython 3.12") it is just prose.
+        let is_meta = matches!(c, b';' | b'|' | b'&')
+            || matches!(c, b'\n' | b'\r') && b[..i].iter().all(|x| x.is_ascii_whitespace());
         if !is_meta {
             i += 1;
             continue;
@@ -544,8 +582,14 @@ fn shell_commands(lower: &str, out: &mut Vec<Hit>) {
                     | "ssh"
                     | "host"
             );
-            (spaced || brace_arg) && (arg_looks_shell(b, arg_at) || net && arg_is_host(b, arg_at))
-                || end < b.len() && b[end] == b'<'
+            if name == "set" {
+                // Windows `set /a 3482*7301` arithmetic probe; "set 2 plates" is prose.
+                spaced && (b[arg_at..].starts_with(b"/a ") || b[arg_at..].starts_with(b"/p "))
+            } else {
+                (spaced || brace_arg)
+                    && (arg_looks_shell(b, arg_at) || net && arg_is_host(b, arg_at))
+                    || end < b.len() && b[end] == b'<'
+            }
         };
         if hit {
             out.push(Hit {

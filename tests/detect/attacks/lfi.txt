@@ -42,3 +42,5 @@ glob://*
 /..%2f..%2f..%2fetc/passwd
 \\..\\..\\..\\boot.ini
 ..%u2215..%u2215..%u2215etc%u2215passwd
+\\::1\c$\users\default\ntuser.dat
+\\10.0.0.5\c$\windows\win.ini

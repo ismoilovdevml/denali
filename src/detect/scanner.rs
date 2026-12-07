@@ -46,6 +46,7 @@ const UA_TOKENS: &[&str] = &[
     "dalfox",
     "katana",
     "vega/",
+    ".nasl",
 ];
 
 const OAST: &[&str] = &[
@@ -101,8 +102,12 @@ impl Scanner {
     pub fn user_agent(&self, lower: &str, out: &mut Vec<Hit>) {
         let b = lower.as_bytes();
         for m in self.ua.find_iter(lower) {
-            let before_ok = m.start() == 0 || !b[m.start() - 1].is_ascii_alphanumeric();
-            let after_ok = m.end() >= b.len() || !b[m.end()].is_ascii_alphabetic();
+            let before_ok = m.start() == 0
+                || !b[m.start()].is_ascii_alphanumeric()
+                || !b[m.start() - 1].is_ascii_alphanumeric();
+            // Long, distinctive tokens may be glued to a suffix ("OpenVASVT").
+            let after_ok =
+                m.end() - m.start() >= 6 || m.end() >= b.len() || !b[m.end()].is_ascii_alphabetic();
             if before_ok && after_ok {
                 out.push(Hit {
                     rule: Rule::ScanUserAgent,

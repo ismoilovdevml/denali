@@ -123,10 +123,35 @@ const BODY_HEADERS: &[&str] = &[
 
 /// CR/LF followed by a header-like `name:` (or an HTTP status line). `body` relaxes the header list,
 /// since multi-line form fields legitimately contain lines like "Location: Tashkent".
+/// Positions right after a line break: CR/LF, plus "best-fit" characters whose low byte is CR/LF
+/// (U+560D 嘍, U+560A 嘊 ...), which some stacks truncate to a single byte.
+fn breaks(lower: &str) -> Vec<(usize, usize, bool)> {
+    let mut v = Vec::new();
+    if lower.is_ascii() {
+        for p in memchr::memchr2_iter(b'\r', b'\n', lower.as_bytes()) {
+            v.push((p, p + 1, false));
+        }
+        return v;
+    }
+    for (p, c) in lower.char_indices() {
+        let cp = c as u32;
+        if c == '\r' || c == '\n' {
+            v.push((p, p + 1, false));
+        } else if cp > 0xff && matches!(cp & 0xff, 0x0a | 0x0d) {
+            v.push((p, p + c.len_utf8(), true));
+        }
+    }
+    v
+}
+
 pub fn crlf(lower: &str, body: bool, out: &mut Vec<Hit>) {
     let b = lower.as_bytes();
-    for p in memchr::memchr2_iter(b'\r', b'\n', b) {
-        let mut i = p + 1;
+    let first_text = b
+        .iter()
+        .position(|c| !c.is_ascii_whitespace())
+        .unwrap_or(b.len());
+    for (p, after, best_fit) in breaks(lower) {
+        let mut i = after;
         while i < b.len() && matches!(b[i], b'\r' | b'\n' | b' ' | b'\t') {
             i += 1;
         }
@@ -150,8 +175,14 @@ pub fn crlf(lower: &str, body: bool, out: &mut Vec<Hit>) {
             j += 1;
         }
         if j < b.len() && b[j] == b':' {
-            let list = if body { BODY_HEADERS } else { STRICT_HEADERS };
-            if list.contains(&name) || !body && name.starts_with("x-") && name.len() > 3 {
+            let list = if body && !best_fit {
+                BODY_HEADERS
+            } else {
+                STRICT_HEADERS
+            };
+            if list.contains(&name)
+                || !body && !best_fit && name.starts_with("x-") && name.len() > 3
+            {
                 out.push(Hit {
                     rule: Rule::ProtoCrlf,
                     start: p,
@@ -160,5 +191,94 @@ pub fn crlf(lower: &str, body: bool, out: &mut Vec<Hit>) {
                 return;
             }
         }
+        if !best_fit && mail_line(&lower[ns..], p < first_text, body) {
+            out.push(Hit {
+                rule: Rule::MailInjection,
+                start: p,
+                end: (ns + 40).min(b.len()),
+            });
+            return;
+        }
     }
+}
+
+const IMAP_VERBS: &[&str] = &[
+    "capability",
+    "login",
+    "logout",
+    "select",
+    "examine",
+    "fetch",
+    "store",
+    "search",
+    "list",
+    "lsub",
+    "status",
+    "append",
+    "copy",
+    "uid",
+    "noop",
+    "authenticate",
+    "create",
+    "delete",
+    "rename",
+    "subscribe",
+    "expunge",
+    "close",
+    "check",
+    "starttls",
+];
+const BARE_VERBS: &[&str] = &[
+    "quit",
+    "data",
+    "rset",
+    "noop",
+    "starttls",
+    "capability",
+    "logout",
+    ".",
+];
+
+/// IMAP/SMTP command (or mail header, outside bodies) on the line that starts at `line`.
+/// `leading`: the line break is at the very start of the value (only whitespace before it).
+fn mail_line(line: &str, leading: bool, body: bool) -> bool {
+    let line = line.split(['\r', '\n']).next().unwrap_or("").trim_end();
+    let mut cut = line.len().min(200);
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let line = &line[..cut];
+    if line.is_empty() {
+        return false;
+    }
+    let mut words = line.split_ascii_whitespace();
+    let first = words.next().unwrap_or("");
+    // Tagged IMAP command: "a1 fetch 1:* body[]", "v100 capability".
+    let tagged = first.len() <= 6
+        && first
+            .bytes()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && first.bytes().skip(1).all(|c| c.is_ascii_alphanumeric())
+        && first.bytes().any(|c| c.is_ascii_digit());
+    if tagged && words.next().is_some_and(|v| IMAP_VERBS.contains(&v)) {
+        return true;
+    }
+    let squeezed: String = line.split_ascii_whitespace().collect::<Vec<_>>().join(" ");
+    if squeezed.starts_with("rcpt to:") || squeezed.starts_with("mail from:") {
+        return true;
+    }
+    // A lone SMTP verb right after an injected line break at the start of the value.
+    if leading && BARE_VERBS.contains(&squeezed.as_str()) {
+        return true;
+    }
+    if !body {
+        for h in ["bcc:", "cc:", "to:", "from:", "reply-to:", "subject:"] {
+            // Injected recipients carry an address; "To: John" in a note does not.
+            if squeezed.starts_with(h) && squeezed[h.len()..].contains('@') {
+                return true;
+            }
+        }
+    }
+    false
 }

@@ -27,6 +27,8 @@ pub enum Kind {
     /// Parameter name / JSON key.
     Key,
     Path,
+    /// One decoded path segment (REST-style `/items/<payload>`).
+    Segment,
     /// Whole XML document.
     Xml,
     /// Uploaded file content (multipart part with a filename).
@@ -35,7 +37,9 @@ pub enum Kind {
     Referer,
     /// X-Forwarded-For and friends: client-controlled, often logged.
     Forward,
-    /// Any other header: only JNDI / Shellshock checks.
+    /// Free-form custom header (`X-Whatever: ...`): injection analyzers run on it.
+    Custom,
+    /// Well-known structured header (Accept, Authorization, sec-*, ...): only JNDI / Shellshock.
     OtherHeader,
 }
 
@@ -72,10 +76,66 @@ fn push<'a>(out: &mut Vec<Item<'a>>, item: Item<'a>) -> bool {
     true
 }
 
+/// `&` followed by what looks like an HTML entity (`&gt;`, `&#39`, `&lt%3B`) is part of the value,
+/// not a parameter separator: attackers rely on naive splitting to cut `&lt;svg onload...` apart.
+fn entity_follows(rest: &[u8]) -> bool {
+    if rest.first() == Some(&b'#') || rest.starts_with(b"%23") {
+        return true;
+    }
+    let n = rest
+        .iter()
+        .take(11)
+        .take_while(|b| b.is_ascii_alphabetic())
+        .count();
+    if !(2..=10).contains(&n) {
+        return false;
+    }
+    let after = &rest[n..];
+    after.first() == Some(&b';') || after.starts_with(b"%3b") || after.starts_with(b"%3B")
+}
+
+fn split_params(s: &str) -> impl Iterator<Item = &str> {
+    let b = s.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    std::iter::from_fn(move || {
+        while i <= b.len() {
+            if i == b.len() {
+                if start > b.len() {
+                    return None;
+                }
+                let piece = &s[start..];
+                start = b.len() + 1;
+                i += 1;
+                return Some(piece);
+            }
+            if b[i] == b'&' && !entity_follows(&b[i + 1..]) {
+                let piece = &s[start..i];
+                i += 1;
+                start = i;
+                return Some(piece);
+            }
+            i += 1;
+        }
+        None
+    })
+}
+
 fn parse_urlencoded<'a>(s: &'a str, source: Source, out: &mut Vec<Item<'a>>) {
-    for pair in s.split('&') {
+    // Raw, unencoded input (`cmd=1 && ls`, `Ex"&"ecute(...)`) is cut apart by `&`; when a piece
+    // does not look like a parameter at all, also inspect the whole string as one value.
+    let mut malformed = false;
+    for pair in split_params(s) {
         if pair.is_empty() {
+            malformed |= !s.is_empty();
             continue;
+        }
+        if !pair.contains('=')
+            && pair.bytes().any(|c| {
+                !(c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.' | b'[' | b']'))
+            })
+        {
+            malformed = true;
         }
         let (k, v) = match pair.find('=') {
             Some(i) => (&pair[..i], &pair[i + 1..]),
@@ -107,6 +167,17 @@ fn parse_urlencoded<'a>(s: &'a str, source: Source, out: &mut Vec<Item<'a>>) {
         ) {
             return;
         }
+    }
+    if malformed {
+        push(
+            out,
+            Item {
+                source,
+                name: Cow::Borrowed(""),
+                kind: Kind::Value,
+                value: form_decode(s),
+            },
+        );
     }
 }
 
@@ -211,6 +282,17 @@ fn parse_multipart<'a>(body: &'a [u8], ct: &str, out: &mut Vec<Item<'a>>) {
                 }
             }
         }
+        if !name.is_empty() && !plain_key(&name) {
+            push(
+                out,
+                Item {
+                    source: Source::Body,
+                    name: Cow::Owned(name.clone()),
+                    kind: Kind::Key,
+                    value: Cow::Owned(name.clone()),
+                },
+            );
+        }
         match filename {
             Some(f) => {
                 if !f.is_empty() {
@@ -311,13 +393,15 @@ fn parse_body<'a>(req: &ReqView<'a>, out: &mut Vec<Item<'a>>) {
     if ct.contains("xml")
         || first == b'<' && (body.starts_with(b"<?xml") || body.starts_with(b"<!"))
     {
+        let doc = String::from_utf8_lossy(body);
+        xml_values(&doc, out);
         push(
             out,
             Item {
                 source: Source::Body,
                 name: Cow::Borrowed("xml"),
                 kind: Kind::Xml,
-                value: String::from_utf8_lossy(body),
+                value: doc,
             },
         );
         return;
@@ -354,6 +438,154 @@ fn parse_body<'a>(req: &ReqView<'a>, out: &mut Vec<Item<'a>>) {
     );
 }
 
+/// Text nodes, CDATA and attribute values of an XML/SOAP document (simple, lenient scanner).
+fn xml_values(doc: &str, out: &mut Vec<Item<'_>>) {
+    let b = doc.as_bytes();
+    let mut i = 0;
+    let mut current = String::new();
+    let mut emitted = 0;
+    let mut emit = |out: &mut Vec<Item<'_>>, name: &str, v: &str| {
+        let v = v.trim();
+        if v.is_empty() || emitted >= 256 {
+            return;
+        }
+        emitted += 1;
+        push(
+            out,
+            Item {
+                source: Source::Body,
+                name: Cow::Owned(name.to_string()),
+                kind: Kind::Value,
+                value: Cow::Owned(v.to_string()),
+            },
+        );
+    };
+    while i < b.len() {
+        if b[i] != b'<' {
+            let end = memchr::memchr(b'<', &b[i..])
+                .map(|p| i + p)
+                .unwrap_or(b.len());
+            emit(out, &current, &doc[i..end]);
+            i = end;
+            continue;
+        }
+        let rest = &b[i..];
+        if rest.starts_with(b"<![CDATA[") {
+            let end = memchr::memmem::find(&rest[9..], b"]]>")
+                .map(|p| i + 9 + p)
+                .unwrap_or(b.len());
+            emit(out, &current, &doc[i + 9..end]);
+            i = (end + 3).min(b.len());
+            continue;
+        }
+        let close: &[u8] = if rest.starts_with(b"<!--") {
+            b"-->"
+        } else if rest.starts_with(b"<?") {
+            b"?>"
+        } else {
+            b">"
+        };
+        let end = memchr::memmem::find(&rest[1..], close)
+            .map(|p| i + 1 + p)
+            .unwrap_or(b.len());
+        let tag = &doc[i + 1..end];
+        i = (end + close.len()).min(b.len());
+        if close != b">" || tag.starts_with('!') || tag.starts_with('/') {
+            continue;
+        }
+        // <name attr="v" ...>
+        let tb = tag.as_bytes();
+        let ne = tb
+            .iter()
+            .position(|c| c.is_ascii_whitespace() || *c == b'/')
+            .unwrap_or(tb.len());
+        current = tag[..ne].to_string();
+        let mut k = ne;
+        while k < tb.len() {
+            let Some(eq) = memchr::memchr(b'=', &tb[k..]).map(|p| k + p) else {
+                break;
+            };
+            let an = tag[k..eq].trim();
+            let mut v = eq + 1;
+            while v < tb.len() && tb[v].is_ascii_whitespace() {
+                v += 1;
+            }
+            if v >= tb.len() {
+                break;
+            }
+            let (vs, ve) = if tb[v] == b'"' || tb[v] == b'\'' {
+                let q = tb[v];
+                let e = memchr::memchr(q, &tb[v + 1..])
+                    .map(|p| v + 1 + p)
+                    .unwrap_or(tb.len());
+                (v + 1, e)
+            } else {
+                let e = tb[v..]
+                    .iter()
+                    .position(|c| c.is_ascii_whitespace())
+                    .map(|p| v + p)
+                    .unwrap_or(tb.len());
+                (v, e)
+            };
+            if !an.starts_with("xmlns") {
+                emit(out, an, &tag[vs..ve]);
+            }
+            k = (ve + 1).min(tb.len());
+        }
+    }
+}
+
+/// Headers whose values have a fixed grammar (or are handled elsewhere): only JNDI / Shellshock.
+fn structured_header(name: &str) -> bool {
+    name.starts_with("accept")
+        || name.starts_with("content-")
+        || name.starts_with("sec-")
+        || name.starts_with("if-")
+        || name.starts_with("x-amz-")
+        || name.starts_with("x-goog-")
+        || name.starts_with("x-ms-")
+        || name.starts_with("cf-")
+        || matches!(
+            name,
+            "authorization"
+                | "proxy-authorization"
+                | "cache-control"
+                | "pragma"
+                | "connection"
+                | "keep-alive"
+                | "origin"
+                | "upgrade"
+                | "upgrade-insecure-requests"
+                | "te"
+                | "dnt"
+                | "priority"
+                | "range"
+                | "expect"
+                | "traceparent"
+                | "tracestate"
+                | "baggage"
+                | "sentry-trace"
+                | "via"
+                | "date"
+                | "x-request-id"
+                | "x-correlation-id"
+                | "x-csrf-token"
+                | "x-xsrf-token"
+                | "x-api-key"
+                | "x-requested-with"
+                | "x-forwarded-proto"
+                | "x-forwarded-port"
+                | "purpose"
+                | "save-data"
+                | "device-memory"
+                | "viewport-width"
+                | "dpr"
+                | "rtt"
+                | "downlink"
+                | "ect"
+        )
+}
+
 fn header_kind(name: &str) -> Option<Kind> {
     Some(match name {
         "user-agent" => Kind::UserAgent,
@@ -362,19 +594,37 @@ fn header_kind(name: &str) -> Option<Kind> {
         | "true-client-ip" | "x-originating-ip" | "x-host" | "x-original-url" | "x-rewrite-url"
         | "x-forwarded-server" => Kind::Forward,
         "cookie" | "content-length" | "content-type" | "transfer-encoding" | "host" => return None,
-        _ => Kind::OtherHeader,
+        n if structured_header(n) => Kind::OtherHeader,
+        _ => Kind::Custom,
     })
 }
 
 pub fn collect<'a>(req: &ReqView<'a>) -> Vec<Item<'a>> {
     let mut out: Vec<Item<'a>> = Vec::with_capacity(16);
     if !req.path.is_empty() && req.path != "/" {
+        // Without the leading slash: payloads appended to "/" then start at a token boundary.
+        let p = req.path.strip_prefix('/').unwrap_or(req.path);
         out.push(Item {
             source: Source::Path,
             name: Cow::Borrowed(""),
             kind: Kind::Path,
-            value: Cow::Borrowed(req.path),
+            value: Cow::Borrowed(p),
         });
+        if p.contains('/') {
+            for seg in p.split('/').take(32) {
+                let special = seg.bytes().any(|c| {
+                    !(c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~'))
+                });
+                if special && seg.len() > 1 {
+                    out.push(Item {
+                        source: Source::Path,
+                        name: Cow::Borrowed(""),
+                        kind: Kind::Segment,
+                        value: Cow::Borrowed(seg),
+                    });
+                }
+            }
+        }
     }
     if !req.query.is_empty() {
         parse_urlencoded(req.query, Source::Query, &mut out);
@@ -442,6 +692,30 @@ pub fn collect<'a>(req: &ReqView<'a>) -> Vec<Item<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entity_aware_split() {
+        let v: Vec<_> = split_params("a=1&b=&lt%3Bsvg&gt;x&c=3&d").collect();
+        assert_eq!(v, vec!["a=1", "b=&lt%3Bsvg&gt;x", "c=3", "d"]);
+        let v: Vec<_> = split_params("q=j&%23X41vascript&x=1&").collect();
+        assert_eq!(v, vec!["q=j&%23X41vascript", "x=1", ""]);
+    }
+
+    #[test]
+    fn xml_text_nodes() {
+        let mut out = Vec::new();
+        xml_values(
+            "<?xml version=\"1.0\"?><a x=\"1' or '1'='1\"><b>hello</b><![CDATA[<script>]]></a>",
+            &mut out,
+        );
+        let v: Vec<_> = out
+            .iter()
+            .map(|i| (i.name.to_string(), i.value.to_string()))
+            .collect();
+        assert!(v.contains(&("x".into(), "1' or '1'='1".into())), "{v:?}");
+        assert!(v.contains(&("b".into(), "hello".into())));
+        assert!(v.iter().any(|(_, x)| x == "<script>"), "{v:?}");
+    }
 
     #[test]
     fn header_params() {

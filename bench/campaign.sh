@@ -16,10 +16,17 @@ mark() { echo "$(date +%s%3N) $1" >> "$OUT/phases.txt"; log "PHASE $1"; }
 api() { curl -s -H "Authorization: Bearer $TOKEN" "http://$ADMIN$1"; }
 
 # --- targets ---------------------------------------------------------------
-podman rm -f denali-juice >/dev/null 2>&1
-podman run -d --name denali-juice -p $JUICE:3000 docker.io/bkimminich/juice-shop:latest >/dev/null
-for i in $(seq 60); do curl -sf "http://$JUICE/" >/dev/null && break; sleep 1; done
-log "juice shop up"
+# A fresh Juice Shop before every phase, so one tool crashing the app does not skew the next one.
+fresh_juice() {
+  podman rm -f denali-juice >/dev/null 2>&1
+  podman run -d --name denali-juice -p $JUICE:3000 docker.io/bkimminich/juice-shop:latest >/dev/null
+  for i in $(seq 90); do curl -sf -o /dev/null "http://$JUICE/rest/admin/application-version" && return 0; sleep 1; done
+  log "juice shop did not come up"; return 1
+}
+# Did the app survive the run that just finished?
+alive() { curl -sf -m 5 -o /dev/null "http://$JUICE/rest/admin/application-version" && echo up || echo DOWN; }
+unban() { curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "http://$ADMIN/api/bans/127.0.0.1" >/dev/null; }
+fresh_juice; log "juice shop up"
 
 cat > "$OUT/denali.toml" <<CFG
 [server]
@@ -37,6 +44,11 @@ token = "$TOKEN"
 paranoia = 1
 [bot]
 ai_default_action = "log"
+[[bot.path_limits]]
+path = "/rest/user/login*"
+rps = 0.5
+burst = 10.0
+methods = ["POST"]
 [bot.ai_crawlers]
 Bytespider = "block"
 GPTBot = "challenge"
@@ -58,9 +70,10 @@ legit() {
   local n=0 b=0
   while [ -f "$OUT/.legit" ]; do
     for p in "${paths[@]}"; do
-      c=$(curl -s -o /dev/null -w '%{http_code}' --interface 127.0.0.2 -A "$UA_BROWSER" -H 'Accept: text/html,application/json' \
+      c=$(curl -s --compressed -o /dev/null -w '%{http_code}' --interface 127.0.0.2 -A "$UA_BROWSER" -H 'Accept: text/html,application/json' \
           -H 'Accept-Language: en-US,en;q=0.9' -H 'sec-ch-ua: "Chromium";v="131"' -H 'sec-fetch-mode: navigate' "http://$WAF$p")
       n=$((n+1)); case $c in 403|429) b=$((b+1)); echo "$p $c" >> "$OUT/legit_blocked.txt";; esac
+      [ "$c" = 200 ] || echo "$(date +%s) $p $c" >> "$OUT/legit_non200.txt"
     done
     sleep 0.5
   done
@@ -71,52 +84,50 @@ touch "$OUT/.legit"; legit & LPID=$!
 # --- 1. SQL injection exploitation: sqlmap ---------------------------------
 mark sqlmap
 for tgt in direct:$JUICE waf:$WAF; do
-  name=${tgt%%:*}; host=${tgt#*:}
+  name=${tgt%%:*}; host=${tgt#*:}; fresh_juice; unban
   timeout 600 python3 "$TOOLS/sqlmap/sqlmap.py" -u "http://$host/rest/products/search?q=apple" -p q --batch \
     --dbms=sqlite --level 2 --risk 1 --technique=BU --threads 4 --flush-session --output-dir="$OUT/sqlmap-$name" \
     >"$OUT/sqlmap-$name.txt" 2>&1
   if grep -q "is vulnerable\|sqlmap identified the following injection" "$OUT/sqlmap-$name.txt"; then r=EXPLOITED; else r=NOT_EXPLOITED; fi
-  log "sqlmap $name: $r"; echo "sqlmap $name $r" >> "$OUT/outcomes.txt"
+  log "sqlmap $name: $r app=$(alive)"; echo "sqlmap $name $r $(alive)" >> "$OUT/outcomes.txt"
 done
 
 # --- 2. Template scanner: nuclei --------------------------------------------
 mark nuclei
 for tgt in direct:$JUICE waf:$WAF; do
-  name=${tgt%%:*}; host=${tgt#*:}
+  name=${tgt%%:*}; host=${tgt#*:}; fresh_juice; unban
   timeout 900 "$TOOLS/nuclei" -u "http://$host" -tags sqli,xss,lfi,rce,exposure,misconfig,cve,traversal,ssrf,ssti \
     -rl 300 -c 50 -silent -jsonl -o "$OUT/nuclei-$name.jsonl" -stats -si 30 >"$OUT/nuclei-$name.log" 2>&1
   n=$(wc -l < "$OUT/nuclei-$name.jsonl" 2>/dev/null || echo 0)
-  log "nuclei $name findings: $n"; echo "nuclei $name $n" >> "$OUT/outcomes.txt"
+  a=$(alive); log "nuclei $name findings: $n app=$a"; echo "nuclei $name $n $a" >> "$OUT/outcomes.txt"
 done
 
 # --- 3. Web server scanner: nikto (after nuclei got banned, unban first) ---
 mark nikto
-curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "http://$ADMIN/api/bans/127.0.0.1" >/dev/null
 for tgt in direct:$JUICE waf:$WAF; do
-  name=${tgt%%:*}; host=${tgt#*:}
-  timeout 900 podman run --rm --network host -v "$OUT":/out:Z denali-nikto -h "http://$host" -maxtime 600s \
-    -nointeractive -Format txt -o "/out/nikto-$name.txt" >/dev/null 2>&1
-  n=$(grep -c '^+ ' "$OUT/nikto-$name.txt" 2>/dev/null || echo 0)
-  log "nikto $name items: $n"; echo "nikto $name $n" >> "$OUT/outcomes.txt"
+  name=${tgt%%:*}; host=${tgt#*:}; fresh_juice; unban
+  mkdir -p "$OUT/nikto"; chmod 777 "$OUT/nikto"
+  timeout 900 podman run --rm --network host -v "$OUT/nikto":/out:Z denali-nikto -h "http://$host" -maxtime 600s \
+    -nointeractive -Format txt -o "/out/nikto-$name.txt" > "$OUT/nikto-$name.log" 2>&1
+  n=$(grep -c '^+ ' "$OUT/nikto/nikto-$name.txt" 2>/dev/null || echo 0)
+  a=$(alive); log "nikto $name items: $n app=$a"; echo "nikto $name $n $a" >> "$OUT/outcomes.txt"
 done
 
 # --- 4. Content discovery: ffuf --------------------------------------------
 mark ffuf
-curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "http://$ADMIN/api/bans/127.0.0.1" >/dev/null
 [ -f "$TOOLS/common.txt" ] || curl -sL -o "$TOOLS/common.txt" https://raw.githubusercontent.com/danielmiessler/SecLists/master/Discovery/Web-Content/common.txt
 for tgt in direct:$JUICE waf:$WAF; do
-  name=${tgt%%:*}; host=${tgt#*:}
-  timeout 600 "$TOOLS/ffuf" -u "http://$host/FUZZ" -w "$TOOLS/common.txt" -mc 200,204,301,302,307,401 -fs 0 -t 40 \
-    -H "User-Agent: $UA_BROWSER" -fr 'juice-shop' -of json -o "$OUT/ffuf-$name.json" -s >/dev/null 2>&1
+  name=${tgt%%:*}; host=${tgt#*:}; fresh_juice; unban
+  timeout 600 "$TOOLS/ffuf" -u "http://$host/FUZZ" -w "$TOOLS/common.txt" -mc 200,204,301,302,307,401 -ac -t 40 \
+    -H "User-Agent: $UA_BROWSER" -of json -o "$OUT/ffuf-$name.json" -s >/dev/null 2>&1
   n=$(python3 -c "import json;print(len(json.load(open('$OUT/ffuf-$name.json'))['results']))" 2>/dev/null || echo 0)
-  log "ffuf $name hits: $n"; echo "ffuf $name $n" >> "$OUT/outcomes.txt"
+  a=$(alive); log "ffuf $name hits: $n app=$a"; echo "ffuf $name $n $a" >> "$OUT/outcomes.txt"
 done
 
 # --- 5. Credential stuffing on the login API --------------------------------
 mark stuffing
-curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "http://$ADMIN/api/bans/127.0.0.1" >/dev/null
 for tgt in direct:$JUICE waf:$WAF; do
-  name=${tgt%%:*}; host=${tgt#*:}; ok=0; limited=0
+  name=${tgt%%:*}; host=${tgt#*:}; ok=0; limited=0; fresh_juice; unban
   for i in $(seq 300); do
     c=$(curl -s -o /dev/null -w '%{http_code}' -A "$UA_BROWSER" -H 'Content-Type: application/json' \
        -d "{\"email\":\"user$i@juice-sh.op\",\"password\":\"Passw0rd$i\"}" "http://$host/rest/user/login")
@@ -127,7 +138,7 @@ done
 
 # --- 6. AI crawlers and bots ------------------------------------------------
 mark bots
-curl -s -X DELETE -H "Authorization: Bearer $TOKEN" "http://$ADMIN/api/bans/127.0.0.1" >/dev/null
+fresh_juice; unban
 python3 "$ROOT/bench/bots.py" "http://$WAF" > "$OUT/bots.json"
 log "bots: $(python3 -c "import json;d=json.load(open('$OUT/bots.json'));print({k:v['codes'] for k,v in d.items()})")"
 

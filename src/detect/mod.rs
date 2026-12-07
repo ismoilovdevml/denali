@@ -5,6 +5,7 @@
 //! prefilter (byte classes + Aho-Corasick) picks which analyzers may fire -> analyzers emit `Hit`s
 //! -> rule gating (paranoia, disabled_rules) -> one finding per (value, category), strongest wins.
 
+mod b64;
 mod extract;
 mod lfi;
 mod misc;
@@ -118,6 +119,14 @@ const TRIGGERS: &[(&str, u16)] = &[
     ("powershell", RCE),
     ("pwsh", RCE),
     ("cmd", RCE),
+    (":=", RCE),
+    ("objectclass", RCE),
+    ("<!--", RCE),
+    ("__proto__", RCE),
+    ("prototype", RCE),
+    ("scripttimeout", RCE),
+    ("wscript", RCE),
+    ("request", RCE),
     ("certutil", RCE),
     ("bitsadmin", RCE),
     ("mshta", RCE),
@@ -174,6 +183,9 @@ const TRIGGERS: &[(&str, u16)] = &[
     ("boot.ini", LFI),
     ("system32", LFI),
     ("id_rsa", LFI),
+    ("$\\", LFI),
+    ("$/", LFI),
+    ("ntuser", LFI),
     ("id_ed25519", LFI),
     ("authorized_keys", LFI),
     ("web-inf", LFI),
@@ -217,6 +229,11 @@ const TRIGGERS: &[(&str, u16)] = &[
     ("<!doctype", XXE),
     ("xi:include", XXE),
     ("xinclude", XXE),
+    ("schemalocation", XXE),
+    (":include", XXE),
+    (":import", XXE),
+    ("<include", XXE),
+    ("<import", XXE),
     ("this.", NOSQLI),
     ("==", NOSQLI),
     ("db.", NOSQLI),
@@ -240,7 +257,7 @@ const fn byte_table() -> [u16; 256] {
     t[b'"' as usize] = SQLI | XSS | NOSQLI;
     t[b'`' as usize] = SQLI | XSS | RCE;
     t[b'#' as usize] = SQLI | SSTI;
-    t[b';' as usize] = SQLI | RCE;
+    t[b';' as usize] = SQLI | RCE | NOSQLI;
     t[b'=' as usize] = SQLI;
     t[b'(' as usize] = SQLI | RCE | XSS | NOSQLI;
     t[b'<' as usize] = XSS | RCE | XXE | SSTI;
@@ -260,13 +277,23 @@ fn kind_mask(kind: Kind) -> u16 {
     match kind {
         Kind::Value => ALL,
         Kind::Key => ALL & !SSRF & !CRLF,
-        Kind::Path => ALL & !SSRF & !NOSQLI & !XXE,
+        Kind::Path => ALL & !SSRF & !XXE,
+        Kind::Segment => SQLI | XSS | RCE | SSTI | JNDI | NOSQLI | CRLF | OAST,
         Kind::Xml => XXE | JNDI | OAST | RCE,
         Kind::File => 0,
         Kind::UserAgent | Kind::Referer => SQLI | XSS | RCE | LFI | SSTI | JNDI | OAST,
         Kind::Forward => SQLI | XSS | RCE | LFI | SSTI | JNDI | OAST | CRLF,
+        Kind::Custom => SQLI | XSS | RCE | LFI | SSTI | JNDI | NOSQLI | CRLF | OAST,
         Kind::OtherHeader => JNDI | RCE | OAST,
     }
+}
+
+/// Kinds whose whole value may be a base64-encoded payload worth decoding.
+fn base64_candidate(item: &Item) -> bool {
+    matches!(
+        item.kind,
+        Kind::Value | Kind::Path | Kind::Segment | Kind::Custom | Kind::Forward
+    ) && item.source != Source::Cookie
 }
 
 pub struct Engine {
@@ -379,28 +406,58 @@ impl Engine {
 
     fn analyze(&self, item: &Item, llm: bool, hits: &mut Vec<Hit>, findings: &mut Vec<Finding>) {
         let norm = normalize::normalize(&item.value);
-        let lower: &str = &norm.lower;
-        let pl = self.cfg.paranoia;
-
         if item.kind == Kind::File {
-            self.rce.scan_file(&norm.text, lower, hits);
-            if lower.contains("<!") {
-                self.misc.xxe(lower, hits);
+            self.rce.scan_file(&norm.text, &norm.lower, hits);
+            if norm.lower.contains("<!") {
+                self.misc.xxe(&norm.lower, hits);
             }
             if !hits.is_empty() {
-                self.emit(item, hits, &norm.text, findings);
+                let tagged: Vec<(Hit, &str)> = hits.iter().map(|h| (*h, &*norm.text)).collect();
+                self.emit(item, &tagged, findings);
             }
             return;
         }
+        self.scan_text(item, &norm, llm, hits);
+        let mut tagged: Vec<(Hit, &str)> = hits.iter().map(|h| (*h, &*norm.text)).collect();
 
+        // Second pass over an encoded form of the whole value: base64, or UTF-7 XML.
+        let decoded: Option<String> = if base64_candidate(item) {
+            b64::decode_text(&item.value)
+        } else if item.kind == Kind::Xml
+            && (norm.lower.contains("utf-7") || norm.lower.contains("+adw"))
+        {
+            Some(b64::decode_utf7(&norm.text))
+        } else {
+            None
+        };
+        let norm2 = decoded.as_deref().map(normalize::normalize);
+        let mut hits2 = Vec::new();
+        if let Some(n2) = &norm2 {
+            self.scan_text(item, n2, llm, &mut hits2);
+            tagged.extend(hits2.iter().map(|h| (*h, &*n2.text)));
+        }
+        if !tagged.is_empty() {
+            self.emit(item, &tagged, findings);
+        }
+    }
+
+    fn scan_text(&self, item: &Item, norm: &normalize::Normalized, llm: bool, hits: &mut Vec<Hit>) {
+        let lower: &str = &norm.lower;
+        let pl = self.cfg.paranoia;
         let allowed = kind_mask(item.kind);
         let mask = if allowed == 0 {
             0
         } else {
-            self.triggers(lower) & allowed
+            // Best-fit line breaks (U+560D ...) only exist outside ASCII.
+            (self.triggers(lower) | if lower.is_ascii() { 0 } else { CRLF }) & allowed
         };
 
-        if norm.had_nul && matches!(item.kind, Kind::Value | Kind::Key) {
+        if norm.had_nul
+            && matches!(
+                item.kind,
+                Kind::Value | Kind::Key | Kind::Custom | Kind::Segment
+            )
+        {
             hits.push(Hit {
                 rule: Rule::ProtoNulValue,
                 start: 0,
@@ -424,7 +481,7 @@ impl Engine {
             lfi::scan(lower, hits);
         }
         if mask & SSRF != 0 {
-            ssrf::scan(lower, pl, hits);
+            ssrf::scan(lower, pl, norm.invisible.mapped > 0, hits);
         }
         if mask & SSTI != 0 {
             self.misc.ssti(lower, hits);
@@ -451,35 +508,33 @@ impl Engine {
             h.start = h.start.min(lower.len());
             h.end = h.end.clamp(h.start, lower.len());
         }
-        if !hits.is_empty() {
-            self.emit(item, hits, &norm.text, findings);
-        }
     }
 
-    fn emit(&self, item: &Item, hits: &[Hit], text: &str, findings: &mut Vec<Finding>) {
+    fn emit(&self, item: &Item, hits: &[(Hit, &str)], findings: &mut Vec<Finding>) {
         // Strongest enabled hit per category; prompt-injection signals add up (each is only a warning).
-        let mut best: Vec<(Category, Hit)> = Vec::new();
-        for h in hits {
+        let mut best: Vec<(Category, Hit, &str)> = Vec::new();
+        for &(h, text) in hits {
             if !self.on(h.rule) {
                 continue;
             }
             let d = h.rule.def();
             if d.category == Category::PromptInjection {
-                if !best.iter().any(|(_, b)| b.rule == h.rule) {
-                    best.push((d.category, *h));
+                if !best.iter().any(|(_, b, _)| b.rule == h.rule) {
+                    best.push((d.category, h, text));
                 }
                 continue;
             }
-            match best.iter_mut().find(|(c, _)| *c == d.category) {
-                Some((_, b)) => {
+            match best.iter_mut().find(|(c, _, _)| *c == d.category) {
+                Some((_, b, t)) => {
                     if d.score > b.rule.def().score {
-                        *b = *h;
+                        *b = h;
+                        *t = text;
                     }
                 }
-                None => best.push((d.category, *h)),
+                None => best.push((d.category, h, text)),
             }
         }
-        for (_, h) in best {
+        for (_, h, text) in best {
             let evidence = normalize::excerpt(text, h.start, h.end);
             findings.push(make_finding(h.rule, item.location(), evidence));
         }
@@ -501,6 +556,13 @@ impl Engine {
             })
             .collect()
     }
+}
+
+/// Build a detector regex. Word boundaries are made ASCII-only (`(?-u:\b)`): a Unicode `\b` stops
+/// the regex engine from using its DFA on non-ASCII text, which made long bodies ~100x slower.
+pub(crate) fn re(pattern: &str) -> regex::Regex {
+    let p = pattern.replace(r"\b", r"(?-u:\b)");
+    regex::Regex::new(&p).unwrap_or_else(|e| panic!("bad regex {pattern}: {e}"))
 }
 
 fn make_finding(rule: Rule, location: Location, evidence: String) -> Finding {

@@ -1,0 +1,49 @@
+x-request-id: 550e8400-e29b-41d4-a716-446655440000
+x-correlation-id: 7f3c2b1a-9d4e-4c5f-8a6b-1e2d3c4b5a69
+x-api-version: 2024-06-01
+x-client-version: ios/17.2 (iPhone15,2; build 4512)
+x-app-locale: uz-Latn-UZ
+x-timezone: Asia/Tashkent
+x-device-info: {"os":"Android","version":"14","model":"SM-S928B"}
+x-github-event: push
+x-hub-signature-256: sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17
+x-slack-signature: v0=a2114d57b48eac39b9ad189dd8316235a7b4a8d21a10bd27519666489c69b503
+stripe-signature: t=1492774577,v1=5257a869e7ecebeda32affa62cdca3fa51cad7e77a0e56ff536d0ce8e108d8bd
+x-shopify-hmac-sha256: XWmrwMey6OsLMeiZKwP4FppHH3cmAiiJJAweH5Jo4bM=
+x-datadog-trace-id: 1234567890123456789
+x-b3-traceid: 80f198ee56343ba864fe8b2a57d3eff7
+x-cloud-trace-context: 105445aa7843bc8bf206b120001000/1;o=1
+x-amzn-trace-id: Root=1-67891233-abcdef012345678912345678
+x-filename: my report (final).pdf
+x-search-query: O'Reilly books on SQL: select, union & joins
+x-comment: Tom & Jerry; season 2 | episode 5
+x-original-uri: /api/v1/users?id=5&sort=name
+x-session-token: eyJ1c2VyIjoiYWxpIiwicm9sZSI6InVzZXIifQ
+x-signature: 3q2+7w==
+x-user-agent: MyApp/1.4.2 (Linux; Android 14)
+x-powered-by: Express
+x-forwarded-proto: https
+x-requested-with: XMLHttpRequest
+authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+x-api-key: apikey_demo_4eC39HqLyjWDarjtT1zdp7dc
+x-feature-flags: new-checkout=on;dark-mode=off
+x-geo: 41.2995,69.2401
+x-referrer-policy: strict-origin-when-cross-origin
+x-csrftoken: Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA
+x-locale: ru-RU,ru;q=0.9
+x-note: price < 100 and rating > 4
+x-path: C:\Users\Ali\Documents\report.docx
+x-json: {"filter":{"status":"active"},"limit":20}
+x-callback-url: https://partner.example.com/webhooks/orders?token=abc
+x-dev-server: http://localhost:3000
+sentry-trace: 771a43a4192642f0b136d5159a501700-0c6c8b4f5f0c4d2c-1
+baggage: sentry-environment=production,sentry-release=1.4.2
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+sec-ch-ua: "Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"
+priority: u=0, i
+if-none-match: W/"5e15153d-120f"
+accept-language: uz-UZ,uz;q=0.9,ru;q=0.8,en;q=0.7
+cache-control: max-age=0
+x-markdown: Use `npm install` then `npm start`
+x-message: Can't log in; my password doesn't work
+x-title: Ben & Jerry's — 50% off!
