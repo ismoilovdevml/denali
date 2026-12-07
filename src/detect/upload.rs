@@ -115,7 +115,19 @@ impl Uploads {
             return false;
         };
         let dir = &p[..=last_slash];
-        script_name(&p[last_slash + 1..]) && self.dirs.iter().any(|d| dir.contains(d.as_str()))
+        let name = &p[last_slash + 1..];
+        // An Apache double extension (`apache.php.jpeg`: an image name that runs as PHP) in any
+        // directory named like an upload store (`/uploadfiles/`, `/user_uploads/`) counts too.
+        let exts = extensions(name);
+        let double = exts.len() >= 2
+            && exts
+                .last()
+                .is_some_and(|e| !SCRIPT_EXT.contains(&e.as_str()))
+            && exts[..exts.len() - 1]
+                .iter()
+                .any(|e| INNER_EXT.contains(&e.as_str()));
+        script_name(name) && self.dirs.iter().any(|d| dir.contains(d.as_str()))
+            || double && dir.split('/').any(|seg| seg.contains("upload"))
     }
 }
 
@@ -315,6 +327,7 @@ mod tests {
         assert!(u.script_in_upload_dir("/wp-content/uploads/2026/12/x.php"));
         assert!(u.script_in_upload_dir("/static/a.aspx;.jpg"));
         assert!(u.script_in_upload_dir("/media/x.php.jpg"));
+        assert!(u.script_in_upload_dir("/uploadfiles/apache.php.jpeg"));
         assert!(!u.script_in_upload_dir("/uploads/photo.jpg"));
         assert!(!u.script_in_upload_dir("/index.php"));
         assert!(!u.script_in_upload_dir("/blog/uploads.php"));

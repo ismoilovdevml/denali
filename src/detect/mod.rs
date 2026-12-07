@@ -144,7 +144,10 @@ const ALL: u16 = 0x7ff;
 /// Multi-byte triggers; single bytes are handled by a lookup table.
 const TRIGGERS: &[(&str, u16)] = &[
     ("--", SQLI),
-    ("/*", SQLI),
+    ("/*", SQLI | RCE),
+    (":if(", RCE),
+    ("runphp", RCE),
+    ("invokefunction", RCE),
     ("union", SQLI),
     ("select", SQLI),
     ("sleep", SQLI),
@@ -345,7 +348,9 @@ fn kind_mask(kind: Kind) -> u16 {
         Kind::UrlHeader => SQLI | XSS | RCE | LFI | SSTI | JNDI | NOSQLI | CRLF | OAST | SSRF,
         Kind::Host => SQLI | XSS | RCE | SSTI | JNDI | CRLF | OAST,
         Kind::PathUrl => SSRF,
-        Kind::OtherHeader => JNDI | RCE | OAST,
+        // Structured headers (Accept, Content-Type, Authorization ...): no free text, but
+        // OGNL/JNDI expressions and traversal sequences have no business there either.
+        Kind::OtherHeader => JNDI | RCE | OAST | LFI,
     }
 }
 
@@ -355,6 +360,30 @@ fn base64_candidate(item: &Item) -> bool {
         item.kind,
         Kind::Value | Kind::Path | Kind::Segment | Kind::Custom | Kind::Forward | Kind::UrlHeader
     ) && item.source != Source::Cookie
+}
+
+/// More than 10% of the characters are control characters, U+FFFD or Latin-1 supplement: binary
+/// data rendered as text, not something a shell or interpreter will be handed.
+fn binaryish(s: &str) -> bool {
+    if s.len() < 32 {
+        return false;
+    }
+    let b = s.as_bytes();
+    let ctrl = b
+        .iter()
+        .filter(|&&c| c < 0x20 && !matches!(c, b'\t' | b'\n' | b'\r'))
+        .count();
+    if s.is_ascii() {
+        return ctrl * 10 > b.len();
+    }
+    let (mut total, mut odd) = (0usize, ctrl);
+    for c in s.chars() {
+        total += 1;
+        if c == '\u{FFFD}' || ('\u{80}'..='\u{FF}').contains(&c) {
+            odd += 1;
+        }
+    }
+    odd * 10 > total
 }
 
 /// Values at least this long check the CPU budget between analyzers, not only between values.
@@ -709,7 +738,10 @@ impl Engine {
         if upload::script_path(path)
             && let Some(item) = collected.items.iter().find(|i| {
                 i.kind == Kind::Value
-                    && matches!(i.source, Source::Query | Source::Body | Source::Json)
+                    && matches!(
+                        i.source,
+                        Source::Query | Source::Body | Source::Form | Source::Json
+                    )
                     && upload::cmd_param(&i.name)
                     && rce::looks_like_command(&normalize::normalize(&i.value).lower)
             })
@@ -765,29 +797,34 @@ impl Engine {
             }
             return;
         }
-        self.scan_text(item, &norm, ctx, hits);
-        let mut tagged: Vec<(Hit, &str)> = hits.iter().map(|h| (*h, &*norm.text)).collect();
+        self.scan_text(item, &norm, false, ctx, hits);
 
-        // Second pass over an encoded form of the whole value: base64, or UTF-7 XML.
-        let decoded: Option<String> = if ctx.budget_hit {
-            None
+        // Further passes over encoded forms: base64 (whole value, nested, or embedded in JSON /
+        // serialized data), or UTF-7 XML.
+        let layers: Vec<String> = if ctx.budget_hit {
+            Vec::new()
         } else if base64_candidate(item) {
             // Only form/query decoding turned a literal '+' into a space.
-            b64::decode_text(
+            b64::nested_layers(
                 &item.value,
-                matches!(item.source, Source::Query | Source::Body),
+                &norm.text,
+                matches!(item.source, Source::Query | Source::Form),
+                &|s| normalize::normalize(s).text.into_owned(),
             )
         } else if item.kind == Kind::Xml
             && (norm.lower.contains("utf-7") || norm.lower.contains("+adw"))
         {
-            Some(b64::decode_utf7(&norm.text))
+            vec![b64::decode_utf7(&norm.text)]
         } else {
-            None
+            Vec::new()
         };
-        let norm2 = decoded.as_deref().map(normalize::normalize);
+        let norms: Vec<normalize::Normalized> =
+            layers.iter().map(|l| normalize::normalize(l)).collect();
+        let mut tagged: Vec<(Hit, &str)> = hits.iter().map(|h| (*h, &*norm.text)).collect();
         let mut hits2 = Vec::new();
-        if let Some(n2) = &norm2 {
-            self.scan_text(item, n2, ctx, &mut hits2);
+        for n2 in &norms {
+            hits2.clear();
+            self.scan_text(item, n2, true, ctx, &mut hits2);
             tagged.extend(hits2.iter().map(|h| (*h, &*n2.text)));
         }
         if !tagged.is_empty() {
@@ -795,10 +832,12 @@ impl Engine {
         }
     }
 
+    /// `layer`: `norm` is a decoded (base64) layer of the value, not the value itself.
     fn scan_text(
         &self,
         item: &Item,
         norm: &normalize::Normalized,
+        layer: bool,
         ctx: &mut Ctx,
         hits: &mut Vec<Hit>,
     ) {
@@ -821,7 +860,10 @@ impl Engine {
             };
         }
 
+        // A NUL that decoding produced inside binary-looking data (`\u0000` in a JSON-escaped
+        // compressed blob) is data, not a string terminator aimed at a parser.
         if norm.had_nul
+            && !binaryish(lower)
             && matches!(
                 item.kind,
                 Kind::Value | Kind::Key | Kind::Custom | Kind::Segment
@@ -836,8 +878,21 @@ impl Engine {
         if item.kind == Kind::UserAgent {
             self.scanner.user_agent(lower, hits);
         }
+        if item.kind == Kind::Value && rce::php_callable_param(&item.name, lower) {
+            hits.push(Hit {
+                rule: Rule::RcePhpCode,
+                start: 0,
+                end: lower.len(),
+            });
+        }
         if mask & SQLI != 0 {
-            sqli::scan(lower, pl, &|w: &str| self.triggers(w) & SQLI != 0, hits);
+            sqli::scan(
+                lower,
+                pl,
+                layer,
+                &|w: &str| self.triggers(w) & SQLI != 0,
+                hits,
+            );
             budget!();
         }
         if mask & XSS != 0 {
@@ -845,7 +900,9 @@ impl Engine {
             budget!();
         }
         if mask & RCE != 0 {
-            let shell = !matches!(item.kind, Kind::Xml | Kind::OtherHeader);
+            // Shell syntax is not judged inside binary-looking data (compressed or encrypted blobs
+            // decoded as text), where `;`, `|` and short words occur at random.
+            let shell = !matches!(item.kind, Kind::Xml | Kind::OtherHeader) && !binaryish(lower);
             self.rce.scan(&norm.text, lower, &item.name, shell, hits);
             budget!();
         }
@@ -873,9 +930,14 @@ impl Engine {
             budget!();
         }
         if mask & CRLF != 0 {
+            // Header-injection lines only count where the line break came through a decoding
+            // layer (query, path, form, headers, cookies); raw text, JSON and multipart bodies are
+            // multi-line by nature (logs, telemetry, stack traces).
+            let raw_body = matches!(item.source, Source::Body | Source::Json);
             protocol::crlf(
                 lower,
-                matches!(item.source, Source::Body | Source::Json),
+                matches!(item.source, Source::Body | Source::Form | Source::Json),
+                !raw_body,
                 hits,
             );
         }
@@ -883,7 +945,7 @@ impl Engine {
             self.scanner.oast(lower, hits);
         }
         if matches!(item.kind, Kind::Value | Kind::Xml)
-            && matches!(item.source, Source::Body | Source::Json)
+            && matches!(item.source, Source::Body | Source::Form | Source::Json)
         {
             upload::shell_content(lower, hits);
         }

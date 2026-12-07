@@ -93,7 +93,6 @@ const ABSOLUTE: &[&str] = &[
 
 const WRAPPERS: &[&str] = &[
     "php://",
-    "file://",
     "zip://",
     "phar://",
     "expect://",
@@ -213,9 +212,10 @@ pub fn scan(lower: &str, out: &mut Vec<Hit>) {
                 continue;
             }
             let sensitive = SENSITIVE.iter().any(|t| tok[first..].contains(t));
+            // `/..;/` (Tomcat/Jetty path-parameter traversal) never occurs in a legitimate path.
             let rule = if sensitive {
                 Rule::LfiTraversalSensitive
-            } else if n >= 3 {
+            } else if n >= 3 || tok.contains("/..;/") {
                 Rule::LfiDeepTraversal
             } else if n == 2 {
                 Rule::LfiTraversal
@@ -267,6 +267,27 @@ pub fn scan(lower: &str, out: &mut Vec<Hit>) {
             end: lower.len().min(24),
         });
     }
+    // `file://` is everywhere in desktop apps (`file:///vscode/resources/x.svg`): only a system
+    // location, a drive root or a traversal makes it an inclusion attempt.
+    if let Some(p) = s.find("file:/") {
+        let path = s[p + 6..].trim_start_matches('/');
+        let system = [
+            "etc/", "proc/", "dev/", "root/", "home/", "var/", "usr/", "sys/", "tmp/", "boot",
+            "windows", "winnt", "inetpub", "users/",
+        ]
+        .iter()
+        .any(|d| path.starts_with(d))
+            || path.as_bytes().get(1) == Some(&b':')
+            || path.contains("..")
+            || SENSITIVE.iter().any(|t| path.contains(t));
+        if system {
+            out.push(Hit {
+                rule: Rule::LfiWrapper,
+                start: p.min(lower.len()),
+                end: (p + 30).min(lower.len()),
+            });
+        }
+    }
     if s.contains(':')
         && let Some(m) = WRAPPERS_AC.find(&*s)
     {
@@ -302,6 +323,12 @@ mod tests {
         );
         assert_eq!(ids("../../../../"), vec!["lfi-002"]);
         assert_eq!(ids("../images/logo.png"), vec!["lfi-006"]);
+        assert_eq!(
+            ids("/tmui/login.jsp/..;/tmui/locallb/x.jsp"),
+            vec!["lfi-002"]
+        );
+        assert!(ids("file:///vscode/resources/letterpress-dark.svg").is_empty());
+        assert!(ids("file:///proc/self/environ").contains(&"lfi-004"));
         assert!(ids("version 1.2..3").is_empty());
         assert!(ids("wait... what").is_empty());
     }

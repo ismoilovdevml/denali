@@ -1063,3 +1063,166 @@ fn replay() {
         }
     }
 }
+
+/// Parse one raw HTTP/1.x request (blazehttp sample format) into a `Req`. Host is replaced the
+/// way the replay harness does it; chunked bodies are de-chunked like the proxy would.
+fn parse_raw(raw: &[u8]) -> Option<Req> {
+    let (head, body) = match memchr::memmem::find(raw, b"\r\n\r\n") {
+        Some(i) => (&raw[..i], &raw[i + 4..]),
+        None => match memchr::memmem::find(raw, b"\n\n") {
+            Some(i) => (&raw[..i], &raw[i + 2..]),
+            None => (raw, &b""[..]),
+        },
+    };
+    let head = String::from_utf8_lossy(head);
+    let mut lines = head.split('\n').map(|l| l.trim_end_matches('\r'));
+    let first = lines.next()?;
+    let mut parts = first.splitn(3, ' ');
+    let method: Method = parts.next()?.parse().ok()?;
+    let mut target = parts.next()?.to_string();
+    if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        target = rest
+            .find('/')
+            .map(|i| rest[i..].to_string())
+            .unwrap_or_else(|| "/".into());
+    }
+    let (p, q) = target.split_once('?').unwrap_or((&target, ""));
+    let mut headers = HeaderMap::new();
+    let mut chunked = false;
+    for l in lines {
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
+        let k = k.trim().to_ascii_lowercase();
+        if matches!(k.as_str(), "host" | "connection" | "content-length") {
+            continue;
+        }
+        if k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        }
+        if let (Ok(n), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_bytes(v.trim().as_bytes()),
+        ) {
+            headers.append(n, hv);
+        }
+    }
+    headers.insert("host", HeaderValue::from_static("127.0.0.1:37700"));
+    let mut body = body.to_vec();
+    if chunked {
+        let mut out = Vec::new();
+        let mut rest = &body[..];
+        while let Some(i) = memchr::memmem::find(rest, b"\r\n") {
+            let size = std::str::from_utf8(&rest[..i])
+                .ok()
+                .and_then(|s| usize::from_str_radix(s.split(';').next()?.trim(), 16).ok());
+            let Some(size) = size else { break };
+            if size == 0 || i + 2 + size > rest.len() {
+                break;
+            }
+            out.extend_from_slice(&rest[i + 2..i + 2 + size]);
+            rest = &rest[(i + 4 + size).min(rest.len())..];
+        }
+        body = out;
+        headers.remove("transfer-encoding");
+    }
+    Some(Req {
+        method,
+        path: p.to_string(),
+        query: q.to_string(),
+        headers,
+        body,
+    })
+}
+
+/// Offline blazehttp replay with per-sample rule ids. Split: `DENALI_BLAZE_SPLIT=tune` (first-level
+/// dirs 00-7f) or `held` (80-ff). Writes JSONL to `DENALI_BLAZE_OUT`:
+/// `DENALI_BLAZE_DIR=.../testcases DENALI_BLAZE_SPLIT=tune DENALI_BLAZE_OUT=x.jsonl cargo test --release --test detect blaze -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn blaze() {
+    use std::io::Write as _;
+    let Ok(dir) = std::env::var("DENALI_BLAZE_DIR") else {
+        return;
+    };
+    let split = std::env::var("DENALI_BLAZE_SPLIT").unwrap_or_else(|_| "tune".into());
+    let pl: u8 = std::env::var("DENALI_PL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let e = Engine::new(&DetectConfig {
+        paranoia: pl,
+        cpu_budget_ms: 0.0,
+        ..Default::default()
+    });
+    let mut out = std::fs::File::create(std::env::var("DENALI_BLAZE_OUT").unwrap()).unwrap();
+    let (mut nb, mut bb, mut nw, mut bw) = (0, 0, 0, 0);
+    let mut l1: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|d| d.path())
+        .collect();
+    l1.sort();
+    for d1 in l1 {
+        let name = d1.file_name().unwrap().to_string_lossy().to_string();
+        let Ok(v) = u8::from_str_radix(&name, 16) else {
+            continue;
+        };
+        if (split == "tune") != (v < 0x80) {
+            continue;
+        }
+        let mut files = Vec::new();
+        for d2 in std::fs::read_dir(&d1).unwrap().flatten() {
+            for f in std::fs::read_dir(d2.path()).unwrap().flatten() {
+                files.push(f.path());
+            }
+        }
+        files.sort();
+        for f in files {
+            let fname = f.to_string_lossy().to_string();
+            let black = fname.ends_with(".black");
+            if !black && !fname.ends_with(".white") {
+                continue;
+            }
+            let raw = std::fs::read(&f).unwrap();
+            let (blocked, rules, detail) = match parse_raw(&raw) {
+                Some(r) => {
+                    let fs = inspect(&e, &r);
+                    (
+                        score(&fs) >= 5,
+                        fs.iter().map(|x| x.rule_id.clone()).collect::<Vec<_>>(),
+                        fs.iter()
+                            .map(|x| format!("{} {:?} [{}]", x.rule_id, x.location, x.evidence))
+                            .collect::<Vec<_>>(),
+                    )
+                }
+                None => (false, vec!["(unparsed)".to_string()], vec![]),
+            };
+            if black {
+                nb += 1;
+                bb += blocked as usize;
+            } else {
+                nw += 1;
+                bw += blocked as usize;
+            }
+            let rel = fname
+                .strip_prefix(&dir)
+                .unwrap_or(&fname)
+                .trim_start_matches('/');
+            writeln!(
+                out,
+                "{}",
+                serde_json::json!({"file": rel, "kind": if black {"black"} else {"white"}, "blocked": blocked, "rules": rules, "detail": detail})
+            )
+            .unwrap();
+        }
+    }
+    println!(
+        "split {split} PL{pl}: black {nb} blocked {bb} ({:.2}%), white {nw} blocked {bw} ({:.2}%)",
+        100.0 * bb as f64 / nb.max(1) as f64,
+        100.0 * bw as f64 / nw.max(1) as f64
+    );
+}

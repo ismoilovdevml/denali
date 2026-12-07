@@ -162,7 +162,9 @@ fn breaks(lower: &str) -> Vec<(usize, usize, bool)> {
     v
 }
 
-pub fn crlf(lower: &str, body: bool, out: &mut Vec<Hit>) {
+/// `headers`: report header/status lines (proto-001); off for raw multi-line bodies, where only
+/// mail-protocol commands are judged.
+pub fn crlf(lower: &str, body: bool, headers: bool, out: &mut Vec<Hit>) {
     let b = lower.as_bytes();
     let first_text = b
         .iter()
@@ -180,7 +182,7 @@ pub fn crlf(lower: &str, body: bool, out: &mut Vec<Hit>) {
             i += 1;
         }
         let name = &lower[ns..i];
-        if name.starts_with("http/1.") && i < b.len() && b[i] == b' ' {
+        if headers && name.starts_with("http/1.") && i < b.len() && b[i] == b' ' {
             out.push(Hit {
                 rule: Rule::ProtoCrlf,
                 start: p,
@@ -192,7 +194,7 @@ pub fn crlf(lower: &str, body: bool, out: &mut Vec<Hit>) {
         while j < b.len() && b[j] == b' ' {
             j += 1;
         }
-        if j < b.len() && b[j] == b':' {
+        if headers && j < b.len() && b[j] == b':' {
             let list = if body && !best_fit {
                 BODY_HEADERS
             } else {
