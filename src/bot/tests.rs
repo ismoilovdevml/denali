@@ -123,7 +123,7 @@ fn contract_types() {
     let d = BotConfig::default();
     assert!(d.enabled);
     assert_eq!(d.ai_default_action, Action::Log);
-    assert_eq!(d.challenge_difficulty, 16);
+    assert_eq!(d.challenge_difficulty, 18);
     // serde: empty and partial sections fill in defaults.
     let c: BotConfig = serde_json::from_str("{}").unwrap();
     assert_eq!(c, d);
@@ -171,7 +171,7 @@ fn trap_paths_ban() {
         let v = g.check(&Req::get("192.0.2.1", p, &[("user-agent", "x")]).view(), T0);
         assert_eq!(cats(&v), vec![Category::Trap], "{p}");
         assert_eq!(v.action, Some(Action::Block));
-        assert_eq!(v.ban_secs, Some(3600));
+        assert_eq!(v.ban_secs, Some(600));
     }
     let v = g.check(&Req::browser("192.0.2.1", "/environment").view(), T0);
     assert!(v.findings.is_empty());
@@ -302,17 +302,38 @@ fn ipv6_prefix_shares_bucket() {
 
 #[test]
 fn flood_of_spoofed_ips_is_bounded() {
-    let g = guard(|c| c.max_tracked_ips = 2000);
-    for i in 0..60_000u32 {
-        let ip = std::net::Ipv4Addr::from(0x6400_0000 + i).to_string();
-        g.check(
-            &Req::get(&ip, "/", &[("user-agent", "x")]).view(),
-            T0 + i as u64,
-        );
+    // 1000 new clients per second against a 2000-entry table: memory stays bounded either way.
+    for policy in [OverflowPolicy::Shared, OverflowPolicy::Evict] {
+        let g = guard(|c| {
+            c.max_tracked_ips = 2000;
+            c.overflow = policy;
+        });
+        let mut limited = 0;
+        for i in 0..60_000u32 {
+            let ip = std::net::Ipv4Addr::from(0x6400_0000 + i).to_string();
+            let v = g.check(
+                &Req::get(&ip, "/", &[("user-agent", "x")]).view(),
+                T0 + i as u64,
+            );
+            limited += (v.status == Some(429)) as u32;
+        }
+        let s = g.stats();
+        assert!(s["tracked_ips"].as_u64().unwrap() <= 2000, "{s}");
+        let n = |k: &str| s[k].as_u64().unwrap();
+        assert!(n("evicted_ips") + n("overflow_requests") >= 58_000, "{s}");
+        match policy {
+            // Fail closed: newcomers beyond the table share 100 rps; the rest wait (429).
+            OverflowPolicy::Shared => {
+                assert!(n("overflow_requests") > 20_000, "{s}");
+                assert!(
+                    limited > 10_000 && n("overflow_limited") == limited as u64,
+                    "{s}"
+                );
+            }
+            // Fail open: every newcomer gets its own fresh bucket.
+            OverflowPolicy::Evict => assert_eq!((limited, n("overflow_requests")), (0, 0)),
+        }
     }
-    let s = g.stats();
-    assert!(s["tracked_ips"].as_u64().unwrap() <= 2000, "{s}");
-    assert!(s["evicted_ips"].as_u64().unwrap() >= 58_000, "{s}");
 }
 
 #[test]
@@ -364,7 +385,23 @@ fn ai_crawler_policy() {
             .action,
         Some(Action::Challenge)
     );
+    // A challenge-policy crawler that cannot run JS is refused (challenge_non_html = "block")...
     let v = g.check(&mk("192.0.2.33", pb, "application/json").view(), T0);
+    assert_eq!(
+        (cats(&v), v.action, v.status, v.message.is_some()),
+        (
+            vec![Category::AiCrawler, Category::Bot],
+            Some(Action::Block),
+            Some(403),
+            true
+        )
+    );
+    // ...or only logged with challenge_non_html = "allow" (the 0.1 behaviour).
+    let g_allow = guard(|c| {
+        c.ai_crawlers = HashMap::from([("PerplexityBot".to_string(), Action::Challenge)]);
+        c.challenge_non_html = NoJsPolicy::Allow;
+    });
+    let v = g_allow.check(&mk("192.0.2.33", pb, "application/json").view(), T0);
     assert_eq!((cats(&v), v.action), (vec![Category::AiCrawler], None));
     // Web Bot Auth header names the agent even with a browser UA.
     let v = g.check(
@@ -460,7 +497,7 @@ fn scanner_behaviour_bans_on_next_check() {
     g.observe(ip, "/probe-last.php", 404, T0 + 13_000);
     let v = g.check(&Req::browser("192.0.2.50", "/").view(), T0 + 13_100);
     assert_eq!(cats(&v), vec![Category::Scanner]);
-    assert_eq!((v.action, v.ban_secs), (Some(Action::Block), Some(3600)));
+    assert_eq!((v.action, v.ban_secs), (Some(Action::Block), Some(600)));
     // Flag is consumed.
     assert!(
         g.check(&Req::browser("192.0.2.50", "/").view(), T0 + 13_200)
@@ -514,6 +551,7 @@ fn pow_end_to_end() {
     let g = guard(|c| {
         c.challenge_all = true;
         c.challenge_difficulty = 10;
+        c.adaptive_difficulty = false;
     });
     let ip = "203.0.113.9";
     let page_req = Req::browser(ip, "/docs/intro?lang=en").tls(CHROME_JA4);
@@ -606,6 +644,7 @@ fn pow_end_to_end() {
     // Hot reload keeps the per-process secret and the counters.
     g.reconfigure(&BotConfig {
         challenge_all: true,
+        adaptive_difficulty: false,
         ..Default::default()
     });
     assert_eq!(with(ip, CHROME_UA, &cookie, T0 + 4000), None);
@@ -639,9 +678,13 @@ fn verify_rejects_open_redirects_and_bad_work() {
     });
     let ip = "203.0.113.10";
     let base = Req::browser(ip, "/");
-    let html = String::from_utf8(g.challenge_response(&base.view(), T0).body().to_vec()).unwrap();
-    let token = attr(&html, "data-c").to_string();
-    let nonce = solve(&token, 6);
+    let fresh = || {
+        let html =
+            String::from_utf8(g.challenge_response(&base.view(), T0).body().to_vec()).unwrap();
+        let token = attr(&html, "data-c").to_string();
+        let nonce = solve(&token, 6);
+        (token, nonce)
+    };
     for (r, want) in [
         ("//evil.example/x", "/"),
         ("https://evil.example/", "/"),
@@ -649,6 +692,8 @@ fn verify_rejects_open_redirects_and_bad_work() {
         ("javascript:alert(1)", "/"),
         ("/ok/path?q=1", "/ok/path?q=1"),
     ] {
+        // Tokens are single use: one per verification.
+        let (token, nonce) = fresh();
         let t = format!("{VERIFY_PATH}?c={}&n={nonce}&r={}", enc(&token), enc(r));
         let resp = g
             .handle_internal(&Req::browser(ip, &t).view(), T0 + 1000)
@@ -668,6 +713,7 @@ fn verify_rejects_open_redirects_and_bad_work() {
     let html = String::from_utf8(g.challenge_response(&evil.view(), T0).body().to_vec()).unwrap();
     assert_eq!(attr(&html, "data-r"), "/");
     // Wrong nonce.
+    let (token, _) = fresh();
     let bad = (0u64..)
         .find(|n| challenge::leading_zero_bits(&challenge::pow_hash(&token, &n.to_string())) < 6)
         .unwrap();
@@ -715,13 +761,29 @@ fn challenge_only_where_js_can_run() {
     });
     let mut post = Req::browser("203.0.113.12", "/form");
     post.method = Method::POST;
-    assert_eq!(g.check(&post.view(), T0).action, None);
     let json = Req::get(
         "203.0.113.12",
         "/data",
         &[("user-agent", CHROME_UA), ("accept", "application/json")],
     );
-    assert_eq!(g.check(&json.view(), T0).action, None);
+    // Under attack, requests that cannot run the check are refused by default...
+    assert_eq!(g.check(&post.view(), T0).action, Some(Action::Block));
+    assert_eq!(g.check(&json.view(), T0).action, Some(Action::Block));
+    assert_eq!(g.stats()["challenges"]["no_js_blocked"], 2);
+    // ...and pass with non_browser_under_attack = "allow" (the 0.1 behaviour).
+    let open = guard(|c| {
+        c.challenge_all = true;
+        c.non_browser_under_attack = NoJsPolicy::Allow;
+    });
+    assert_eq!(open.check(&post.view(), T0).action, None);
+    assert_eq!(open.check(&json.view(), T0).action, None);
+    // Suspicion-triggered challenges never block clients that cannot run JS.
+    let g2 = guard(|_| {});
+    let mut scraper = fake_chrome("203.0.113.15", "/data");
+    scraper
+        .headers
+        .insert("accept", HeaderValue::from_static("application/json"));
+    assert_eq!(g2.check(&scraper.view(), T0).action, None);
     assert_eq!(
         g.check(&Req::browser("203.0.113.12", "/api/v1/x").view(), T0)
             .action,
@@ -879,3 +941,5 @@ fn headless_navigation_is_challenged_empty_ua_only_logged() {
     );
     assert_eq!(g.check(&r.view(), 1_000_000).action, None);
 }
+
+mod hardening;

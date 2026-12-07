@@ -11,7 +11,9 @@ pub mod challenge;
 pub mod glob;
 pub mod heuristics;
 pub mod ja4;
+pub mod ja4db;
 pub mod state;
+pub mod webbotauth;
 
 use crate::core::{Action, Category, Finding, Location, ReqView, truncate};
 use agents::UaMatcher;
@@ -21,7 +23,8 @@ use challenge::{COOKIE_NAME, PageAssets, Signer, VERIFY_PATH};
 use dashmap::DashMap;
 use glob::{GlobSet, is_safe_redirect, normalize_path, query_param};
 use serde::{Deserialize, Serialize};
-use state::{IpTable, client_key, path_hash};
+pub use state::OverflowPolicy;
+use state::{IpTable, Limits, client_key, path_hash};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -115,14 +118,71 @@ pub const DEFAULT_TRAP_PATHS: &[&str] = &[
     "/.terraform/*",
 ];
 
+/// What to do with a request that must be challenged but cannot run the JavaScript challenge
+/// (non-GET, or an `Accept` without `text/html`, e.g. `curl -H 'Accept: */*'` or a JSON client).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NoJsPolicy {
+    /// 403 with a short plain explanation. Exempt paths (`exempt_paths`) still pass.
+    #[default]
+    Block,
+    /// Let it through unchallenged (the behaviour of Denali 0.1).
+    Allow,
+}
+
+/// `[bot]` section.
+///
+/// # CGNAT-safe defaults (changed in 0.2)
+///
+/// One IPv4 address is often shared by hundreds of people: mobile carriers (CGNAT,
+/// `100.64.0.0/10`), offices, schools, hotel Wi-Fi. Everything that bans by address therefore
+/// punishes every user behind that address, so the defaults are chosen to make a wrong ban rare
+/// and short:
+///
+/// * Scanner behaviour counts only `404` and `403` (`scanner_statuses`) on distinct paths that are
+///   not static assets (`.js`, `.css`, images, fonts, source maps). `401` is left out because
+///   expired session tokens on an SPA produce bursts of 401s on many API paths from honest users;
+///   missing hashed bundles after a deploy produce bursts of asset 404s.
+/// * Ban durations are short: trap paths 600 s (was 3600), scanner behaviour 600 s (was 3600),
+///   rate-limit repeat offenders 300 s (was 600). A real scanner comes back and is banned again;
+///   a wrongly banned carrier address recovers within minutes.
+/// * `trusted_networks` (CIDRs) are never banned automatically, only rate limited and blocked per
+///   request. Put your office, VPN egress, monitoring and known CGNAT ranges here.
+/// * `auto_ban = false` turns every automatic ban off (trap/scanner hits still block the
+///   request itself). Console and API bans are unaffected.
+///
+/// # Challenge secret and clusters
+///
+/// Pass cookies and challenge tokens are HMACs under `challenge_secret`. When it is empty, a random
+/// 32-byte secret is generated once and kept in `<state_dir>/denali-challenge.key` (mode 0600), so
+/// a restart does not log every visitor out of their pass. **Several instances behind one load
+/// balancer must share one secret**: set the same `challenge_secret` on each (or copy the key file),
+/// otherwise a pass minted by one node is rejected by the next. Single-use token tracking is per
+/// node; with N nodes a solved token can be redeemed at most once per node within its TTL.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct BotConfig {
     pub enabled: bool,
-    /// Upper bound on tracked clients (memory bound under spoofed-source floods).
+    /// Upper bound on tracked clients (memory bound under spoofed-source floods). Split over 64
+    /// shards, so the effective cap is rounded down to a multiple of 64.
     pub max_tracked_ips: usize,
-    /// IPv6 clients are tracked per prefix of this length (one /64 is usually one subscriber).
+    /// IPv6 clients are tracked and banned per prefix of this length (one /64 is usually one subscriber).
     pub ipv6_prefix: u8,
+    /// When the client table is full of active clients: `shared` (fail closed: unknown clients share
+    /// one strict bucket, `overflow_rps`/`overflow_burst`) or `evict` (fail open: drop the least
+    /// recently seen of a sample, losing its history).
+    pub overflow: OverflowPolicy,
+    pub overflow_rps: f64,
+    pub overflow_burst: f64,
+    /// Upper bound on the ban list; the bans that expire first are dropped beyond it.
+    pub max_bans: usize,
+    /// Where bans and the generated challenge secret are kept. Empty = the audit log's directory
+    /// (no persistence when the audit log is off).
+    pub state_dir: String,
+    /// Master switch for automatic bans (traps, scanner behaviour, rate-limit repeat offenders).
+    pub auto_ban: bool,
+    /// CIDRs never banned automatically (still rate limited and blocked per request).
+    pub trusted_networks: Vec<String>,
 
     // Rate limiting.
     pub rate_limit_enabled: bool,
@@ -139,6 +199,12 @@ pub struct BotConfig {
     pub ai_crawlers: HashMap<String, Action>,
     /// Extra UA tokens to treat as AI crawlers.
     pub ai_extra_agents: Vec<String>,
+    /// Web Bot Auth: verify `Signature` / `Signature-Input` / `Signature-Agent` (RFC 9421,
+    /// draft-ietf-webbotauth-httpsig-protocol) for the agents listed in `verified_agents`.
+    pub web_bot_auth: bool,
+    /// Signature-Agent URL (e.g. `"https://chatgpt.com"`) -> action, applied only when the request
+    /// signature verifies against that URL's key directory. Only these directories are fetched.
+    pub verified_agents: HashMap<String, Action>,
 
     // Automation heuristics.
     pub heuristics_enabled: bool,
@@ -150,20 +216,35 @@ pub struct BotConfig {
     pub allow_agents: Vec<String>,
     /// Extra JA4 fingerprints (full JA4 or the 12-char cipher hash) of non-browser TLS clients -> label.
     pub ja4_tools: HashMap<String, String>,
+    /// Extra JA4 table in the FoxIO `ja4plus-mapping.csv` format (header row naming an `ja4`
+    /// column plus `Application`/`Library`/`Device`), merged over the built-in table.
+    pub ja4_db: String,
     /// Self-declared attack tools (sqlmap, nikto, nuclei, ...) get a critical finding.
     pub block_scanner_agents: bool,
 
     // Proof-of-work challenge.
     pub challenge_enabled: bool,
+    /// Leading zero bits for an ordinary challenge.
     pub challenge_difficulty: u8,
-    /// HMAC secret for tokens and pass cookies; empty = random per process (set it when running several instances).
+    /// Raise the difficulty by 2 bits under attack (`challenge_all`) and by 2 more for clients
+    /// whose suspicion is high, up to `challenge_difficulty_max`.
+    pub adaptive_difficulty: bool,
+    pub challenge_difficulty_max: u8,
+    /// HMAC secret for tokens and pass cookies; empty = generated once and kept in `state_dir`.
+    /// Every instance of a cluster needs the same value.
     pub challenge_secret: String,
     pub challenge_ttl_secs: u64,
     pub pass_ttl_secs: u64,
     pub pass_ipv4_prefix: u8,
     pub pass_ipv6_prefix: u8,
+    /// Also bind the pass cookie to the client's JA4 TLS fingerprint (when Denali terminates TLS).
+    pub pass_bind_ja4: bool,
     /// "Under attack" mode: challenge every challengeable request without a pass.
     pub challenge_all: bool,
+    /// Under attack, requests that cannot run the challenge (non-GET, no `text/html` in Accept).
+    pub non_browser_under_attack: NoJsPolicy,
+    /// AI crawlers whose policy is `challenge`, on requests that cannot run the challenge.
+    pub challenge_non_html: NoJsPolicy,
     pub challenge_paths: Vec<String>,
     /// Never challenged (score/log only).
     pub exempt_paths: Vec<String>,
@@ -184,6 +265,8 @@ pub struct BotConfig {
     pub scanner_min_errors: u32,
     pub scanner_min_paths: u32,
     pub scanner_ban_secs: u64,
+    /// Response statuses that count as scanner errors (401 deliberately excluded, see above).
+    pub scanner_statuses: Vec<u16>,
 }
 
 impl Default for BotConfig {
@@ -192,29 +275,44 @@ impl Default for BotConfig {
             enabled: true,
             max_tracked_ips: 100_000,
             ipv6_prefix: 64,
+            overflow: OverflowPolicy::Shared,
+            overflow_rps: 100.0,
+            overflow_burst: 200.0,
+            max_bans: 200_000,
+            state_dir: String::new(),
+            auto_ban: true,
+            trusted_networks: Vec::new(),
             rate_limit_enabled: true,
             rate_rps: 50.0,
             rate_burst: 200.0,
             path_limits: default_path_limits(),
             rate_ban_after: 300,
-            rate_ban_secs: 600,
+            rate_ban_secs: 300,
             ai_default_action: Action::Log,
             ai_crawlers: HashMap::new(),
             ai_extra_agents: Vec::new(),
+            web_bot_auth: true,
+            verified_agents: HashMap::new(),
             heuristics_enabled: true,
             challenge_threshold: 6,
             block_threshold: 0,
             allow_agents: Vec::new(),
             ja4_tools: HashMap::new(),
+            ja4_db: String::new(),
             block_scanner_agents: true,
             challenge_enabled: true,
-            challenge_difficulty: 16,
+            challenge_difficulty: 18,
+            adaptive_difficulty: true,
+            challenge_difficulty_max: 22,
             challenge_secret: String::new(),
             challenge_ttl_secs: 300,
             pass_ttl_secs: 86_400,
             pass_ipv4_prefix: 24,
             pass_ipv6_prefix: 64,
+            pass_bind_ja4: false,
             challenge_all: false,
+            non_browser_under_attack: NoJsPolicy::Block,
+            challenge_non_html: NoJsPolicy::Block,
             challenge_paths: Vec::new(),
             exempt_paths: vec![
                 "/api/*".into(),
@@ -229,12 +327,13 @@ impl Default for BotConfig {
             trap_enabled: true,
             trap_paths_add: Vec::new(),
             trap_paths_remove: Vec::new(),
-            trap_ban_secs: 3600,
+            trap_ban_secs: 600,
             scanner_enabled: true,
             scanner_window_secs: 60,
             scanner_min_errors: 25,
             scanner_min_paths: 15,
-            scanner_ban_secs: 3600,
+            scanner_ban_secs: 600,
+            scanner_statuses: vec![403, 404],
         }
     }
 }
@@ -250,6 +349,25 @@ pub struct BotVerdict {
     pub status: Option<u16>,
     /// Seconds for a `Retry-After` header (set together with status 429).
     pub retry_after_secs: Option<u64>,
+    /// Explanation for the client when the block needs one (a non-browser request under attack
+    /// mode). The proxy shows it on the block page; see [`no_js_response`].
+    pub message: Option<&'static str>,
+}
+
+/// Shown to clients that cannot run the challenge while it is required.
+pub const NO_JS_MESSAGE: &str = "This site is temporarily accepting only web browsers that can run a short JavaScript check. Automated clients and API calls outside the published API paths are refused while this protection is on. If you operate an integration, ask the site owner for an exempt path or allow-listed network.";
+
+/// A 403 page for a request blocked with [`BotVerdict::message`] (plain text, no-store).
+pub fn no_js_response(event_id: &str, message: &str) -> http::Response<Bytes> {
+    let mut r = simple(
+        403,
+        "text/plain; charset=utf-8",
+        format!("403 Forbidden\n\n{message}\n\nReference: {event_id}\n"),
+    );
+    if let Ok(v) = http::HeaderValue::from_str(event_id) {
+        r.headers_mut().insert("x-denali-event", v);
+    }
+    r
 }
 
 struct CompiledLimit {
@@ -272,10 +390,24 @@ struct Compiled {
     exempt_paths: GlobSet,
     allow_agents: Option<aho_corasick::AhoCorasick>,
     signer: Signer,
+    trusted: Vec<ipnet::IpNet>,
+    table: Limits,
+    ja4: ja4db::Ja4Db,
+    /// Normalized Signature-Agent URL -> action.
+    agents: HashMap<String, Action>,
+}
+
+fn refill_ms(rps: f64, burst: f64) -> u64 {
+    if rps <= 0.0 {
+        return state::IDLE_MS;
+    }
+    ((burst.max(1.0) / rps) * 1000.0)
+        .ceil()
+        .min(state::IDLE_MS as f64) as u64
 }
 
 impl Compiled {
-    fn new(cfg: &BotConfig, generation: u64, random_secret: &[u8; 32]) -> Self {
+    fn new(cfg: &BotConfig, generation: u64, secret: &[u8; 32]) -> Self {
         let remove: Vec<String> = cfg
             .trap_paths_remove
             .iter()
@@ -288,7 +420,7 @@ impl Compiled {
                 .chain(cfg.trap_paths_add.iter().cloned())
                 .filter(|p| !remove.contains(&p.trim().to_ascii_lowercase())),
         );
-        let limits = cfg
+        let limits: Vec<CompiledLimit> = cfg
             .path_limits
             .iter()
             .filter(|l| !l.path.trim().is_empty())
@@ -319,10 +451,53 @@ impl Compiled {
                 .expect("literal patterns compile")
         });
         let secret: Vec<u8> = if cfg.challenge_secret.is_empty() {
-            random_secret.to_vec()
+            secret.to_vec()
         } else {
             cfg.challenge_secret.as_bytes().to_vec()
         };
+        let trusted = cfg
+            .trusted_networks
+            .iter()
+            .filter_map(|n| {
+                let t = n.trim();
+                t.parse::<ipnet::IpNet>()
+                    .or_else(|_| t.parse::<IpAddr>().map(ipnet::IpNet::from))
+                    .map_err(|_| {
+                        tracing::warn!(network = t, "bot.trusted_networks: not a CIDR, ignored")
+                    })
+                    .ok()
+            })
+            .collect();
+        // How long an idle client entry must be kept so dropping it loses no limit or window.
+        let long = limits
+            .iter()
+            .map(|l| refill_ms(l.rps, l.burst))
+            .chain([
+                refill_ms(cfg.verify_rps, cfg.verify_burst),
+                cfg.scanner_window_secs.saturating_mul(1000),
+                refill_ms(cfg.rate_rps, cfg.rate_burst),
+            ])
+            .max()
+            .unwrap_or(0)
+            .min(state::IDLE_MS);
+        let table = Limits {
+            cap: cfg.max_tracked_ips,
+            policy: cfg.overflow,
+            short_idle_ms: refill_ms(cfg.rate_rps, cfg.rate_burst).max(1000),
+            long_idle_ms: long.max(1000),
+        };
+        let agents = cfg
+            .verified_agents
+            .iter()
+            .filter_map(|(u, a)| match webbotauth::normalize_agent_url(u) {
+                Some(n) => Some((n, *a)),
+                None => {
+                    tracing::warn!(agent = u, "bot.verified_agents: not an https URL, ignored");
+                    None
+                }
+            })
+            .take(webbotauth::CACHE_CAP)
+            .collect();
         Self {
             generation,
             ua: UaMatcher::new(&cfg.ai_extra_agents),
@@ -337,6 +512,10 @@ impl Compiled {
             exempt_paths: GlobSet::new(&cfg.exempt_paths),
             allow_agents,
             signer: Signer::new(&secret),
+            trusted,
+            table,
+            ja4: ja4db::Ja4Db::build(&cfg.ja4_db, &cfg.ja4_tools),
+            agents,
             cfg: cfg.clone(),
         }
     }
@@ -344,6 +523,37 @@ impl Compiled {
     fn ip_binding(&self, ip: IpAddr) -> String {
         challenge::ip_binding(ip, self.cfg.pass_ipv4_prefix, self.cfg.pass_ipv6_prefix)
     }
+
+    /// What tokens and pass cookies are bound to besides the address: the User-Agent, and the JA4
+    /// when `pass_bind_ja4` is on and Denali terminated the TLS connection.
+    fn client_binding(&self, req: &ReqView) -> String {
+        match req.ja4() {
+            Some(j) if self.cfg.pass_bind_ja4 => {
+                challenge::ua_hash(&format!("{}\n{j}", req.user_agent()))
+            }
+            _ => challenge::ua_hash(req.user_agent()),
+        }
+    }
+
+    /// Automatic bans are allowed for this client (master switch, trusted networks).
+    fn may_ban(&self, ip: IpAddr) -> bool {
+        self.cfg.auto_ban && !self.trusted.iter().any(|n| n.contains(&ip))
+    }
+
+    fn ban(&self, ip: IpAddr, secs: u64) -> Option<u64> {
+        (secs > 0 && self.may_ban(ip)).then_some(secs)
+    }
+}
+
+/// Static assets: a burst of 404s on these is a stale deploy, not a scanner.
+const ASSET_EXTENSIONS: &[&str] = &[
+    ".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg",
+    ".ico", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".webm", ".mp3", ".json",
+];
+
+fn is_asset(norm: &str) -> bool {
+    let last = norm.rsplit('/').next().unwrap_or("");
+    ASSET_EXTENSIONS.iter().any(|e| last.ends_with(e))
 }
 
 #[derive(Default)]
@@ -351,18 +561,23 @@ struct Stats {
     challenges_issued: AtomicU64,
     challenges_passed: AtomicU64,
     challenges_failed: AtomicU64,
+    challenges_replayed: AtomicU64,
     verify_rate_limited: AtomicU64,
     pass_cookie_seen: AtomicU64,
     rate_limited: AtomicU64,
     rate_limit_bans: AtomicU64,
+    overflow_limited: AtomicU64,
     trap_hits: AtomicU64,
     scanner_bans: AtomicU64,
     scanner_agents: AtomicU64,
     suspicion_low: AtomicU64,
     suspicion_challenge: AtomicU64,
     suspicion_block: AtomicU64,
+    no_js_blocked: AtomicU64,
     /// Requests whose JA4 matched a known non-browser TLS stack.
     tls_tool_hits: AtomicU64,
+    wba_verified: AtomicU64,
+    wba_unverified: AtomicU64,
     ai_hits: DashMap<String, AtomicU64>,
 }
 
@@ -374,8 +589,11 @@ pub struct BotGuard {
     cfg: ArcSwap<Compiled>,
     ips: IpTable,
     stats: Stats,
-    random_secret: [u8; 32],
+    /// Generated (or loaded from the state dir) secret, used when `challenge_secret` is empty.
+    secret: [u8; 32],
     page: PageAssets,
+    used: challenge::UsedTokens,
+    keys: Arc<webbotauth::KeyCache>,
 }
 
 fn finding(
@@ -396,27 +614,56 @@ fn finding(
     }
 }
 
+/// Why the request is being challenged (decides what happens when it cannot run JS).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ChallengeWhy {
+    None,
+    Paths,
+    UnderAttack,
+    Crawler,
+    Suspicion,
+}
+
 impl BotGuard {
+    /// Guard with a random per-process secret (when `challenge_secret` is empty).
     pub fn new(cfg: &BotConfig) -> Self {
-        let mut random_secret = [0u8; 32];
-        rand::fill(&mut random_secret);
-        Self {
-            cfg: ArcSwap::from_pointee(Compiled::new(cfg, 1, &random_secret)),
-            ips: IpTable::new(),
-            stats: Stats::default(),
-            random_secret,
-            page: PageAssets::new(),
+        let mut secret = [0u8; 32];
+        rand::fill(&mut secret);
+        Self::with_secret(cfg, secret)
+    }
+
+    /// Guard whose generated secret is kept in `dir` (see [`crate::persist`]), so restarts keep
+    /// pass cookies valid. Falls back to a random secret (logged) if the file cannot be used.
+    pub fn with_state_dir(cfg: &BotConfig, dir: Option<&std::path::Path>) -> Self {
+        let Some(dir) = dir.filter(|_| cfg.challenge_secret.is_empty()) else {
+            return Self::new(cfg);
+        };
+        match crate::persist::load_or_create_secret(dir) {
+            Ok(s) => Self::with_secret(cfg, s),
+            Err(e) => {
+                tracing::error!(error = %e, "challenge secret not persisted; using a random one for this process");
+                Self::new(cfg)
+            }
         }
     }
 
-    /// Hot reload. Counters, client state and the per-process secret survive.
+    fn with_secret(cfg: &BotConfig, secret: [u8; 32]) -> Self {
+        Self {
+            cfg: ArcSwap::from_pointee(Compiled::new(cfg, 1, &secret)),
+            ips: IpTable::new(),
+            stats: Stats::default(),
+            secret,
+            page: PageAssets::new(),
+            used: challenge::UsedTokens::new(200_000),
+            keys: Arc::new(webbotauth::KeyCache::default()),
+        }
+    }
+
+    /// Hot reload. Counters, client state and the secret survive.
     pub fn reconfigure(&self, cfg: &BotConfig) {
         let generation = self.cfg.load().generation + 1;
-        self.cfg.store(Arc::new(Compiled::new(
-            cfg,
-            generation,
-            &self.random_secret,
-        )));
+        self.cfg
+            .store(Arc::new(Compiled::new(cfg, generation, &self.secret)));
     }
 
     /// Runs before the detection engine on every request.
@@ -442,7 +689,7 @@ impl BotGuard {
                 "request for a trap path that only scanners ask for".into(),
             ));
             v.action = Some(Action::Block);
-            v.ban_secs = (cfg.trap_ban_secs > 0).then_some(cfg.trap_ban_secs);
+            v.ban_secs = c.ban(req.client_ip, cfg.trap_ban_secs);
             return v;
         }
 
@@ -454,24 +701,35 @@ impl BotGuard {
                 label: String,
                 retry: u64,
                 ban: bool,
+                overflow: bool,
             },
         }
         let key = client_key(req.client_ip, cfg.ipv6_prefix);
-        let gate = self.ips.with(key, now_ms, cfg.max_tracked_ips, |s| {
-            if s.scanner_flag {
+        let gate = self.ips.access(key, now_ms, &c.table, |s, overflow| {
+            if !overflow && s.scanner_flag {
                 s.scanner_flag = false;
                 return Gate::Scanner;
             }
-            if !cfg.rate_limit_enabled {
+            if !cfg.rate_limit_enabled && !overflow {
                 return Gate::Pass;
             }
+            // Clients the full table could not admit share one strict bucket (fail closed).
+            let (rps, burst) = if overflow {
+                (cfg.overflow_rps, cfg.overflow_burst)
+            } else {
+                (cfg.rate_rps, cfg.rate_burst)
+            };
             let mut limited: Option<(String, u64)> = None;
-            if !s.global.take(now_ms, cfg.rate_rps, cfg.rate_burst) {
+            if !s.global.take(now_ms, rps, burst) {
                 limited = Some((
-                    format!("{} rps, burst {}", cfg.rate_rps, cfg.rate_burst),
-                    s.global.retry_after_secs(cfg.rate_rps),
+                    if overflow {
+                        format!("overload: new clients share {rps} rps, burst {burst}")
+                    } else {
+                        format!("{rps} rps, burst {burst}")
+                    },
+                    s.global.retry_after_secs(rps),
                 ));
-            } else if !c.limits.is_empty() {
+            } else if cfg.rate_limit_enabled && !c.limits.is_empty() {
                 if s.path_gen != c.generation {
                     s.path.clear();
                     s.path_gen = c.generation;
@@ -495,16 +753,30 @@ impl BotGuard {
             }
             match limited {
                 None => {
-                    s.denied = 0;
+                    if !overflow {
+                        s.denied = 0;
+                    }
                     Gate::Pass
                 }
+                // The shared state belongs to nobody: never count denials there or ban for them.
+                Some((label, retry)) if overflow => Gate::Limited {
+                    label,
+                    retry,
+                    ban: false,
+                    overflow: true,
+                },
                 Some((label, retry)) => {
                     s.denied = s.denied.saturating_add(1);
                     let ban = cfg.rate_ban_after > 0 && s.denied >= cfg.rate_ban_after;
                     if ban {
                         s.denied = 0;
                     }
-                    Gate::Limited { label, retry, ban }
+                    Gate::Limited {
+                        label,
+                        retry,
+                        ban,
+                        overflow: false,
+                    }
                 }
             }
         });
@@ -519,16 +791,28 @@ impl BotGuard {
                     Location::Connection,
                     &req.client_ip.to_string(),
                     format!(
-                        "scanner behaviour: at least {} error responses on {}+ distinct paths within {} s",
-                        cfg.scanner_min_errors, cfg.scanner_min_paths, cfg.scanner_window_secs
+                        "scanner behaviour: at least {} {:?} responses on {}+ distinct non-asset paths within {} s",
+                        cfg.scanner_min_errors,
+                        cfg.scanner_statuses,
+                        cfg.scanner_min_paths,
+                        cfg.scanner_window_secs
                     ),
                 ));
                 v.action = Some(Action::Block);
-                v.ban_secs = (cfg.scanner_ban_secs > 0).then_some(cfg.scanner_ban_secs);
+                v.ban_secs = c.ban(req.client_ip, cfg.scanner_ban_secs);
                 return v;
             }
-            Gate::Limited { label, retry, ban } => {
-                inc(&self.stats.rate_limited);
+            Gate::Limited {
+                label,
+                retry,
+                ban,
+                overflow,
+            } => {
+                inc(if overflow {
+                    &self.stats.overflow_limited
+                } else {
+                    &self.stats.rate_limited
+                });
                 v.findings.push(finding(
                     "bot-rate-limit",
                     Category::RateLimit,
@@ -540,9 +824,9 @@ impl BotGuard {
                 v.action = Some(Action::Block);
                 v.status = Some(429);
                 v.retry_after_secs = Some(retry);
-                if ban {
+                if ban && let Some(secs) = c.ban(req.client_ip, cfg.rate_ban_secs) {
                     inc(&self.stats.rate_limit_bans);
-                    v.ban_secs = Some(cfg.rate_ban_secs);
+                    v.ban_secs = Some(secs);
                 }
                 return v;
             }
@@ -551,8 +835,13 @@ impl BotGuard {
         // 4. Who is this?
         let ua = req.user_agent();
         let class = c.ua.classify(ua);
-        let mut want_challenge = cfg.challenge_all
-            || (!c.challenge_paths.is_empty() && c.challenge_paths.matches(&norm));
+        let mut why = if cfg.challenge_all {
+            ChallengeWhy::UnderAttack
+        } else if !c.challenge_paths.is_empty() && c.challenge_paths.matches(&norm) {
+            ChallengeWhy::Paths
+        } else {
+            ChallengeWhy::None
+        };
         let passed = self.has_valid_pass(&c, req, now_ms);
         if passed {
             inc(&self.stats.pass_cookie_seen);
@@ -572,34 +861,61 @@ impl BotGuard {
             ));
         }
 
-        // 5. AI crawler policy.
-        let ai_name: Option<&str> = class.ai.or_else(|| signature_agent_name(req));
-        if let Some(name) = ai_name {
-            let action = c
-                .ai_actions
-                .get(&name.to_ascii_lowercase())
-                .copied()
-                .unwrap_or(cfg.ai_default_action);
+        // 5. AI crawler / agent policy. A verified Web Bot Auth identity wins; a self-declared one
+        // (UA token or unverified Signature-Agent) can be blocked or challenged, and an unverified
+        // Signature-Agent is never allowed by its claim alone.
+        let verified = self.verify_agent(&c, req, now_ms);
+        let mut run_heuristics = true;
+        let mut skip_challenge = false;
+        let agent: Option<(String, Action, &'static str)> = if let Some((url, action)) = &verified {
+            Some((url.clone(), *action, "verified Web Bot Auth agent"))
+        } else if let Some(name) = class.ai {
+            Some((
+                name.to_string(),
+                self.ai_policy(&c, name),
+                "AI crawler/agent",
+            ))
+        } else if let Some(name) = signature_agent_name(req) {
+            let a = match self.ai_policy(&c, name) {
+                Action::Allow => Action::Log,
+                a => a,
+            };
+            Some((
+                name.to_string(),
+                a,
+                "unverified Signature-Agent (signature not checked)",
+            ))
+        } else {
+            None
+        };
+        if let Some((name, action, kind)) = &agent {
             self.count_ai(name);
-            if action != Action::Allow {
+            if *action != Action::Allow {
                 v.findings.push(finding(
                     "bot-ai-crawler",
                     Category::AiCrawler,
                     0,
                     Location::Header("user-agent".into()),
                     ua,
-                    format!("AI crawler/agent {name} (policy: {})", action.as_str()),
+                    format!("{kind} {name} (policy: {})", action.as_str()),
                 ));
             }
             match action {
                 Action::Block => v.action = Some(Action::Block),
-                Action::Challenge => want_challenge = true,
+                Action::Challenge => why = ChallengeWhy::Crawler,
+                Action::Allow if verified.is_some() => skip_challenge = true,
                 Action::Allow | Action::Log => {}
             }
-        } else if cfg.heuristics_enabled && !c.allow_agents.as_ref().is_some_and(|a| a.is_match(ua))
+            // Declared crawlers are judged by their policy, not by browser heuristics; an unverified
+            // Signature-Agent header proves nothing, so the heuristics still run for it.
+            run_heuristics = verified.is_none() && class.ai.is_none();
+        }
+        if run_heuristics
+            && cfg.heuristics_enabled
+            && !c.allow_agents.as_ref().is_some_and(|a| a.is_match(ua))
         {
             // 6. Automation heuristics.
-            let mut s = heuristics::score(req, ua, &class, &cfg.ja4_tools);
+            let mut s = heuristics::score(req, ua, &class, &c.ja4);
             if passed {
                 s.points = s.points.saturating_sub(4);
             }
@@ -632,33 +948,116 @@ impl BotGuard {
                     v.action = Some(Action::Block);
                 } else if cfg.challenge_threshold > 0 && s.points >= cfg.challenge_threshold {
                     inc(&self.stats.suspicion_challenge);
-                    want_challenge = true;
+                    if why == ChallengeWhy::None {
+                        why = ChallengeWhy::Suspicion;
+                    }
                 } else {
                     inc(&self.stats.suspicion_low);
                 }
+                let points = s.points.min(255) as u8;
+                self.ips.with_existing(key, |st| st.suspicion = points);
             }
         }
 
         // 7. Challenge, only where a browser can actually run it.
-        if want_challenge
+        if why != ChallengeWhy::None
             && cfg.challenge_enabled
             && !passed
+            && !skip_challenge
             && v.action != Some(Action::Block)
-            && self.challengeable(&c, req, &norm)
+            && !self.exempt(&c, &norm)
         {
-            v.action = Some(Action::Challenge);
-            // The interstitial is served with 403; keep it out of the scanner error window.
-            self.ips.with_existing(key, |s| {
-                s.pending_challenges = s.pending_challenges.saturating_add(1).min(8)
-            });
+            if self.can_run_js(&c, req) {
+                v.action = Some(Action::Challenge);
+                // The interstitial is served with 403; keep it out of the scanner error window.
+                self.ips.with_existing(key, |s| {
+                    s.pending_challenges = s.pending_challenges.saturating_add(1).min(8)
+                });
+            } else if (why == ChallengeWhy::UnderAttack
+                && cfg.non_browser_under_attack == NoJsPolicy::Block)
+                || (why == ChallengeWhy::Crawler && cfg.challenge_non_html == NoJsPolicy::Block)
+            {
+                inc(&self.stats.no_js_blocked);
+                v.findings.push(finding(
+                    "bot-no-js-client",
+                    Category::Bot,
+                    0,
+                    Location::Header("accept".into()),
+                    &format!("{} {}", req.method, req.header("accept").unwrap_or("")),
+                    if why == ChallengeWhy::UnderAttack {
+                        "under-attack mode: request cannot run the browser check (non-GET or no text/html in Accept)".into()
+                    } else {
+                        "crawler policy is challenge, but the request cannot run the browser check".into()
+                    },
+                ));
+                v.action = Some(Action::Block);
+                v.status = Some(403);
+                v.message = Some(NO_JS_MESSAGE);
+            }
         }
         v
     }
 
-    fn challengeable(&self, c: &Compiled, req: &ReqView, norm: &str) -> bool {
-        if norm.starts_with("/.denali/") || c.exempt_paths.matches(norm) {
-            return false;
+    fn ai_policy(&self, c: &Compiled, name: &str) -> Action {
+        c.ai_actions
+            .get(&name.to_ascii_lowercase())
+            .copied()
+            .unwrap_or(c.cfg.ai_default_action)
+    }
+
+    /// Web Bot Auth verification against configured agents. Starts a background key fetch on a
+    /// cache miss (the request itself stays unverified).
+    fn verify_agent(&self, c: &Compiled, req: &ReqView, now_ms: u64) -> Option<(String, Action)> {
+        if !c.cfg.web_bot_auth || c.agents.is_empty() || !req.headers.contains_key("signature") {
+            return None;
         }
+        // Signatures over plain HTTP are refused (draft section 6.1).
+        if !heuristics::secure_context(req) {
+            return None;
+        }
+        let out = webbotauth::verify(req, true, now_ms / 1000, |id| {
+            if !c.agents.contains_key(id) {
+                return Err(false);
+            }
+            let (keys, fetch) = self.keys.get(id, now_ms);
+            if fetch {
+                self.spawn_fetch(id.to_string());
+            }
+            // No keys yet: a fetch is running (or retrying after a failure); unverified for now.
+            keys.ok_or(true)
+        });
+        match out {
+            webbotauth::Outcome::Verified(id) => {
+                inc(&self.stats.wba_verified);
+                let a = c.agents.get(&id).copied()?;
+                Some((id, a))
+            }
+            webbotauth::Outcome::NotSigned => None,
+            _ => {
+                inc(&self.stats.wba_unverified);
+                None
+            }
+        }
+    }
+
+    fn spawn_fetch(&self, id: String) {
+        let keys = self.keys.clone();
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => {
+                h.spawn(async move {
+                    let r = webbotauth::fetch_directory(&id).await;
+                    keys.put(&id, crate::core::now_ms(), r);
+                });
+            }
+            Err(_) => keys.put(&id, 0, Err("no async runtime to fetch keys".into())),
+        }
+    }
+
+    fn exempt(&self, c: &Compiled, norm: &str) -> bool {
+        norm.starts_with("/.denali/") || c.exempt_paths.matches(norm)
+    }
+
+    fn can_run_js(&self, c: &Compiled, req: &ReqView) -> bool {
         if c.cfg.challenge_any_request {
             return true;
         }
@@ -681,7 +1080,7 @@ impl BotGuard {
         c.signer.pass_valid(
             val,
             &c.ip_binding(req.client_ip),
-            &challenge::ua_hash(req.user_agent()),
+            &c.client_binding(req),
             now_ms / 1000,
         )
     }
@@ -697,7 +1096,6 @@ impl BotGuard {
         }
     }
 
-    /// Called after the response status is known (feeds 404-ratio / scanner behaviour).
     /// Forget everything tracked for this client, e.g. after an operator lifts its ban,
     /// so stale scanner or rate-limit counters do not re-ban it on the next request.
     pub fn forget(&self, ip: IpAddr) -> bool {
@@ -705,20 +1103,25 @@ impl BotGuard {
         self.ips.remove(&client_key(ip, cfg.cfg.ipv6_prefix))
     }
 
+    /// Called after the response status is known (feeds scanner behaviour). Only the statuses in
+    /// `scanner_statuses` (default 403, 404) on non-asset paths count.
     pub fn observe(&self, ip: IpAddr, path: &str, status: u16, now_ms: u64) {
         let c = self.cfg.load();
         let cfg = &c.cfg;
-        if !cfg.enabled || !cfg.scanner_enabled || !matches!(status, 401 | 403 | 404) {
+        if !cfg.enabled || !cfg.scanner_enabled || !cfg.scanner_statuses.contains(&status) {
             return;
         }
         let norm = normalize_path(path);
-        if norm.starts_with("/.denali/") {
+        if norm.starts_with("/.denali/") || is_asset(&norm) {
             return;
         }
         self.ips.maybe_sweep(now_ms);
         let h = path_hash(&norm);
         let key = client_key(ip, cfg.ipv6_prefix);
-        self.ips.with(key, now_ms, cfg.max_tracked_ips, |s| {
+        self.ips.access(key, now_ms, &c.table, |s, overflow| {
+            if overflow {
+                return;
+            }
             if status == 403 && s.pending_challenges > 0 {
                 s.pending_challenges -= 1;
                 return;
@@ -744,7 +1147,7 @@ impl BotGuard {
         let c = self.cfg.load();
         let cfg = &c.cfg;
         let key = client_key(req.client_ip, cfg.ipv6_prefix);
-        let allowed = self.ips.with(key, now_ms, cfg.max_tracked_ips, |s| {
+        let allowed = self.ips.access(key, now_ms, &c.table, |s, _| {
             s.verify.take(now_ms, cfg.verify_rps, cfg.verify_burst)
         });
         if !allowed {
@@ -761,18 +1164,27 @@ impl BotGuard {
             .filter(|r| is_safe_redirect(r))
             .unwrap_or_else(|| "/".into());
         let ipk = c.ip_binding(req.client_ip);
-        let uah = challenge::ua_hash(req.user_agent());
+        let bind = c.client_binding(req);
         let now_s = now_ms / 1000;
-        match c
+        let verdict = c
             .signer
-            .verify_solution(&token, &nonce, &ipk, &uah, now_s, cfg.challenge_ttl_secs)
-        {
-            Ok(_) => {
+            .verify_solution(&token, &nonce, &ipk, &bind, now_s, cfg.challenge_ttl_secs)
+            .and_then(|_| {
+                // Single use: a solved token mints exactly one pass.
+                let id = challenge::token_id(&token).ok_or("malformed")?;
+                self.used
+                    .claim(id, now_s, cfg.challenge_ttl_secs)
+                    .inspect_err(|_| {
+                        inc(&self.stats.challenges_replayed);
+                    })
+            });
+        match verdict {
+            Ok(()) => {
                 inc(&self.stats.challenges_passed);
                 let exp = now_s + cfg.pass_ttl_secs;
                 let mut cookie = format!(
                     "{COOKIE_NAME}={}; Max-Age={}; Path=/; HttpOnly; SameSite=Lax",
-                    c.signer.pass_cookie_value(&ipk, &uah, exp),
+                    c.signer.pass_cookie_value(&ipk, &bind, exp),
                     cfg.pass_ttl_secs
                 );
                 if heuristics::secure_context(req) {
@@ -803,17 +1215,38 @@ impl BotGuard {
         }
     }
 
+    /// Difficulty for this client: base, +2 bits under attack, +2 bits for high suspicion.
+    fn difficulty(&self, c: &Compiled, req: &ReqView) -> u8 {
+        let cfg = &c.cfg;
+        let base = cfg.challenge_difficulty.min(32);
+        if !cfg.adaptive_difficulty {
+            return base;
+        }
+        let mut d = base;
+        if cfg.challenge_all {
+            d += 2;
+        }
+        let high = cfg.challenge_threshold.max(1) + 3;
+        let suspicion = self
+            .ips
+            .with_existing(client_key(req.client_ip, cfg.ipv6_prefix), |s| s.suspicion)
+            .unwrap_or(0);
+        if u32::from(suspicion) >= high {
+            d += 2;
+        }
+        d.min(cfg.challenge_difficulty_max.max(base)).min(32)
+    }
+
     /// The interstitial page sent when the action is Challenge.
     pub fn challenge_response(&self, req: &ReqView, now_ms: u64) -> http::Response<Bytes> {
         let c = self.cfg.load();
-        let cfg = &c.cfg;
         inc(&self.stats.challenges_issued);
         let mut rnd = [0u8; 8];
         rand::fill(&mut rnd);
-        let difficulty = cfg.challenge_difficulty.min(32);
+        let difficulty = self.difficulty(&c, req);
         let token = c.signer.issue_token(
             &c.ip_binding(req.client_ip),
-            &challenge::ua_hash(req.user_agent()),
+            &c.client_binding(req),
             now_ms / 1000,
             difficulty,
             rnd,
@@ -861,12 +1294,16 @@ impl BotGuard {
             "enabled": self.cfg.load().cfg.enabled,
             "tracked_ips": self.ips.len(),
             "evicted_ips": g(&self.ips.evicted),
+            "overflow_requests": g(&self.ips.overflowed),
+            "overflow_limited": g(&s.overflow_limited),
             "challenges": {
                 "issued": g(&s.challenges_issued),
                 "passed": g(&s.challenges_passed),
                 "failed": g(&s.challenges_failed),
+                "replayed": g(&s.challenges_replayed),
                 "verify_rate_limited": g(&s.verify_rate_limited),
                 "pass_cookie_requests": g(&s.pass_cookie_seen),
+                "no_js_blocked": g(&s.no_js_blocked),
             },
             "rate_limited": g(&s.rate_limited),
             "rate_limit_bans": g(&s.rate_limit_bans),
@@ -874,6 +1311,10 @@ impl BotGuard {
             "scanner_bans": g(&s.scanner_bans),
             "scanner_agents": g(&s.scanner_agents),
             "ja4_tool_matches": g(&s.tls_tool_hits),
+            "web_bot_auth": {
+                "verified": g(&s.wba_verified),
+                "unverified": g(&s.wba_unverified),
+            },
             "ai_crawlers": ai_map,
             "suspicion": {
                 "low": g(&s.suspicion_low),
@@ -882,10 +1323,15 @@ impl BotGuard {
             },
         })
     }
+
+    #[cfg(test)]
+    fn keys(&self) -> &webbotauth::KeyCache {
+        &self.keys
+    }
 }
 
-/// Web Bot Auth: agents that sign requests announce themselves in `Signature-Agent`.
-/// The signature itself is not verified here; the header is only used to name the agent.
+/// `Signature-Agent` names the agent only as an unverified claim (no signature check here):
+/// usable to block or challenge, never to allow.
 fn signature_agent_name(req: &ReqView) -> Option<&'static str> {
     let v = req.header("signature-agent")?;
     Some(if v.contains("chatgpt.com") {

@@ -38,13 +38,32 @@ rate_rps = 50.0                         # per client IP (IPv6 grouped by /64)
 rate_burst = 200.0
 ai_default_action = "log"               # allow | log | challenge | block for known AI crawlers
 challenge_threshold = 6                 # automation suspicion that triggers the proof-of-work page
-challenge_difficulty = 16               # leading zero bits (~65k hashes, well under a second)
+challenge_difficulty = 18               # leading zero bits (~260k hashes); +2 under attack, +2 for high suspicion, max 22
 challenge_all = false                   # "under attack" mode: challenge every HTML navigation
+non_browser_under_attack = "block"      # under attack: 403 for requests that cannot run JS (non-GET, Accept without text/html)
+challenge_non_html = "block"            # same for AI crawlers whose policy is "challenge"
 exempt_paths = ["/api/*", "/.well-known/*", "/robots.txt", "/favicon.ico", "/sitemap*.xml"]
+# challenge_secret = "..."              # empty: generated once into <state_dir>/denali-challenge.key (0600).
+                                        # Every instance behind one load balancer needs the SAME secret.
+# pass_bind_ja4 = false                 # also bind the pass cookie to the TLS fingerprint
+# state_dir = "/var/lib/denali"         # bans + generated secret; default: the audit log's directory
 trap_enabled = true                     # /.env, /.git/config, ... ban the client
-trap_ban_secs = 3600
-scanner_enabled = true                  # many 4xx on many distinct paths -> ban
+trap_ban_secs = 600                     # short bans: one IPv4 is often a whole CGNAT/office
+scanner_enabled = true                  # many 403/404 on many distinct non-asset paths -> ban
+scanner_ban_secs = 600
+rate_ban_secs = 300
+auto_ban = true                         # master switch for automatic bans
+trusted_networks = []                   # CIDRs never auto-banned (still rate limited), e.g. ["100.64.0.0/10"]
+max_bans = 200000                       # oldest-expiring bans are dropped beyond this
+max_tracked_ips = 100000
+overflow = "shared"                     # table full of active clients: new ones share overflow_rps (fail closed) | "evict"
+overflow_rps = 100.0
+overflow_burst = 200.0
 block_scanner_agents = true             # sqlmap, nikto, nuclei, ... user agents
+# ja4_db = "/etc/denali/ja4plus-mapping.csv"   # extra JA4 table (FoxIO ja4plus-mapping.csv format)
+
+[bot.verified_agents]                   # Web Bot Auth: action for agents whose request signature verifies
+# "https://chatgpt.com" = "allow"       # key directory fetched from this URL (HTTPS, public IPs, cached)
 
 [bot.ai_crawlers]                       # per-crawler overrides
 # GPTBot = "challenge"

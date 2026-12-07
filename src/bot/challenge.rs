@@ -139,6 +139,64 @@ impl Signer {
     }
 }
 
+/// Id of a challenge token for single-use tracking: the first 64 bits of its MAC.
+pub fn token_id(token: &str) -> Option<u64> {
+    let mac = token.rsplit('.').next()?;
+    u64::from_str_radix(mac.get(..16)?, 16).ok()
+}
+
+/// Solved tokens already redeemed, kept until they could no longer verify anyway (bounded).
+///
+/// Two generations rotate every `ttl + 10 s`: an id stays at least one full window after its
+/// last possible use. When the current generation is full the verifier fails closed ("busy")
+/// instead of forgetting ids; each slot costs the client one solved proof of work.
+pub struct UsedTokens {
+    inner: parking_lot::Mutex<UsedInner>,
+    cap: usize,
+}
+
+#[derive(Default)]
+struct UsedInner {
+    cur: std::collections::HashSet<u64>,
+    prev: std::collections::HashSet<u64>,
+    rotated_s: u64,
+}
+
+impl UsedTokens {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(UsedInner::default()),
+            cap: cap.max(1),
+        }
+    }
+
+    /// Ok on first use; Err("already used") on replay; Err("busy, try again") when full.
+    pub fn claim(&self, id: u64, now_s: u64, ttl_s: u64) -> Result<(), &'static str> {
+        let mut g = self.inner.lock();
+        if now_s >= g.rotated_s.saturating_add(ttl_s + 10) {
+            g.prev = std::mem::take(&mut g.cur);
+            g.rotated_s = now_s;
+        }
+        if g.cur.contains(&id) || g.prev.contains(&id) {
+            return Err("already used");
+        }
+        if g.cur.len() >= self.cap {
+            return Err("busy, try again");
+        }
+        g.cur.insert(id);
+        Ok(())
+    }
+
+    pub fn len(&self) -> usize {
+        let g = self.inner.lock();
+        g.cur.len() + g.prev.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -377,6 +435,60 @@ mod tests {
         );
         assert!(!s.pass_valid("garbage", "203.0.113.0/24", "abcd", 10));
         assert!(!s.pass_valid("1.zz", "203.0.113.0/24", "abcd", 0));
+    }
+
+    #[test]
+    fn used_tokens_are_single_use_and_bounded() {
+        let s = Signer::new(b"k");
+        let t = s.issue_token("ip", "ua", 1000, 8, [7; 8]);
+        let id = token_id(&t).unwrap();
+        let u = UsedTokens::new(2);
+        assert_eq!(u.claim(id, 1000, 300), Ok(()));
+        assert_eq!(u.claim(id, 1001, 300), Err("already used"));
+        // Still remembered after one rotation (until the token can no longer verify).
+        assert_eq!(u.claim(9, 1000 + 310, 300), Ok(()));
+        assert_eq!(u.claim(id, 1000 + 311, 300), Err("already used"));
+        assert_eq!(u.claim(10, 1000 + 311, 300), Ok(()));
+        // Full: fail closed.
+        assert_eq!(u.claim(11, 1000 + 312, 300), Err("busy, try again"));
+        // Two windows later everything is forgotten.
+        assert_eq!(u.claim(id, 1000 + 2 * 310 + 1, 300), Ok(()));
+        assert!(token_id("x.y").is_none());
+    }
+
+    /// Native solver cost per difficulty (the same loop a scripted attacker would write).
+    /// `cargo test --release --lib bench_pow_native -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_pow_native() {
+        let s = Signer::new(b"bench");
+        let n = 4_000_000u64;
+        let t = std::time::Instant::now();
+        let mut acc = 0u32;
+        for i in 0..n {
+            acc ^= leading_zero_bits(&pow_hash(
+                "1800000000.18.0011223344556677.00",
+                &i.to_string(),
+            ));
+        }
+        std::hint::black_box(acc);
+        let rate = n as f64 / t.elapsed().as_secs_f64();
+        println!("native rust sha256 (1 core): {:.2} M hashes/s", rate / 1e6);
+        for d in [16u8, 18, 20, 22] {
+            let tokens = 16u64;
+            let t = std::time::Instant::now();
+            let mut tried = 0u64;
+            for k in 0..tokens {
+                let tok = s.issue_token("ip", "ua", 1_800_000_000 + k, d, k.to_le_bytes());
+                tried += solve(&tok, d).parse::<u64>().unwrap() + 1;
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / tokens as f64;
+            println!(
+                "difficulty {d}: expected {:.0} ms (2^{d}/rate), measured mean {ms:.0} ms over {tokens} tokens ({} hashes avg)",
+                (1u64 << d) as f64 / rate * 1000.0,
+                tried / tokens
+            );
+        }
     }
 
     #[test]
