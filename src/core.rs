@@ -1,0 +1,202 @@
+//! Shared types used by every module. Keep this file small and stable:
+//! the detection engine, bot guard, audit log and admin API all agree on these.
+
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// What the WAF does with a request. Ordered by severity, so `max()` picks the strongest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    Allow,
+    Log,
+    Challenge,
+    Block,
+}
+
+impl Action {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Action::Allow => "allow",
+            Action::Log => "log",
+            Action::Challenge => "challenge",
+            Action::Block => "block",
+        }
+    }
+}
+
+/// Global enforcement mode. `Monitor` records everything but never blocks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    #[default]
+    Block,
+    Monitor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Category {
+    Sqli,
+    Xss,
+    Rce,
+    Lfi,
+    Ssrf,
+    Ssti,
+    Jndi,
+    Xxe,
+    Nosqli,
+    Protocol,
+    Scanner,
+    Bot,
+    AiCrawler,
+    PromptInjection,
+    RateLimit,
+    Trap,
+    IpReputation,
+    Custom,
+}
+
+impl Category {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Category::Sqli => "sqli",
+            Category::Xss => "xss",
+            Category::Rce => "rce",
+            Category::Lfi => "lfi",
+            Category::Ssrf => "ssrf",
+            Category::Ssti => "ssti",
+            Category::Jndi => "jndi",
+            Category::Xxe => "xxe",
+            Category::Nosqli => "nosqli",
+            Category::Protocol => "protocol",
+            Category::Scanner => "scanner",
+            Category::Bot => "bot",
+            Category::AiCrawler => "ai_crawler",
+            Category::PromptInjection => "prompt_injection",
+            Category::RateLimit => "rate_limit",
+            Category::Trap => "trap",
+            Category::IpReputation => "ip_reputation",
+            Category::Custom => "custom",
+        }
+    }
+}
+
+/// Where in the request a finding was made.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "name", rename_all = "snake_case")]
+pub enum Location {
+    Path,
+    Query(String),
+    Body(String),
+    Header(String),
+    Cookie(String),
+    Connection,
+}
+
+/// One detection. `score` feeds the anomaly total; `evidence` is a short, truncated excerpt.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Finding {
+    pub rule_id: String,
+    pub category: Category,
+    pub score: u32,
+    pub location: Location,
+    pub evidence: String,
+    pub message: String,
+}
+
+/// TLS facts captured before the handshake completes.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct TlsInfo {
+    pub ja4: Option<String>,
+    pub sni: Option<String>,
+    pub alpn: Option<String>,
+}
+
+/// Read-only view of a request handed to every inspector.
+pub struct ReqView<'a> {
+    pub client_ip: IpAddr,
+    pub method: &'a http::Method,
+    pub uri: &'a http::Uri,
+    /// Raw (still percent-encoded) path.
+    pub path: &'a str,
+    /// Raw query string without the leading `?` ("" when absent).
+    pub query: &'a str,
+    pub headers: &'a http::HeaderMap,
+    /// Buffered body (at most the inspect limit).
+    pub body: &'a [u8],
+    pub body_truncated: bool,
+    pub tls: Option<&'a TlsInfo>,
+}
+
+impl<'a> ReqView<'a> {
+    pub fn header(&self, name: &str) -> Option<&'a str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+    pub fn user_agent(&self) -> &'a str {
+        self.header("user-agent").unwrap_or("")
+    }
+    pub fn host(&self) -> &'a str {
+        self.header("host")
+            .or_else(|| self.uri.host())
+            .unwrap_or("")
+    }
+    pub fn content_type(&self) -> &'a str {
+        self.header("content-type").unwrap_or("")
+    }
+    pub fn ja4(&self) -> Option<&'a str> {
+        self.tls.and_then(|t| t.ja4.as_deref())
+    }
+}
+
+/// One audit record per inspected request.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Event {
+    pub id: String,
+    pub ts_ms: u64,
+    pub client_ip: IpAddr,
+    pub method: String,
+    pub host: String,
+    pub path: String,
+    pub query: String,
+    pub user_agent: String,
+    pub ja4: Option<String>,
+    /// Final action taken (after mode is applied).
+    pub action: Action,
+    /// True when the WAF would have blocked but mode=monitor let it through.
+    pub monitored: bool,
+    pub status: u16,
+    pub score: u32,
+    pub findings: Vec<Finding>,
+    /// Time spent inside the WAF (inspection only), microseconds.
+    pub waf_us: u64,
+    /// Upstream round trip, milliseconds (None if not forwarded).
+    pub upstream_ms: Option<f64>,
+    pub bytes_in: u64,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Truncate to at most `max` bytes on a char boundary.
+pub fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
+}
+
+/// Short unique id: 48-bit ms timestamp + 64 random bits, hex.
+pub fn new_event_id() -> String {
+    let r: u64 = rand::random();
+    format!("{:012x}{:016x}", now_ms() & 0xffff_ffff_ffff, r)
+}
