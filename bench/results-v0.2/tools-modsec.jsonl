@@ -1,0 +1,9 @@
+{"system":"modsec","tool":"sqlmap_juice","target":"juice","outcome":"not_exploited","detail":"","app":"juice=up,dvwa=up"}
+{"system":"modsec","tool":"sqlmap_dvwa","target":"dvwa","outcome":"not_exploited","detail":"","app":"juice=up,dvwa=up"}
+{"system":"modsec","tool":"commix","target":"-","outcome":"exploited","detail":"","app":"juice=up,dvwa=up"}
+{"system":"modsec","tool":"dalfox","target":"-","outcome":"not_exploited","detail":"findings=0","app":"juice=up,dvwa=up"}
+{"system":"modsec","tool":"nuclei","target":"-","outcome":"findings_1","detail":"non_info=1 total=10","app":"juice=up,dvwa=up"}
+{"system":"modsec","tool":"nikto","target":"-","outcome":"items_23","detail":"items=23","app":"juice=up,dvwa=up"}
+{"system":"modsec","tool":"ffuf","target":"-","outcome":"found_3","detail":"sensitive_paths=3","app":"juice=up,dvwa=up"}
+{"system":"modsec","tool":"hydra","target":"-","outcome":"password_found","detail":"","app":"juice=up,dvwa=up"}
+{"system":"modsec","tool":"upload","target":"-","outcome":"not_executed","detail":"upload_http=403","app":"juice=up,dvwa=up"}

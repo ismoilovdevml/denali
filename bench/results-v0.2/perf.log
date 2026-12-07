@@ -1,0 +1,42 @@
+[22:57:55] == 1. protocols at fixed rates
+http/1.1 rate=1000           rps=     1000 p50=  0.206ms p99=  0.454ms p99.9=  1.050ms ok=1.0000
+https h1 rate=1000           rps=     1000 p50=  0.239ms p99=  0.567ms p99.9=  4.657ms ok=1.0000
+https h2 rate=1000           rps=     1018 p50=  0.294ms p99=  0.608ms p99.9=  4.288ms ok=1.0000
+http/1.1 rate=10000          rps=     9999 p50=  0.276ms p99=  0.665ms p99.9=  1.357ms ok=1.0000
+https h1 rate=10000          rps=     9999 p50=  0.328ms p99=  0.952ms p99.9=  2.590ms ok=1.0000
+https h2 rate=10000          rps=    10019 p50=  0.398ms p99=  1.058ms p99.9= 41.928ms ok=1.0000
+http/1.1 rate=0              rps=    59671 p50=  2.105ms p99=  3.764ms p99.9=  4.525ms ok=1.0000
+https h1 rate=0              rps=    52346 p50=  2.381ms p99=  4.406ms p99.9=  5.417ms ok=1.0000
+https h2 rate=0              rps=    55849 p50= 18.287ms p99= 31.008ms p99.9= 42.214ms ok=1.0000
+[23:00:57] == 2. small GETs while 40 clients POST 512 KiB
+GET alone 2k rps             rps=     2000 p50=  0.213ms p99=  0.442ms p99.9=  0.904ms ok=1.0000
+[23:01:17]    control: the same POST load straight to the upstream
+  Requests/sec:	27846.5234
+   8.296 ms [420]    |
+  12.381 ms [132]    |
+  16.467 ms [110]    |
+GET under 40x512KiB POST     rps=     2000 p50=  0.273ms p99= 12.300ms p99.9= 14.098ms ok=1.0000
+  Requests/sec:	106.0732
+  371.494 ms [748]  |■■■■■■■■■■■■■■
+  450.263 ms [185]  |■■■
+  [200] 2612 responses
+[23:01:57] == 3. legitimate client during slowloris + slow body
+GET during slowloris         rps=      500 p50=  0.221ms p99=  0.465ms p99.9=  0.919ms ok=1.0000
+GET during slow body         rps=      500 p50=  0.215ms p99=  0.433ms p99.9=  0.865ms ok=1.0000
+Mon Dec  7 18:02:53 2026:
+Test ended on 15th second
+Exit status: No open connections left
+[23:03:20] == 4. soak 60 min: 3k rps benign + 300 rps attacks, RSS every 30 s
+RSS samples=120 start=154.6 MB max=185.0 MB end=183.9 MB
+second-half growth: 0.09 MB/hour
+/data/denali/v3/perf/soak-benign.txt:  Success rate:	100.00%
+/data/denali/v3/perf/soak-benign.txt:  Requests/sec:	2999.9996
+/data/denali/v3/perf/soak-benign.txt:   0.097 ms [2]        |
+/data/denali/v3/perf/soak-benign.txt:   9.640 ms [4077]     |
+/data/denali/v3/perf/soak-benign.txt:  12.821 ms [2395]     |
+/data/denali/v3/perf/soak-benign.txt:  [200] 10799999 responses
+/data/denali/v3/perf/soak-attack.txt:  Success rate:	100.00%
+/data/denali/v3/perf/soak-attack.txt:  Requests/sec:	300.0004
+/data/denali/v3/perf/soak-attack.txt:  18.149 ms [49]      |
+/data/denali/v3/perf/soak-attack.txt:  21.160 ms [23]      |
+[00:03:21] PERF_DONE

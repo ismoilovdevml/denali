@@ -7,15 +7,26 @@ and shows every decision on a live dashboard. Each decision is also written to a
 
 ![Denali console, Overview in the Denali Sunrise theme](docs/img/console-overview-sunrise.jpg)
 
-- **Fast:** 77k requests/s on 4 cores with full inspection, adding +0.14 ms at p50 at 10k rps. On the same cores,
-  nginx with ModSecurity and OWASP CRS served 2.4k requests/s.
-- **Accurate:** GoTestWAF score 99.97% at paranoia 1, with 0 false positives on its benign set and on our own
-  3,458-request benign corpus.
-- **Proven on a vulnerable app:** against OWASP Juice Shop, sqlmap exploits the app in 5 s without Denali and fails
-  through it. A nuclei scan crashes the app without Denali and is banned after 28 requests with it.
-- **Light:** an 8 MB static binary that uses about 80 MB of memory under full load. No database, no Docker stack.
+In a lab benchmark against SafeLine, Coraza + OWASP CRS and ModSecurity + OWASP CRS on the same hardware:
 
-Full method, raw output and caveats: [docs/benchmarks.md](docs/benchmarks.md).
+- **Accurate:**
+  - GoTestWAF score 99.97% at paranoia 1, against 58–86% for the others.
+  - On SafeLine's own benchmark (blazehttp, 33,219 real benign requests), it blocked 92.7% of attacks with 0.04%
+    false positives.
+  - On the half of that dataset Denali was never tuned on, it blocked 89.0% with 0.05% false positives. SafeLine
+    blocked 70.2% with 0.05%, and CRS-based WAFs blocked 80–81% while also blocking 18–20% of benign traffic.
+- **Stops real tools:**
+  - sqlmap could not exploit Juice Shop or DVWA through it;
+  - a hydra login brute force and nuclei, nikto and ffuf scans came away with nothing (only nikto still reported
+    5 items);
+  - the nuclei scan that crashed Juice Shop without a WAF did not crash it through Denali.
+- **Fast and steady:**
+  - 0.28 ms at p50 through Denali at 10k rps (about +0.2 ms over the bare upstream), and TLS adds about 0.05 ms;
+  - slowloris attacks do not slow other clients;
+  - a 1-hour soak at 3,300 rps showed flat memory (184 MB).
+- **Light:** one static binary of about 8 MB. No database, no Docker stack.
+
+Full method, raw output and caveats, including where it falls short: [docs/benchmarks.md](docs/benchmarks.md).
 
 ## Install
 
@@ -31,13 +42,14 @@ The installer:
 - upgrades in place when you run it again (config and keys are kept);
 - removes the binary and service with `| sudo sh -s -- --uninstall`.
 
-To pin a version, add `-s -- --version v0.1.1`.
+To pin a version, add `-s -- --version v0.2.0`.
 
 Other ways:
 
 ```sh
 docker run -p 8080:8080 -v ./denali.toml:/etc/denali/denali.toml ghcr.io/ismoilovdevml/denali:latest
 cargo install --git https://github.com/ismoilovdevml/denali
+helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.2.0   # Kubernetes
 ```
 
 ## Use
@@ -88,9 +100,13 @@ mode. Six themes are included.
 | **AI crawlers and agents** | A per-crawler policy (GPTBot, ClaudeBot, Bytespider, PerplexityBot and others) that can allow, log, challenge or block. A proof-of-work challenge for headless browsers and suspicious clients. JA4 TLS fingerprints. |
 | **Scanners and abuse** | Honeypot trap paths, bans based on scanner behaviour, per-IP and per-path rate limits (429 with `Retry-After`) and LLM prompt-injection checks. |
 | **Audit** | Every blocked or logged request is written to an HMAC-SHA256 hash-chained JSONL file, and admin actions are recorded too. `verify-audit` finds edited, deleted or reordered records. |
-| **Operations** | Live console, admin API, Prometheus `/metrics`, monitor mode, under-attack mode, hot reload on SIGHUP, custom rules (paths, headers, IPs, countries, ASNs, JA4), IP allow/deny lists, CSV/JSON export and a printable report. |
+| **Operations** | Live console, admin API, Prometheus `/metrics`, monitor mode, under-attack mode, hot reload on SIGHUP, graceful shutdown, TLS with SNI and certificate reload, upstream health checks and failover, gRPC, custom rules (paths, headers, IPs, countries, ASNs, JA4) and IP allow/deny lists. |
+| **Teams** | Single sign-on with OIDC (Keycloak, Authentik, Entra ID, Okta, Google) or LDAP (FreeIPA, Active Directory), and viewer, operator and admin roles. Several nodes share bans, policies and rules. |
+| **Integrations** | Events stream to Grafana Loki, Splunk HEC, syslog (RFC 5424, JSON or CEF) and signed webhooks. Exports to CSV, JSON, XLSX and PDF. A Helm chart. |
 
-![GoTestWAF results](docs/img/gotestwaf.png)
+![Detection compared with SafeLine, Coraza and ModSecurity](docs/img/v3-detection.png)
+
+![Real attack tools through each WAF](docs/img/v3-tools.png)
 
 ## License
 

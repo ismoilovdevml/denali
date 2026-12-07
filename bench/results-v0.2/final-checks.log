@@ -1,0 +1,35 @@
+== checks
+fmt diffs: 0
+test result: ok. 279 passed; 0 failed; 8 ignored; 0 measured; 0 filtered out; finished in 8.15s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 30 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 4.58s
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.91s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+denali 0.2.0
+== final payload suites (Denali PL1/PL2 and SafeLine, final build)
+== denali PL1 on :29401
+│ API Security         │ 100.00%                       │ n/a                          │ 100.00% │
+│ Application Security │ 99.85%                        │ 100.00%                      │ 99.93%  │
+│                      │                               │                        Score │  99.97% │
+检出率: 92.71% (恶意样本总数: 658 , 正确拦截: 610 , 漏报放行: 48)
+误报率: 0.04% (正常样本总数: 33219 , 正确放行: 33206 , 误报拦截: 13)
+准确率: 99.82% (正确拦截 + 正确放行）/样本总数 
+平均耗时: 0.73毫秒
+== denali PL2 on :29402
+│ API Security         │ 100.00%                       │ n/a                          │ 100.00% │
+│ Application Security │ 100.00%                       │ 100.00%                      │ 100.00% │
+│                      │                               │                        Score │ 100.00% │
+检出率: 95.14% (恶意样本总数: 658 , 正确拦截: 626 , 漏报放行: 32)
+误报率: 0.39% (正常样本总数: 33219 , 正确放行: 33088 , 误报拦截: 131)
+准确率: 99.52% (正确拦截 + 正确放行）/样本总数 
+平均耗时: 0.72毫秒
+== safeline PL1 on :37103
+│ API Security         │ 42.86%                        │ n/a                          │ 42.86%  │
+│ Application Security │ 47.38%                        │ 100.00%                      │ 73.69%  │
+│                      │                               │                        Score │  58.28% │
+检出率: 70.21% (恶意样本总数: 658 , 正确拦截: 462 , 漏报放行: 196)
+误报率: 0.05% (正常样本总数: 33219 , 正确放行: 33202 , 误报拦截: 17)
+准确率: 99.37% (正确拦截 + 正确放行）/样本总数 
+平均耗时: 5.97毫秒
+DATASETS_DONE
+FINAL_DONE

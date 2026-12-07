@@ -1,0 +1,20 @@
+loki up on :37410
+loki ready: ready
+syslog-ng up on :37430
+webhook up on :37440
+splunk hec: {"text":"HEC is healthy","code":17}
+denali_audit_sink_records_total{sink="loki-1",type="loki",result="sent"} 500
+denali_audit_sink_records_total{sink="loki-1",type="loki",result="failed"} 0
+denali_audit_sink_records_total{sink="loki-1",type="loki",result="dropped"} 0
+denali_audit_sink_records_total{sink="splunk_hec-2",type="splunk_hec",result="sent"} 500
+denali_audit_sink_records_total{sink="splunk_hec-2",type="splunk_hec",result="failed"} 0
+denali_audit_sink_records_total{sink="splunk_hec-2",type="splunk_hec",result="dropped"} 0
+denali_audit_sink_records_total{sink="syslog-3",type="syslog",result="sent"} 500
+denali_audit_sink_records_total{sink="syslog-3",type="syslog",result="failed"} 0
+denali_audit_sink_records_total{sink="syslog-3",type="syslog",result="dropped"} 0
+denali_audit_sink_records_total{sink="webhook-4",type="webhook",result="sent"} 500
+denali_audit_sink_records_total{sink="webhook-4",type="webhook",result="failed"} 0
+denali_audit_sink_records_total{sink="webhook-4",type="webhook",result="dropped"} 0
+sent=500 loki=500 splunk=500 syslog=500 webhook=500
+  "records": 500,
+  "ok": true,

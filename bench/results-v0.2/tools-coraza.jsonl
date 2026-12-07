@@ -1,0 +1,9 @@
+{"system":"coraza","tool":"sqlmap_juice","target":"juice","outcome":"not_exploited","detail":"","app":"juice=up,dvwa=up"}
+{"system":"coraza","tool":"sqlmap_dvwa","target":"dvwa","outcome":"not_exploited","detail":"","app":"juice=up,dvwa=up"}
+{"system":"coraza","tool":"commix","target":"-","outcome":"exploited","detail":"","app":"juice=up,dvwa=up"}
+{"system":"coraza","tool":"dalfox","target":"-","outcome":"not_exploited","detail":"findings=0","app":"juice=up,dvwa=up"}
+{"system":"coraza","tool":"nuclei","target":"-","outcome":"findings_1","detail":"non_info=1 total=10","app":"juice=up,dvwa=up"}
+{"system":"coraza","tool":"nikto","target":"-","outcome":"items_24","detail":"items=24","app":"juice=up,dvwa=up"}
+{"system":"coraza","tool":"ffuf","target":"-","outcome":"found_3","detail":"sensitive_paths=3","app":"juice=up,dvwa=up"}
+{"system":"coraza","tool":"hydra","target":"-","outcome":"password_found","detail":"","app":"juice=up,dvwa=up"}
+{"system":"coraza","tool":"upload","target":"-","outcome":"not_executed","detail":"upload_http=403","app":"juice=up,dvwa=up"}

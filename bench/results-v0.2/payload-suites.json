@@ -1,0 +1,79 @@
+[
+ {
+  "waf": "denali",
+  "pl": 1,
+  "app": 99.85,
+  "tn": 100.0,
+  "api": 100.0,
+  "score": 99.97,
+  "det": 92.71,
+  "fp": 0.04,
+  "source": "final"
+ },
+ {
+  "waf": "denali",
+  "pl": 2,
+  "app": 100.0,
+  "tn": 100.0,
+  "api": 100.0,
+  "score": 100.0,
+  "det": 95.14,
+  "fp": 0.39,
+  "source": "final"
+ },
+ {
+  "waf": "safeline",
+  "pl": 1,
+  "app": 47.38,
+  "tn": 100.0,
+  "api": 42.86,
+  "score": 58.28,
+  "det": 70.21,
+  "fp": 0.05,
+  "source": "final"
+ },
+ {
+  "waf": "coraza",
+  "pl": 1,
+  "app": 54.31,
+  "tn": 90.78,
+  "api": 100.0,
+  "score": 86.28,
+  "det": 81.46,
+  "fp": 20.39,
+  "source": "datasets2"
+ },
+ {
+  "waf": "coraza",
+  "pl": 2,
+  "app": 60.67,
+  "tn": 38.3,
+  "api": 100.0,
+  "score": 74.75,
+  "det": 90.73,
+  "fp": 39.83,
+  "source": "datasets2"
+ },
+ {
+  "waf": "modsec",
+  "pl": 1,
+  "app": 48.47,
+  "tn": 90.78,
+  "api": 57.14,
+  "score": 63.39,
+  "det": 80.4,
+  "fp": 18.4,
+  "source": "datasets2"
+ },
+ {
+  "waf": "modsec",
+  "pl": 2,
+  "app": 56.42,
+  "tn": 38.3,
+  "api": 71.43,
+  "score": 59.4,
+  "det": 90.27,
+  "fp": 35.16,
+  "source": "datasets2"
+ }
+]

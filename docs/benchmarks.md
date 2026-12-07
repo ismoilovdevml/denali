@@ -1,146 +1,144 @@
-# Benchmarks and attack campaign
+# Benchmarks (v0.2.0)
 
-All numbers below come from one lab run on 2026-12-07. Raw console output is in
-[`bench/results/`](../bench/results), and every number can be reproduced with the scripts in [`bench/`](../bench).
+Every number on this page comes from one lab run on 2026-12-07/08, made with the v0.2.0 release build.
+- **Raw output:** [`bench/results-v0.2/`](../bench/results-v0.2).
+- **Scripts:** [`bench/v3/`](../bench/v3).
+- **Method:** each WAF was measured the same way: same host, same upstream, same 4 pinned cores, same tools.
 
 ## Setup
 
-- **Host:** VMware VM, 16 vCPU Intel Xeon Silver 4316 @ 2.30 GHz, Rocky Linux 9.6 (kernel 5.14).
-- **CPU pinning:** Denali (or nginx/ModSecurity) runs on cores 0-3, the upstream on 4-7 and the load generator on 8-15,
-  so the proxies never compete with the client for CPU.
-- **Denali:** release build, default config, paranoia 1, bot module on, audit log on. Per-IP rate limits are lifted
-  for the latency test only, because a single load-generator IP would otherwise be throttled.
-- **Reference WAF:** `owasp/modsecurity-crs:nginx` 1.30.8 (ModSecurity v3 + OWASP CRS), official image defaults,
-  4 nginx workers, inbound anomaly threshold 5.
-- **Vulnerable app:** OWASP Juice Shop 20.5.0, a fresh container before every tool run.
-- **Tools:** GoTestWAF (Wallarm, master as of 2026-10-28), sqlmap 1.10.12, nuclei 3.11.1, nikto 2.6.1, ffuf 2.1.0, oha.
+- **Host:** VMware VM, 16 vCPU Intel Xeon Silver 4316 @ 2.30 GHz, Rocky Linux 9.6.
+- **CPU pinning:** the WAF runs on cores 0-3, the upstream on 4-7, and load generators and payload suites on 8-15.
+- **Systems compared:**
 
-## Latency and throughput
+  | System | Version and setup |
+  |---|---|
+  | Denali | 0.2.0, default configuration, block mode |
+  | SafeLine | 9.2.7 community edition (Chaitin), defense mode, default protection |
+  | Coraza | Caddy 2.11.9 with coraza-caddy and OWASP CRS 4.31.0 |
+  | ModSecurity | `owasp/modsecurity-crs:nginx` 1.30.8 (ModSecurity 3 with OWASP CRS) |
 
-![Latency and throughput](img/latency.png)
+  CRS was run at paranoia levels 1 and 2 with inbound anomaly threshold 5. SafeLine has no paranoia levels.
+- **Targets:**
+  - OWASP Juice Shop 20.5.0 and DVWA (security level "low"), a fresh container for every tool run;
+  - a minimal always-200 upstream for the payload suites.
 
-The request is a GET with five query parameters and browser headers. Each fixed-rate step runs for 20 seconds.
+## Detection: public payload suites
 
-| Offered load | Upstream direct p50 / p99 | Through Denali p50 / p99 | Added at p50 |
+![Detection](img/v3-detection.png)
+
+| System | GoTestWAF score | GoTestWAF app attacks blocked | GoTestWAF benign passed | blazehttp attacks blocked | blazehttp benign blocked |
+|---|---|---|---|---|---|
+| **Denali PL1** | **99.97%** | 99.85% | 100% | **92.71%** | **0.04%** (13) |
+| **Denali PL2** | **100%** | 100% | 100% | 95.14% | 0.39% (131) |
+| SafeLine 9.2.7 | 58.28% | 47.38% | 100% | 70.21% | 0.05% (17) |
+| Coraza + CRS PL1 | 86.28% | 54.31% | 90.78% | 81.46% | 20.39% (6,773) |
+| Coraza + CRS PL2 | 74.75% | 60.67% | 38.30% | 90.73% | 39.83% (13,231) |
+| ModSecurity + CRS PL1 | 63.39% | 48.47% | 90.78% | 80.40% | 18.40% (6,111) |
+| ModSecurity + CRS PL2 | 59.40% | 56.42% | 38.30% | 90.27% | 35.16% (11,681) |
+
+- **The suites:**
+  - **GoTestWAF** (Wallarm) sends 675 attack requests in many placements and encodings, plus 141 benign ones.
+  - **blazehttp** is SafeLine's own benchmark: 658 attack and 33,219 benign raw HTTP requests captured from real
+    traffic.
+- **Read the Denali blazehttp numbers with care.** v0.2.0 was tuned against half of that dataset (first-level
+  directories `00`-`7f`).
+  - On the half it was never tuned on (`80`-`ff`), it blocks **88.95% of attacks with 0.05% false positives**. That
+    is the fairer figure to compare.
+  - Before tuning, v0.1 scored 74.9% and 0.99% on the full set.
+  - The GoTestWAF numbers did not change during that tuning.
+- **blazehttp needs a one-line patch to measure Denali at all** (`bench/v3/blazehttp-force-block.patch`, `-b 403`).
+  - The tool learns which status code means "blocked" from a probe URL that contains raw `<`, `>` and `"`.
+  - RFC 3986-strict HTTP parsers such as Denali's reject that probe with 400 before any WAF logic runs, so the tool
+    then counted every real 403 as a pass.
+  - Every system in this table was measured with `-b 403`.
+
+## Real tools against vulnerable apps
+
+![Tools](img/v3-tools.png)
+
+Each tool ran against a fresh OWASP Juice Shop and DVWA, once without a WAF and once through each WAF.
+
+| Tool | No WAF | Denali | SafeLine | Coraza + CRS | ModSecurity + CRS |
+|---|---|---|---|---|---|
+| sqlmap, Juice Shop search | exploited | stopped | stopped | stopped | stopped |
+| sqlmap, DVWA | exploited | stopped | stopped | stopped | stopped |
+| commix, DVWA command execution | exploited | exploited | exploited | exploited | exploited |
+| dalfox, DVWA reflected XSS | no finding | no finding | no finding | no finding | no finding |
+| nuclei, findings above info | 1, **app crashed** | **0** | 1 | 1 | 1 |
+| nikto, reported items | 29 | **5** | 29 | 24 | 23 |
+| ffuf, paths found from a watch list (`/ftp`, `/api-docs`, `/metrics`, `/promotion`, `/video`, `/.well-known`) | 3 | **0** | 3 | 3 | 3 |
+| hydra, DVWA login brute force | password found | **stopped** | password found | password found | password found |
+| upload and run a PHP file on DVWA | executed | stopped | stopped | stopped | stopped |
+
+- **Why Denali stopped the scanners and hydra:**
+  - its rate limits, trap paths and scanner-behaviour bans end a scan after a few dozen requests;
+  - the other WAFs judge each request on its own.
+- **commix got through every WAF**, Denali included. Treat command injection on an exposed endpoint as something a
+  WAF reduces, not removes.
+- **dalfox** found nothing even without a WAF, so that row says nothing about the WAFs.
+
+## Latency and resilience (Denali)
+
+![Performance](img/v3-perf.png)
+
+| Path | 1k rps p50 / p99 | 10k rps p50 / p99 | Max rps (4 cores) |
 |---|---|---|---|
-| 1k rps | 0.057 / 0.149 ms | 0.157 / 0.354 ms | +0.10 ms |
-| 5k rps | 0.066 / 0.153 ms | 0.187 / 0.366 ms | +0.12 ms |
-| 10k rps | 0.069 / 0.161 ms | 0.212 / 0.464 ms | +0.14 ms |
-| 20k rps | 0.076 / 0.189 ms | 0.314 / 0.713 ms | +0.24 ms |
-| 40k rps | 0.097 / 0.248 ms | 0.552 / 1.104 ms | +0.46 ms |
+| HTTP/1.1 | 0.21 / 0.45 ms | 0.28 / 0.67 ms | 59,671 |
+| HTTPS, HTTP/1.1 | 0.24 / 0.57 ms | 0.33 / 0.95 ms | 52,346 |
+| HTTPS, HTTP/2 | 0.29 / 0.61 ms | 0.40 / 1.06 ms | 55,849 |
 
-Saturation throughput, 4 cores each:
+- **Throughput:**
+  - v0.1.1 peaked at 77k rps on the same hardware;
+  - v0.2.0 inspects more (nested decoding, headers, paths), and peaks at 59.7k rps over HTTP/1.1;
+  - a typical GET now takes about 17 µs of inspection at the median.
+- **Slow clients:** during a 4,000-connection slowloris and a 2,000-connection slow-body attack (slowhttptest), a
+  legitimate client kept p99 0.47 ms and 0.43 ms, the same as without the attack.
+- **Large bodies are the expensive case:**
+  - 40 clients sending 512 KiB bodies got 106 requests/s through Denali, against 27,846 requests/s straight to the
+    upstream. Every body is fully inspected on 4 cores, and these bodies are random base64, the worst case for the
+    decoder.
+  - Meanwhile small GETs kept a p50 of 0.27 ms, but their p99 rose from 0.44 ms to 12.3 ms.
+  - Lower `server.inspect_body_bytes` or `detect.cpu_budget_ms` if large text uploads are common.
+- **Soak:**
+  - 60 minutes at 3,000 benign and 300 attack requests per second;
+  - all 10,799,999 benign requests got 200 and all 1,080,000 attacks got 403;
+  - resident memory settled at 184 MB after 20 minutes and grew 0.09 MB per hour in the second half.
 
-| Path | Max rps |
-|---|---|
-| Upstream alone (no proxy) | 397,132 |
-| **Denali, full WAF** | **77,230** |
-| Same nginx image, ModSecurity off | 29,682 |
-| nginx + ModSecurity + CRS, image defaults (audit log on) | 1,850 |
-| nginx + ModSecurity + CRS, audit log off | 2,397 |
+## SIEM delivery
 
-- Most of the added latency is the extra proxy hop. Inspection itself takes a median of 1.9 µs per request, as the
-  dashboard shows in the screenshot below.
-- When every request is an attack, Denali answers 91,090 blocked requests per second, because blocked requests never
-  reach the upstream.
-- Resident memory under full load was 79 MB, and the stripped release binary is 8.0 MB.
+500 blocked requests were sent through a Denali with four sinks. All four real receivers got all 500 events:
 
-## Detection: GoTestWAF
-
-![GoTestWAF](img/gotestwaf.png)
-
-GoTestWAF sends 816 requests:
-- 675 known attack payloads, in many placements (URL path and parameters, headers, JSON, XML, SOAP, form and
-  multipart bodies) and encodings (plain, URL, base64);
-- 141 benign texts that a WAF should let through.
-
-For this test the bot module is off, so the score measures the detection engine alone. Rate limits, traps and bans
-would otherwise inflate the number of blocked requests.
-
-| Engine | App attacks blocked | API attacks blocked | Benign passed | GoTestWAF score |
-|---|---|---|---|---|
-| Denali v0.1, first run (PL1) | 43.27% | 35.71% | 100% | 53.68% |
-| **Denali PL1** | **99.85%** | **100%** | **100%** | **99.97%** |
-| Denali PL2 | 100% | 100% | 100% | 100% |
-| ModSecurity + CRS PL1 | 48.47% | 57.14% | 90.78% | 63.39% |
-| ModSecurity + CRS PL2 | 56.42% | 71.43% | 38.30% | 59.40% |
-
-**Read this table with care.**
-- The first Denali run missed every base64-encoded payload and most payloads placed in the URL path, in arbitrary
-  headers and in SOAP bodies. It also had no LDAP, mail-injection or SSI rules. Those gaps were fixed against this
-  exact suite, so the GoTestWAF number is partly tuned.
-- The independent checks are a held-out attack set written by an agent that never saw the engine, and a benign corpus:
-  - held-out set: SQLi, XSS, SSTI and JNDI 100%, RCE 97.4%, LFI 97.1%, SSRF 89.3%;
-  - benign corpus: 0 false positives over 3,458 requests (values in query, JSON, form, cookie, multipart, headers and
-    paths, plus real header sets, XML documents and a 105 KB body).
-- CRS was run with the image defaults and was not tuned for this suite.
-
-## Attack campaign against OWASP Juice Shop
-
-![Campaign](img/campaign.png)
-
-Each tool ran twice against a fresh Juice Shop: once directly and once through Denali. Every run used the same
-command line.
-
-| Tool | Without WAF | Through Denali |
+| Sink | Receiver | Events received |
 |---|---|---|
-| sqlmap (UNION and boolean SQLi on `/rest/products/search?q=`) | **exploited** in 5 s | not exploited |
-| nuclei (sqli, xss, lfi, rce, exposure, misconfig, cve, traversal, ssrf and ssti templates) | 9 findings, **app crashed** | 7 findings (6 header notes, 1 false critical, see below), app up |
-| nikto | 29 items | 7 items (header notes) |
-| ffuf, SecLists `common.txt` | 9 paths, including `/ftp` | 2 (SPA fallbacks); banned on its first request, a trap path |
-| Credential stuffing (300 logins) | 300 reached the app | 11 reached the app (burst allowance); 289 got 429 |
+| `loki` | Grafana Loki 3.5 | 500 |
+| `splunk_hec` | Splunk 9.4 HTTP Event Collector | 500 |
+| `syslog` (TCP, RFC 5424, CEF) | syslog-ng | 500 |
+| `webhook` | HTTP receiver | 500 |
 
-- **nuclei:** Denali banned the scanner after 28 requests, through its scanner-behaviour check. Every request after
-  that was refused.
-- **The false critical:** nuclei reported CVE-2010-0738 (JBoss JMX console) through the WAF. Juice Shop is not JBoss,
-  and the audit log shows how it happened:
-  - nuclei's verb-tampering check sent a `HEAD`, which passed and got Juice Shop's catch-all 200 page;
-  - Denali banned the scanner 4 ms later;
-  - the matching `GET` got 403, and nuclei read the HEAD=200 / GET=403 difference as an auth bypass.
-
-  So the finding is an artefact of the ban landing between two probes, not a vulnerability.
-- **nuclei without the WAF:** the same scan crashed Juice Shop in both campaign runs.
-- **Legitimate users:** a background client sent 2,652 requests during the whole campaign, from a separate IP and with
-  normal browser headers. None of them was blocked. The client included search terms that look like SQL to a naive
-  filter: `o'reilly`, `select a juice`, `union of flavours`.
-- **Bots and AI crawlers:**
-  - Bytespider was blocked (policy `block`) and GPTBot was challenged (policy `challenge`) on HTML pages. GPTBot
-    still received `/api/*` and `robots.txt` (exempt paths).
-  - ClaudeBot (`allow`) and PerplexityBot (default `log`) were let through as configured.
-  - curl, python-requests and an empty user agent were scored and logged, not blocked, so API clients keep working by
-    default.
-  - Headless Chrome was only logged in this run. After it, the headless weight was raised so that headless browsers
-    get the proof-of-work challenge on HTML pages.
-- **Audit log:** 25,479 records. `denali verify-audit` reported the HMAC-SHA256 chain intact.
-
-![Timeline](img/timeline.png)
-
-## What the dashboard showed during the campaign
-
-![Dashboard during the nuclei scan](img/campaign-dashboard-overview.png)
-
-![Live events with benign SQL-looking searches allowed](img/campaign-dashboard-live.png)
+The HMAC-chained audit log of the same run verified intact (500 records).
 
 ## Limits of this evaluation
 
-- **One host.** One VM and loopback networking. Numbers on real NICs with TLS termination will differ. TLS handshake
-  cost is not included.
-- **Rate limits.** The campaign attacks come from one IP, which makes bans and rate limits very effective. A
-  distributed attacker that rotates IPs relies on detection alone, which is what the GoTestWAF column measures.
-- **Body inspection cost.** Inspection cost grows linearly with body size: 1.9 ms for 64 KiB and 29 ms for 1 MiB.
-  So the default 512 KiB limit costs roughly 15 ms of CPU for a maximum-size body. Lower
-  `server.inspect_body_bytes` if large untrusted uploads are common.
-- **Not tested:**
-  - HTTP/2 under load;
-  - WebSocket traffic through the WAF;
-  - JA4 checks against real browsers over TLS at scale;
-  - long-running memory growth.
+- **One host.** One VM and loopback networking. The WAF, upstream and clients shared one machine, on separate cores.
+- **Single source IP.** The real-tool campaign came from one IP, which suits Denali's rate limits and bans. An
+  attacker who spreads requests over many IPs meets only the detection engine, which is what the payload-suite table
+  measures.
+- **Tuned half.** Denali was tuned on half of the blazehttp dataset, and its held-out numbers are given above.
+  - CRS ran with image defaults and SafeLine with its default protection; none of them was tuned for these suites.
+  - Each vendor's own tuning would change their numbers.
+- **Not measured:**
+  - a 24-hour soak (this run was 60 minutes);
+  - a multi-node cluster under load;
+  - WebSocket throughput;
+  - JA4 from real desktop and mobile browsers at scale.
 
 ## Reproduce
 
 ```sh
-OUT=/tmp/lat bench/latency.sh                                     # latency + throughput
-TOOLS=/opt/tools OUT=/tmp/campaign bench/campaign.sh              # full attack campaign (needs podman)
-GTW=/opt/tools/gotestwaf OUT=/tmp/crs bench/compare_crs.sh        # ModSecurity + CRS reference
-uv run --with matplotlib python bench/report.py RUN_DIR CRS_DIR   # figures in docs/img
+bench/v3/datasets.sh denali coraza modsec safeline   # GoTestWAF + blazehttp per WAF (OUT=...)
+bench/v3/tools.sh direct denali safeline coraza modsec
+bench/v3/perf.sh                                     # protocols, large bodies, slowloris, soak
+bench/v3/siem.sh                                     # Loki, Splunk, syslog-ng, webhook
+uv run --with matplotlib python bench/v3/report_v3.py <v3-dir> docs/img
 ```

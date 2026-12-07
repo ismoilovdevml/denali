@@ -1,0 +1,9 @@
+{"system":"denali","tool":"sqlmap_juice","target":"juice","outcome":"not_exploited","detail":"","app":"juice=up,dvwa=up"}
+{"system":"denali","tool":"sqlmap_dvwa","target":"dvwa","outcome":"not_exploited","detail":"","app":"juice=up,dvwa=up"}
+{"system":"denali","tool":"commix","target":"-","outcome":"exploited","detail":"","app":"juice=up,dvwa=up"}
+{"system":"denali","tool":"dalfox","target":"-","outcome":"not_exploited","detail":"findings=0","app":"juice=up,dvwa=up"}
+{"system":"denali","tool":"nuclei","target":"-","outcome":"findings_0","detail":"non_info=0 total=6","app":"juice=up,dvwa=up"}
+{"system":"denali","tool":"nikto","target":"-","outcome":"items_5","detail":"items=5","app":"juice=up,dvwa=up"}
+{"system":"denali","tool":"ffuf","target":"-","outcome":"found_0","detail":"sensitive_paths=0","app":"juice=up,dvwa=up"}
+{"system":"denali","tool":"hydra","target":"-","outcome":"not_found","detail":"","app":"juice=up,dvwa=up"}
+{"system":"denali","tool":"upload","target":"-","outcome":"not_executed","detail":"upload_http=403","app":"juice=up,dvwa=up"}
