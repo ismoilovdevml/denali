@@ -1,0 +1,209 @@
+# Denali Helm chart values. Full guide: docs/book/src/kubernetes.md
+
+# Deployment (default) or DaemonSet.
+kind: Deployment
+# Pods for a Deployment (ignored by a DaemonSet and when autoscaling is enabled).
+replicaCount: 1
+
+image:
+  repository: ghcr.io/ismoilovdevml/denali
+  # Default: the chart appVersion.
+  tag: ""
+  # Pin by digest (sha256:...); takes precedence over tag.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+# Where Denali forwards allowed traffic, e.g. "http://my-app.my-ns.svc.cluster.local:8080".
+# Required unless config.route ([[route]] entries) is set or existingConfigSecret is used.
+upstream: ""
+
+# Denali settings, rendered into denali.toml. Keys are the TOML sections and keys of the
+# configuration reference (docs/book/src/configuration.md). The chart sets the listeners, file
+# paths, the token files and [cluster]; everything else is yours. Examples:
+#   config:
+#     server: { trusted_proxies: ["10.244.0.0/16"] }
+#     waf: { mode: block }
+#     detect: { paranoia: 2 }
+#     bot: { ai_default_action: challenge, ai_crawlers: { GPTBot: block } }
+#     route: [ { hosts: ["api.example.com"], upstream: "http://api.api.svc:8080" } ]
+#     rule: [ { id: admin-internal, action: block, paths: ["/admin*"], not_ips: ["10.0.0.0/8"] } ]
+config:
+  server:
+    # CIDRs whose X-Forwarded-For / X-Real-IP is trusted. Put the pod CIDR of your ingress
+    # controller or the node CIDR of your load balancer here, or every client looks like one IP.
+    trusted_proxies: []
+  waf:
+    # Start in monitor mode, review the console, then switch to block.
+    mode: monitor
+  audit:
+    # Also print events to stdout for the cluster log pipeline.
+    stdout_json: true
+
+# Use your own Secret (key "denali.toml") as the whole config; the chart renders none.
+existingConfigSecret: ""
+
+# HMAC secret for challenge pass cookies. Required when more than one pod serves traffic
+# (replicaCount > 1, DaemonSet, autoscaling or cluster): every pod must accept the passes the others
+# issue. Generate with: openssl rand -hex 32. When set, denali.toml is stored in a Secret instead of a
+# ConfigMap, because it then contains this value.
+challengeSecret: ""
+
+secrets:
+  # Existing Secret with keys admin.token, audit.key and (with cluster.enabled) cluster.token.
+  existingSecret: ""
+  # Values for a chart-managed Secret. Empty = generated once and kept across upgrades.
+  adminToken: ""
+  auditKey: ""
+  clusterToken: ""
+
+cluster:
+  # Replicate bans and console changes between pods (peers found through a headless Service).
+  enabled: false
+  # "none": each pod enforces the full rate limit (right for sticky / IP-hash balancing).
+  # "divide": each pod enforces limit / live pods (right for round-robin balancing, the
+  # Kubernetes Service default).
+  rateScale: divide
+  port: 9444
+  syncIntervalSecs: 5
+  peerTimeoutSecs: 15
+  tls:
+    # kubernetes.io/tls Secret with tls.crt, tls.key and ca.crt (e.g. from cert-manager) whose
+    # certificate is valid for serverName. Empty = cluster traffic is plain HTTP inside the
+    # cluster, authenticated by the cluster token.
+    secretName: ""
+    # Name checked in peer certificates. Default: <fullname>-cluster.
+    serverName: ""
+    # Mutual TLS: peers must present a certificate signed by ca.crt.
+    requireClientCert: true
+
+# Kubernetes cluster DNS domain (for the peers' headless Service name).
+clusterDomain: cluster.local
+
+service:
+  type: ClusterIP
+  port: 80
+  # Set to Local with type LoadBalancer/NodePort to keep the client source IP.
+  externalTrafficPolicy: ""
+  annotations: {}
+  labels: {}
+
+# Separate ClusterIP Service for the console, API and /metrics (never expose it publicly).
+adminService:
+  port: 9090
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: app.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+  #  - secretName: app-example-com-tls
+  #    hosts: [app.example.com]
+
+# Gateway API HTTPRoute (gateway.networking.k8s.io/v1) to the Denali Service.
+httpRoute:
+  enabled: false
+  annotations: {}
+  parentRefs:
+    - name: gateway
+      namespace: gateway-system
+  hostnames: []
+  matches:
+    - path:
+        type: PathPrefix
+        value: /
+
+pdb:
+  enabled: true
+  # One of maxUnavailable / minAvailable.
+  maxUnavailable: 1
+  minAvailable: ""
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: ""
+
+serviceMonitor:
+  enabled: false
+  interval: 30s
+  scrapeTimeout: 10s
+  labels: {}
+
+# Audit log, console state and cluster state live in /var/lib/denali.
+# Persistence needs a single-pod Deployment; with several pods use emptyDir plus
+# audit.stdout_json or SIEM sinks to keep the events.
+persistence:
+  enabled: false
+  existingClaim: ""
+  storageClass: ""
+  accessModes: [ReadWriteOnce]
+  size: 2Gi
+# emptyDir size limit when persistence is off.
+dataSizeLimit: 2Gi
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+automountServiceAccountToken: false
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "2"
+    memory: 512Mi
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  privileged: false
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  capabilities:
+    drop: [ALL]
+
+probes:
+  readiness:
+    initialDelaySeconds: 2
+    periodSeconds: 5
+    timeoutSeconds: 2
+    failureThreshold: 3
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 10
+    timeoutSeconds: 3
+    failureThreshold: 6
+
+terminationGracePeriodSeconds: 30
+priorityClassName: ""
+podAnnotations: {}
+podLabels: {}
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []
+extraEnv: []
+extraVolumes: []
+extraVolumeMounts: []

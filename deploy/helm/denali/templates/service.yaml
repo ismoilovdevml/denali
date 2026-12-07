@@ -1,0 +1,68 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "denali.fullname" . }}
+  labels:
+    {{- include "denali.labels" . | nindent 4 }}
+    {{- with .Values.service.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with .Values.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ .Values.service.type }}
+  {{- with .Values.service.externalTrafficPolicy }}
+  externalTrafficPolicy: {{ . }}
+  {{- end }}
+  selector:
+    {{- include "denali.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "denali.fullname" . }}-admin
+  labels:
+    {{- include "denali.labels" . | nindent 4 }}
+    app.kubernetes.io/component: admin
+  {{- with .Values.adminService.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "denali.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: admin
+      port: {{ .Values.adminService.port }}
+      targetPort: admin
+      protocol: TCP
+{{- if .Values.cluster.enabled }}
+---
+# Headless Service: every node resolves it to all pod IPs and uses them as cluster peers.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "denali.headlessName" . }}
+  labels:
+    {{- include "denali.labels" . | nindent 4 }}
+    app.kubernetes.io/component: cluster
+spec:
+  clusterIP: None
+  # Pods that are starting must find each other before they are Ready.
+  publishNotReadyAddresses: true
+  selector:
+    {{- include "denali.selectorLabels" . | nindent 4 }}
+  ports:
+    - name: cluster
+      port: {{ .Values.cluster.port }}
+      targetPort: cluster
+      protocol: TCP
+{{- end }}

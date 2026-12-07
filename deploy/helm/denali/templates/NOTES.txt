@@ -1,0 +1,19 @@
+Denali {{ .Chart.AppVersion }} is deployed as {{ include "denali.fullname" . }} ({{ .Values.kind }}).
+
+Traffic: Service {{ include "denali.fullname" . }}:{{ .Values.service.port }} -> Denali -> {{ .Values.upstream | default "config.route / config.server.upstream" }}
+WAF mode: {{ dig "waf" "mode" "block" .Values.config }}{{ if eq (dig "waf" "mode" "block" .Values.config) "monitor" }} (logs only; set config.waf.mode=block when the console shows no false positives){{ end }}
+
+Console (keep it private):
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "denali.fullname" . }}-admin {{ .Values.adminService.port }}:{{ .Values.adminService.port }}
+  open http://127.0.0.1:{{ .Values.adminService.port }}/
+  token: kubectl -n {{ .Release.Namespace }} get secret {{ include "denali.secretName" . }} -o jsonpath='{.data.admin\.token}' | base64 -d
+{{- if .Values.cluster.enabled }}
+
+Cluster: peers via {{ include "denali.headlessName" . }} (port {{ .Values.cluster.port }}, {{ if .Values.cluster.tls.secretName }}TLS{{ else }}plain HTTP + token{{ end }}), rate_scale = {{ .Values.cluster.rateScale }}.
+  Status: curl -s -H "Authorization: Bearer $CLUSTER_TOKEN" http://<pod-ip>:{{ .Values.cluster.port }}/cluster/v1/status
+{{- end }}
+{{- if not (dig "server" "trusted_proxies" list .Values.config) }}
+
+WARNING: config.server.trusted_proxies is empty. Behind an ingress controller or a load balancer every
+client then has the proxy's IP: rate limits and bans hit everyone at once. See docs: kubernetes.md.
+{{- end }}

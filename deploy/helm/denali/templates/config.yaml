@@ -1,0 +1,25 @@
+{{- include "denali.validate" . -}}
+{{- if not .Values.existingConfigSecret }}
+{{- if include "denali.configInSecret" . }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ include "denali.fullname" . }}-config
+  labels:
+    {{- include "denali.labels" . | nindent 4 }}
+type: Opaque
+stringData:
+  denali.toml: |
+    {{- include "denali.config" . | nindent 4 }}
+{{- else }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "denali.fullname" . }}-config
+  labels:
+    {{- include "denali.labels" . | nindent 4 }}
+data:
+  denali.toml: |
+    {{- include "denali.config" . | nindent 4 }}
+{{- end }}
+{{- end }}

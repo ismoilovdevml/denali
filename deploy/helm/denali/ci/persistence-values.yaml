@@ -1,0 +1,5 @@
+# Single pod keeping its audit log on a volume.
+upstream: http://app.default.svc.cluster.local:8080
+persistence:
+  enabled: true
+  size: 5Gi

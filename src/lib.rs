@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod audit;
 pub mod bot;
+pub mod cluster;
 pub mod config;
 pub mod core;
 pub mod detect;

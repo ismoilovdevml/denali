@@ -1,0 +1,65 @@
+# Three replicated pods with mutual TLS, autoscaling, ingress, Gateway API and Prometheus.
+upstream: http://app.default.svc.cluster.local:8080
+replicaCount: 3
+challengeSecret: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+cluster:
+  enabled: true
+  rateScale: divide
+  tls:
+    secretName: denali-cluster-tls
+autoscaling:
+  enabled: true
+  minReplicas: 3
+  maxReplicas: 6
+pdb:
+  minAvailable: 2
+serviceMonitor:
+  enabled: true
+ingress:
+  enabled: true
+  className: nginx
+  hosts:
+    - host: app.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: app-example-com-tls
+      hosts: [app.example.com]
+httpRoute:
+  enabled: true
+  hostnames: [app.example.com]
+config:
+  server:
+    trusted_proxies: ["10.244.0.0/16"]
+    max_body_bytes: 16777216
+    upstream_timeout_secs: 30
+  waf:
+    mode: block
+    block_threshold: 5
+  detect:
+    paranoia: 2
+    disabled_rules: ["ssrf-002"]
+  bot:
+    rate_rps: 20
+    rate_burst: 100.5
+    ai_default_action: challenge
+    ai_crawlers:
+      GPTBot: block
+    path_limits:
+      - path: /login*
+        rps: 0.2
+        burst: 10
+        methods: [POST]
+  audit:
+    stdout_json: true
+  route:
+    - hosts: ["api.example.com"]
+      upstream: http://api.default.svc.cluster.local:8080
+  rule:
+    - id: admin-internal-only
+      action: block
+      paths: ["/admin*"]
+      not_ips: ["10.0.0.0/8"]
+      headers:
+        x-debug: ".+"

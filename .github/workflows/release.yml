@@ -210,6 +210,35 @@ jobs:
           severity: HIGH,CRITICAL
           exit-code: "1"
 
+  chart:
+    name: Helm chart (lint, kubeconform, push to GHCR)
+    needs: [test, manifest]
+    runs-on: ubuntu-latest
+    permissions: { contents: read, packages: write }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+        with: { version: v3.19.0 }
+      - name: Install kubeconform
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.8.0/kubeconform-linux-amd64.tar.gz \
+            | tar -xz -C "$HOME/.local/bin" kubeconform
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Lint and validate (every values file in deploy/helm/denali/ci)
+        run: sh deploy/helm/check.sh
+      - name: Package (chart version = app version = tag) and push as OCI
+        env: { GH_TOKEN: "${{ secrets.GITHUB_TOKEN }}" }
+        run: |
+          set -eu
+          v=${GITHUB_REF_NAME#v}
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          helm package deploy/helm/denali --version "$v" --app-version "$v" -d out
+          echo "$GH_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
+          helm push "out/denali-$v.tgz" "oci://ghcr.io/$owner/charts"
+          echo "pushed oci://ghcr.io/$owner/charts/denali:$v"
+
   release:
     name: GitHub Release
     needs: [manifest]

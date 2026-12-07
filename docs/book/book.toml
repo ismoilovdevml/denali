@@ -1,0 +1,19 @@
+[book]
+title = "Denali documentation"
+description = "Operator documentation for Denali, a self-hosted web application firewall"
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/ismoilovdevml/denali"
+edit-url-template = "https://github.com/ismoilovdevml/denali/edit/main/docs/book/{path}"
+site-url = "/denali/"
+default-theme = "light"
+preferred-dark-theme = "navy"
+
+[output.html.search]
+enable = true
