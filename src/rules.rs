@@ -248,7 +248,7 @@ impl Rule {
                 .next()
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if !self.hosts.iter().any(|h| *h == host) {
+            if !self.hosts.contains(&host) {
                 return false;
             }
         }
