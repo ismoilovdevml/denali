@@ -34,7 +34,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with: { tool: cargo-audit }
       - run: cargo audit
-      - uses: aquasecurity/trivy-action@0.28.0
+      - uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -51,8 +51,6 @@ jobs:
         include:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-musl, zig: true }
           - { os: ubuntu-latest, target: aarch64-unknown-linux-musl, zig: true }
-          - { os: macos-latest, target: aarch64-apple-darwin }
-          - { os: macos-latest, target: x86_64-apple-darwin }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -199,7 +197,7 @@ jobs:
         run: |
           cosign sign --yes $IMAGE@$(cat digest.txt)
           echo "DIGEST=$(cat digest.txt)" >> "$GITHUB_ENV"
-      - uses: aquasecurity/trivy-action@0.28.0
+      - uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: ${{ env.IMAGE }}@${{ env.DIGEST }}
           severity: HIGH,CRITICAL

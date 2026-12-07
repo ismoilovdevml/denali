@@ -69,8 +69,6 @@ os=$(uname -s); arch=$(uname -m)
 case "$os/$arch" in
   Linux/x86_64|Linux/amd64) TARGET=x86_64-unknown-linux-musl ;;
   Linux/aarch64|Linux/arm64) TARGET=aarch64-unknown-linux-musl ;;
-  Darwin/arm64) TARGET=aarch64-apple-darwin ;;
-  Darwin/x86_64) TARGET=x86_64-apple-darwin ;;
   *) die "no prebuilt binary for $os/$arch; build from source: cargo install --git https://github.com/$REPO" ;;
 esac
 
