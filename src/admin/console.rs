@@ -575,6 +575,63 @@ pub async fn create_rule(st: &Arc<AppState>, req: Request<Incoming>, actor: &str
     }
 }
 
+/// `PUT /api/rules/{id}`: replace a console rule in place (same id, same position).
+pub async fn update_rule(
+    st: &Arc<AppState>,
+    id: &str,
+    req: Request<Incoming>,
+    actor: &str,
+) -> Resp {
+    let b: RuleBody = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    if !st.overrides.lock().rules.iter().any(|r| r.id == id) {
+        return err(
+            StatusCode::NOT_FOUND,
+            "only rules created in the console can be edited here; edit denali.toml for the others",
+        );
+    }
+    let mut rule = b.rule;
+    if rule.id.trim().is_empty() {
+        rule.id = id.to_string();
+    }
+    if rule.id.trim() != id {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "the rule id cannot change; duplicate the rule to make one with a new id",
+        );
+    }
+    let r = match clean_rule(rule) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+    };
+    let before = st
+        .overrides
+        .lock()
+        .rules
+        .iter()
+        .find(|x| x.id == id)
+        .map(rule_toml)
+        .unwrap_or_default();
+    let detail = json!({ "id": r.id, "before": before, "toml": rule_toml(&r) });
+    let mut found = false;
+    let res = st.update_overrides(|o| {
+        if let Some(slot) = o.rules.iter_mut().find(|x| x.id == r.id) {
+            *slot = r;
+            found = true;
+        }
+    });
+    match res {
+        Ok(()) if found => {
+            st.audit.record_admin(actor, "rule_update", detail).await;
+            json_ok(&rules(st))
+        }
+        Ok(()) => err(StatusCode::NOT_FOUND, "the rule was deleted meanwhile"),
+        Err(e) => err(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
 pub async fn delete_rule(st: &Arc<AppState>, id: &str, actor: &str) -> Resp {
     if !st.overrides.lock().rules.iter().any(|r| r.id == id) {
         return err(

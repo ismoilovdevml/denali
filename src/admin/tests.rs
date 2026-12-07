@@ -1103,3 +1103,271 @@ async fn geo_and_system_report_real_state() {
         168
     );
 }
+
+async fn session(c: &C, base: &str) -> (String, String) {
+    let r = call(
+        c,
+        "POST",
+        &format!("{base}/login"),
+        &[("content-type", "application/x-www-form-urlencoded")],
+        Some(&format!("token={TOKEN}")),
+    )
+    .await;
+    let cookie = r.headers["set-cookie"]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    (cookie, r.json()["csrf"].as_str().unwrap().to_string())
+}
+
+/// Editing a console rule keeps its id and its position; CSRF is required; file rules and unknown
+/// ids are refused; an invalid edit changes nothing.
+#[tokio::test]
+async fn put_rule_edits_in_place() {
+    let (state, base, c) = start(Some(TOKEN), |cfg| {
+        cfg.rules.push(crate::rules::RuleConfig {
+            id: "from-file".into(),
+            action: Some(Action::Log),
+            paths: vec!["/f".into()],
+            ..Default::default()
+        });
+    })
+    .await;
+    let (cookie, csrf) = session(&c, &base).await;
+    let jh = ("content-type", "application/json");
+    let h = [
+        ("cookie", cookie.as_str()),
+        jh,
+        ("x-denali-csrf", csrf.as_str()),
+    ];
+    for id in ["r1", "r2", "r3"] {
+        let body = format!(r#"{{"rule":{{"id":"{id}","action":"block","paths":["/{id}*"]}}}}"#);
+        let r = call(&c, "POST", &format!("{base}/api/rules"), &h, Some(&body)).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let edit = r#"{"rule":{"id":"r2","description":"edited","action":"challenge","path_regex":"^/admin","countries":["de"]}}"#;
+    // CSRF is enforced for the cookie session.
+    let r = call(
+        &c,
+        "PUT",
+        &format!("{base}/api/rules/r2"),
+        &[("cookie", cookie.as_str()), jh],
+        Some(edit),
+    )
+    .await;
+    assert_eq!(r.status, 403);
+    let r = call(&c, "PUT", &format!("{base}/api/rules/r2"), &h, Some(edit)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let custom = r.json()["custom"].as_array().unwrap().clone();
+    let ids: Vec<&str> = custom.iter().map(|x| x["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["from-file", "r1", "r2", "r3"], "position kept");
+    let r2 = &custom[2];
+    assert_eq!(r2["priority"], 3);
+    assert_eq!(r2["source"], "console");
+    assert_eq!(r2["rule"]["action"], "challenge");
+    assert_eq!(r2["rule"]["description"], "edited");
+    assert_eq!(r2["rule"]["countries"], serde_json::json!(["DE"]));
+    assert!(
+        r2["rule"]["paths"].as_array().is_none_or(|a| a.is_empty()),
+        "old conditions replaced"
+    );
+    {
+        let ov = state.overrides.lock();
+        let ids: Vec<&str> = ov.rules.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["r1", "r2", "r3"]);
+        assert_eq!(ov.rules[1].action, Some(Action::Challenge));
+    }
+    // The running rule set uses the new version.
+    let geo = crate::geo::GeoInfo {
+        country: Some("DE".into()),
+        ..Default::default()
+    };
+    let hdrs = http::HeaderMap::new();
+    let uri: http::Uri = "/admin/x".parse().unwrap();
+    let view = crate::core::ReqView {
+        client_ip: "192.0.2.1".parse().unwrap(),
+        method: &http::Method::GET,
+        uri: &uri,
+        path: "/admin/x",
+        query: "",
+        headers: &hdrs,
+        body: &[],
+        body_truncated: false,
+        tls: None,
+    };
+    let o = state.rules.load().evaluate(&view, "/admin/x", &geo);
+    assert_eq!(o.action, Some(Action::Challenge));
+    // The body id may be left out; a different one is refused.
+    let r = call(
+        &c,
+        "PUT",
+        &format!("{base}/api/rules/r3"),
+        &h,
+        Some(r#"{"rule":{"action":"log","paths":["/z"]}}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = call(
+        &c,
+        "PUT",
+        &format!("{base}/api/rules/r3"),
+        &h,
+        Some(r#"{"rule":{"id":"other","action":"log","paths":["/z"]}}"#),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    // Invalid edit: nothing changes.
+    let r = call(
+        &c,
+        "PUT",
+        &format!("{base}/api/rules/r1"),
+        &h,
+        Some(r#"{"rule":{"action":"block","path_regex":"("}}"#),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    assert_eq!(state.overrides.lock().rules[0].paths, ["/r1*"]);
+    // Unknown id and file rules.
+    for id in ["nope", "from-file"] {
+        let r = call(
+            &c,
+            "PUT",
+            &format!("{base}/api/rules/{id}"),
+            &h,
+            Some(r#"{"rule":{"action":"log","paths":["/z"]}}"#),
+        )
+        .await;
+        assert_eq!(r.status, 404, "{id}: {}", r.body);
+    }
+    // The edit is in the admin log.
+    let a = state.audit.admin_actions();
+    assert!(
+        a.iter()
+            .any(|x| x["action"] == "rule_update" && x["detail"]["id"] == "r2")
+    );
+}
+
+#[tokio::test]
+async fn report_downloads_in_every_format() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    for i in 0..30 {
+        let mut e = sample_event(if i % 2 == 0 {
+            Action::Block
+        } else {
+            Action::Log
+        });
+        e.score = i;
+        state.audit.record(e);
+    }
+    state.audit.count_low_signal();
+    let (k, v) = bearer();
+    let h = [(k, v.as_str())];
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/report?format=json&period=24h&events=10"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["events"].as_array().unwrap().len(), 10);
+    assert_eq!(j["events"][0]["action"], "block");
+    assert_eq!(j["events"][0]["score"], 28);
+    assert_eq!(j["events_scanned"], 30);
+    assert_eq!(j["kpis"][0][1], "30");
+    assert_eq!(j["kpis"][1][1], "15");
+    assert_eq!(j["kpis"][5][1], "1");
+    assert_eq!(j["attacks"][0][0], "xss");
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/report?format=xlsx&period=7d"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(
+        r.headers["content-type"],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    );
+    assert!(
+        r.headers["content-disposition"]
+            .to_str()
+            .unwrap()
+            .contains("denali-report-7d-")
+    );
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/report?format=pdf&period=30d"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert_eq!(r.headers["content-type"], "application/pdf");
+    assert!(r.body.starts_with("%PDF-1.4"));
+    for bad in ["format=doc", "period=2d", "source=audit"] {
+        let r = call(&c, "GET", &format!("{base}/api/report?{bad}"), &h, None).await;
+        assert_eq!(r.status, 400, "{bad}");
+    }
+    assert_eq!(
+        call(&c, "GET", &format!("{base}/api/report"), &[], None)
+            .await
+            .status,
+        401
+    );
+}
+
+#[tokio::test]
+async fn audit_info_shows_redaction_sinks_and_persistence() {
+    let (state, base, c) = start(Some(TOKEN), |cfg| {
+        cfg.audit.redact_params = vec!["tenant".into()];
+        cfg.audit.sinks = vec![crate::audit::sink::SinkConfig {
+            kind: crate::audit::sink::SinkKind::Webhook,
+            name: Some("siem".into()),
+            url: Some("http://127.0.0.1:9/x?secret=1".into()),
+            hmac_secret: Some("s3cret-hmac".into()),
+            ..Default::default()
+        }];
+    })
+    .await;
+    let mut e = sample_event(Action::Block);
+    e.query = "tenant=acme&q=1".into();
+    state.audit.record(e);
+    let (k, v) = bearer();
+    let r = call(&c, "GET", &format!("{base}/api/audit"), &[(k, &v)], None).await;
+    let a = &r.json()["audit"];
+    assert_eq!(a["redaction"]["enabled"], true);
+    assert_eq!(a["redaction"]["events_redacted"], 1);
+    assert!(
+        a["redaction"]["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p == "tenant")
+    );
+    assert_eq!(a["sinks"][0]["name"], "siem");
+    assert_eq!(a["sinks"][0]["target"], "http://127.0.0.1:9/x");
+    assert_eq!(a["stats_persistence"]["enabled"], false);
+    let r = call(&c, "GET", &format!("{base}/api/sinks"), &[(k, &v)], None).await;
+    assert_eq!(r.json()[0]["type"], "webhook");
+    let r = call(&c, "GET", &format!("{base}/metrics"), &[(k, &v)], None).await;
+    crate::audit::tests::check_prometheus(&r.body);
+    assert!(r.body.contains(
+        "denali_audit_sink_records_total{sink=\"siem\",type=\"webhook\",result=\"sent\"}"
+    ));
+    assert!(r.body.contains("denali_audit_redacted_total 1"));
+    assert!(r.body.contains("denali_low_signal_allowed_total 0"));
+    // The sink secret never shows in the running config.
+    let r = call(&c, "GET", &format!("{base}/api/config"), &[(k, &v)], None).await;
+    assert!(!r.body.contains("s3cret-hmac"), "{}", r.body);
+    let ev = state.audit.recent(&Default::default());
+    assert_eq!(ev[0].query, "tenant=[REDACTED]&q=1");
+}

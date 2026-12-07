@@ -29,6 +29,7 @@ mimalloc = "0.1.52"
 parking_lot = "0.13.0"
 rand = "0.10.4"
 regex = "1.13.2"
+rust_xlsxwriter = "0.96.0"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -39,8 +40,13 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+webpki-roots = "1.0.12"
 
 [profile.release]
 lto = "fat"
 codegen-units = 1
 strip = true
+
+[dev-dependencies]
+rcgen = "0.14.7"
+zip = { version = "7.3.0", default-features = false, features = ["deflate"] }

@@ -462,3 +462,10 @@ html[data-theme=sunrise] { background: #1B1D45; } html[data-theme=ocean] { backg
 html[data-theme=cosmos] { background: #05030F; } html[data-theme=hills] { background: #2F6FB8; } html[data-theme=cyber] { background: #010409; }
 .lat-bars { gap: 3px; }
 .lat-bars > div:nth-child(even) span { visibility: hidden; }
+
+/* Range buttons the data does not cover yet (30 days). */
+.seg button:disabled, .seg button.na { opacity: .42; cursor: not-allowed; box-shadow: none; text-decoration: line-through; text-decoration-thickness: 1px; }
+.notice { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 12px; font-size: 13px; background: color-mix(in srgb, var(--pri) 10%, transparent); color: var(--ink2); }
+.notice b { color: var(--ink); }
+.redacted-note { font-size: 12px; color: var(--muted); }
+.sink-err { color: var(--c-block); overflow-wrap: anywhere; }

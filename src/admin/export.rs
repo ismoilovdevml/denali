@@ -79,6 +79,7 @@ pub fn export(st: &Arc<AppState>, query: &str) -> Resp {
         filter,
         from_ms: get("from_ms").parse().unwrap_or(0),
         to_ms: get("to_ms").parse().unwrap_or(0),
+        redactor: Some(st.audit.redactor().clone()),
     };
     let limit = get("limit")
         .parse::<usize>()

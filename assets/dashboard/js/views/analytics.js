@@ -1,5 +1,5 @@
 // Analytics: trend per metric, attack categories, week heatmap, status codes, latency, targeted paths.
-import { h, mount, fmtInt, fmtNum, fmtPct, fmtUs, fmtMs, fmtAgo, catLabel, radioGroup, userBusy } from '../lib.js';
+import { h, mount, fmtInt, fmtNum, fmtPct, fmtUs, fmtMs, fmtAgo, catLabel, radioGroup, userBusy, applyCoverage } from '../lib.js';
 import { areaChart, donut, downsample, CAT_COLORS } from '../charts.js';
 
 const METRICS = [['requests', 'Requests'], ['blocked', 'Blocked'], ['challenged', 'Challenged'], ['logged', 'Logged']];
@@ -7,7 +7,9 @@ let metric = 'requests', range = '24h', compare = false;
 const sum = (a) => a.reduce((x, y) => x + y, 0);
 
 export function render(root, ctx) {
-  ctx.setHeader('Analytics', 'Trends since this process started. Counters are kept in memory: a restart starts them again.');
+  const persisted = () => ctx.stats && ctx.stats.audit && ctx.stats.audit.stats_persistence && ctx.stats.audit.stats_persistence.enabled;
+  const headerSub = () => (persisted() ? 'Trends since the statistics start. They are saved every minute and survive restarts.' : 'Trends since this process started. Counters are kept in memory: a restart starts them again.');
+  ctx.setHeader('Analytics', headerSub());
   const chart = h('div', { class: 'chart-box' });
   const totals = h('div', { class: 'row wrap gap16' });
   const cmpWrap = h('label', { class: 'row small', style: { color: '#fff', 'font-weight': '700' } });
@@ -20,7 +22,8 @@ export function render(root, ctx) {
   let selCell = null;
 
   const metricSeg = radioGroup(METRICS, metric, (v) => { metric = v; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Metric' });
-  const rangeSeg = radioGroup([['24h', '24 h'], ['7d', '7 days']], range, (v) => { range = v; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Range' });
+  const RANGE = { '24h': ['1m', 10, 'last 24 h'], '7d': ['1h', 1, 'last 7 days'], '30d': ['1d', 1, 'last 30 days'] };
+  const rangeSeg = radioGroup([['24h', '24 h'], ['7d', '7 days'], ['30d', '30 days']], range, (v) => { range = v; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Range' });
   const cmp = h('input', { type: 'checkbox', checked: compare });
   cmp.addEventListener('change', () => { compare = cmp.checked; update(ctx.stats); });
   cmpWrap.append(cmp, ' Compare with the previous 24 h');
@@ -38,9 +41,11 @@ export function render(root, ctx) {
 
   function update(st) {
     if (!st) return;
-    const ser = range === '24h' ? st.series['1m'] : st.series['1h'];
+    ctx.setHeader('Analytics', headerSub());
+    range = applyCoverage(rangeSeg, st, range);
+    const [serKey, factor, rangeText] = RANGE[range];
+    const ser = st.series[serKey];
     const key = metric;
-    const factor = range === '24h' ? 10 : 1;
     let vals = factor > 1 ? downsample(ser[key], ser[key].length / factor).values : ser[key];
     const step = ser.step_ms * factor;
     const canCompare = range === '24h' && st.now_ms - st.since_ms >= 48 * 3600e3;
@@ -61,7 +66,7 @@ export function render(root, ctx) {
     const tot = sum(ser[key]);
     const req = sum(ser.requests);
     mount(totals,
-      h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: `${series[0].label}, ${range === '24h' ? 'last 24 h' : 'last 7 days'}` }), h('b', { class: 'num', style: { 'font-size': '26px' }, text: fmtInt(tot) })),
+      h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: `${series[0].label}, ${rangeText}` }), h('b', { class: 'num', style: { 'font-size': '26px' }, text: fmtInt(tot) })),
       key !== 'requests' && req ? h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: 'Share of requests' }), h('b', { class: 'num', style: { 'font-size': '26px' }, text: fmtPct(tot / req) })) : null,
       prevTotal != null ? h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: 'Previous 24 h' }), h('b', { class: 'num', style: { 'font-size': '26px' }, text: fmtInt(prevTotal) })) : null,
       h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: 'Data since' }), h('b', { text: fmtAgo(st.since_ms).replace(' ago', '') + ' ago' })));

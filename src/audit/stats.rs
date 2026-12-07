@@ -81,6 +81,54 @@ impl Series {
         };
     }
 
+    pub fn step_ms(&self) -> u64 {
+        self.step_ms
+    }
+
+    /// Slots inside the window ending at `now_ms`: (epoch, [requests, blocked, challenged, logged]).
+    pub fn export(&self, now_ms: u64) -> Vec<(u64, [u64; 4])> {
+        let n = self.slots.len() as u64;
+        let last = now_ms / self.step_ms;
+        let first = last + 1 - n.min(last + 1);
+        (first..=last)
+            .filter_map(|e| {
+                let s = &self.slots[(e % n) as usize];
+                (s.epoch.load(Relaxed) == e).then(|| {
+                    (
+                        e,
+                        [
+                            s.requests.load(Relaxed),
+                            s.blocked.load(Relaxed),
+                            s.challenged.load(Relaxed),
+                            s.logged.load(Relaxed),
+                        ],
+                    )
+                })
+            })
+            .filter(|(_, v)| v.iter().any(|x| *x > 0))
+            .collect()
+    }
+
+    /// Put exported slots back (only those still inside the window ending at `now_ms`).
+    pub fn import(&self, slots: &[(u64, [u64; 4])], now_ms: u64) {
+        let n = self.slots.len() as u64;
+        let last = now_ms / self.step_ms;
+        let first = last + 1 - n.min(last + 1);
+        for (e, v) in slots {
+            if *e < first || *e > last {
+                continue;
+            }
+            let s = self.slot(*e * self.step_ms);
+            if s.epoch.load(Relaxed) != *e {
+                continue;
+            }
+            s.requests.fetch_add(v[0], Relaxed);
+            s.blocked.fetch_add(v[1], Relaxed);
+            s.challenged.fetch_add(v[2], Relaxed);
+            s.logged.fetch_add(v[3], Relaxed);
+        }
+    }
+
     /// Oldest-first arrays ending at the slot containing `now_ms`.
     pub fn snapshot(&self, now_ms: u64) -> Value {
         let n = self.slots.len() as u64;
@@ -294,6 +342,43 @@ impl Histogram {
         })
     }
 
+    pub fn export(&self) -> HistSnap {
+        HistSnap {
+            coarse: self.coarse.iter().map(|c| c.load(Relaxed)).collect(),
+            count: self.count.load(Relaxed),
+            sum: self.sum.load(Relaxed),
+            max: self.max.load(Relaxed),
+            fine: self
+                .life
+                .buckets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, b)| {
+                    let v = b.load(Relaxed);
+                    (v > 0).then_some((i as u32, v))
+                })
+                .collect(),
+        }
+    }
+
+    /// Add a snapshot (ignored when its bucket layout does not match).
+    pub fn import(&self, h: &HistSnap) {
+        if h.coarse.len() != self.coarse.len() {
+            return;
+        }
+        for (c, v) in self.coarse.iter().zip(&h.coarse) {
+            c.fetch_add(*v, Relaxed);
+        }
+        self.count.fetch_add(h.count, Relaxed);
+        self.sum.fetch_add(h.sum, Relaxed);
+        self.max.fetch_max(h.max, Relaxed);
+        for (i, v) in &h.fine {
+            if let Some(b) = self.life.buckets.get(*i as usize) {
+                b.fetch_add(*v, Relaxed);
+            }
+        }
+    }
+
     pub fn prometheus(&self, out: &mut String, name: &str, help: &str) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} histogram");
@@ -311,6 +396,17 @@ impl Histogram {
         );
         let _ = writeln!(out, "{name}_count {cum}");
     }
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct HistSnap {
+    pub coarse: Vec<u64>,
+    pub count: u64,
+    pub sum: u64,
+    pub max: u64,
+    /// (fine bucket index, count), non-zero only.
+    pub fine: Vec<(u32, u64)>,
 }
 
 fn round3(v: f64) -> f64 {
@@ -333,12 +429,43 @@ struct Hit {
     last_ms: AtomicU64,
 }
 
+/// Longest key kept by [`TopK`]; longer keys are stored cut on a char boundary with a trailing `…`
+/// (the same form as [`crate::core::truncate`]).
+pub const MAX_KEY_BYTES: usize = 300;
+
+/// Run `f` with the stored form of `key`. Long keys are cut into a reused per-thread buffer, so the
+/// common case (the key is already in the map) neither allocates nor takes a write lock.
+fn with_stored_key<R>(key: &str, f: impl FnOnce(&str) -> R) -> R {
+    if key.len() <= MAX_KEY_BYTES {
+        return f(key);
+    }
+    thread_local! {
+        static BUF: std::cell::RefCell<String> = std::cell::RefCell::new(String::with_capacity(MAX_KEY_BYTES + 4));
+    }
+    let mut end = MAX_KEY_BYTES;
+    while end > 0 && !key.is_char_boundary(end) {
+        end -= 1;
+    }
+    BUF.with(|b| match b.try_borrow_mut() {
+        Ok(mut b) => {
+            b.clear();
+            b.push_str(&key[..end]);
+            b.push('…');
+            f(&b)
+        }
+        // Re-entered from inside `f` (not done today): fall back to an allocation.
+        Err(_) => f(&format!("{}…", &key[..end])),
+    })
+}
+
 /// Bounded counter map. When it grows past `cap`, all counts are halved and zeros dropped
 /// (exponential decay), which keeps persistent offenders and forgets one-off noise.
 pub struct TopK {
     cap: usize,
     map: DashMap<String, Hit>,
     decaying: AtomicBool,
+    /// Times a key was not found and had to be inserted (write lock + allocation).
+    inserts: AtomicU64,
 }
 
 impl TopK {
@@ -347,6 +474,7 @@ impl TopK {
             cap,
             map: DashMap::new(),
             decaying: AtomicBool::new(false),
+            inserts: AtomicU64::new(0),
         }
     }
 
@@ -354,22 +482,24 @@ impl TopK {
         if key.is_empty() {
             return;
         }
-        if let Some(h) = self.map.get(key) {
-            h.count.fetch_add(1, Relaxed);
-            h.last_ms.store(now_ms, Relaxed);
-            return;
-        }
-        self.map
-            .entry(crate::core::truncate(key, 300))
-            .or_insert_with(|| Hit {
+        let inserted = with_stored_key(key, |k| {
+            if let Some(h) = self.map.get(k) {
+                h.count.fetch_add(1, Relaxed);
+                h.last_ms.store(now_ms, Relaxed);
+                return false;
+            }
+            let h = self.map.entry(k.to_string()).or_insert_with(|| Hit {
                 count: AtomicU64::new(0),
                 last_ms: AtomicU64::new(0),
-            })
-            .count
-            .fetch_add(1, Relaxed);
-        if let Some(h) = self.map.get(key) {
+            });
+            h.count.fetch_add(1, Relaxed);
             h.last_ms.store(now_ms, Relaxed);
+            true
+        });
+        if !inserted {
+            return;
         }
+        self.inserts.fetch_add(1, Relaxed);
         if self.map.len() > self.cap && !self.decaying.swap(true, Relaxed) {
             for _ in 0..16 {
                 if self.map.len() <= self.cap * 3 / 4 {
@@ -385,12 +515,31 @@ impl TopK {
         }
     }
 
+    /// Put a saved entry back (count added, newest last-seen kept).
+    pub fn restore(&self, key: &str, count: u64, last_ms: u64) {
+        if key.is_empty() || count == 0 {
+            return;
+        }
+        with_stored_key(key, |k| {
+            let h = self.map.entry(k.to_string()).or_insert_with(|| Hit {
+                count: AtomicU64::new(0),
+                last_ms: AtomicU64::new(0),
+            });
+            h.count.fetch_add(count, Relaxed);
+            h.last_ms.fetch_max(last_ms, Relaxed);
+        });
+    }
+
+    /// How many times a key had to be inserted (a miss on the read path).
+    pub fn inserts(&self) -> u64 {
+        self.inserts.load(Relaxed)
+    }
+
     /// Current (decayed) count for one key.
     pub fn count(&self, key: &str) -> u64 {
-        self.map
-            .get(key)
-            .map(|h| h.count.load(Relaxed))
-            .unwrap_or(0)
+        with_stored_key(key, |k| {
+            self.map.get(k).map(|h| h.count.load(Relaxed)).unwrap_or(0)
+        })
     }
 
     pub fn top(&self, n: usize) -> Vec<(String, u64, u64)> {
@@ -440,7 +589,11 @@ pub const UPSTREAM_BOUNDS: &[f64] = &[
 ];
 
 pub struct Stats {
-    started_ms: u64,
+    /// Start of the data: process start, or the first start recorded in a loaded snapshot.
+    started_ms: AtomicU64,
+    /// Allowed requests whose only signal was a low bot-suspicion score (counted by the proxy
+    /// through `Auditor::count_low_signal`, usually without an event).
+    low_signal: AtomicU64,
     actions: [AtomicU64; 4],
     monitored: AtomicU64,
     findings: AtomicU64,
@@ -452,6 +605,8 @@ pub struct Stats {
     pub m1: Series,
     /// Hourly buckets for 7 days (week heatmap, 7-day range).
     pub h1: Series,
+    /// Daily buckets for 30 days (30-day range).
+    pub d1: Series,
     pub ips: TopK,
     pub paths: TopK,
     pub rules: TopK,
@@ -469,7 +624,8 @@ pub struct Stats {
 impl Stats {
     pub fn new(top_cap: usize) -> Self {
         Self {
-            started_ms: crate::core::now_ms(),
+            started_ms: AtomicU64::new(crate::core::now_ms()),
+            low_signal: AtomicU64::new(0),
             actions: Default::default(),
             monitored: AtomicU64::new(0),
             findings: AtomicU64::new(0),
@@ -480,6 +636,7 @@ impl Stats {
             s10: Series::new(10_000, 360),
             m1: Series::new(60_000, 1440),
             h1: Series::new(3_600_000, 168),
+            d1: Series::new(86_400_000, 30),
             ips: TopK::new(top_cap),
             paths: TopK::new(top_cap),
             rules: TopK::new(top_cap),
@@ -505,6 +662,7 @@ impl Stats {
         self.s10.add(now, ev.action);
         self.m1.add(now, ev.action);
         self.h1.add(now, ev.action);
+        self.d1.add(now, ev.action);
         self.waf.observe(ev.waf_us as f64, now);
         if let Some(ms) = ev.upstream_ms {
             self.upstream.observe(ms, now);
@@ -551,6 +709,18 @@ impl Stats {
         )
     }
 
+    pub fn count_low_signal(&self) {
+        self.low_signal.fetch_add(1, Relaxed);
+    }
+
+    pub fn low_signal(&self) -> u64 {
+        self.low_signal.load(Relaxed)
+    }
+
+    pub fn since_ms(&self) -> u64 {
+        self.started_ms.load(Relaxed)
+    }
+
     pub fn total(&self) -> u64 {
         self.actions.iter().map(|a| a.load(Relaxed)).sum()
     }
@@ -586,7 +756,7 @@ impl Stats {
             .collect();
         json!({
             "now_ms": now_ms,
-            "since_ms": self.started_ms,
+            "since_ms": self.since_ms(),
             "totals": {
                 "requests": total,
                 "allow": self.action(Action::Allow),
@@ -596,6 +766,7 @@ impl Stats {
                 "monitored": self.monitored.load(Relaxed),
                 "findings": self.findings.load(Relaxed),
                 "bytes_in": self.bytes_in.load(Relaxed),
+                "low_signal_allowed": self.low_signal(),
                 "block_rate": if total > 0 { blocked as f64 / total as f64 } else { 0.0 },
             },
             "categories": cats,
@@ -604,6 +775,7 @@ impl Stats {
                 "10s": self.s10.snapshot(now_ms),
                 "1m": self.m1.snapshot(now_ms),
                 "1h": self.h1.snapshot(now_ms),
+                "1d": self.d1.snapshot(now_ms),
             },
             "top": {
                 "ips": self.ips.json(top_n),
@@ -637,6 +809,9 @@ impl Stats {
             "denali_monitored_total {}",
             self.monitored.load(Relaxed)
         );
+        out.push_str("# HELP denali_low_signal_allowed_total Allowed requests whose only signal was a low bot-suspicion score.\n");
+        out.push_str("# TYPE denali_low_signal_allowed_total counter\n");
+        let _ = writeln!(out, "denali_low_signal_allowed_total {}", self.low_signal());
         out.push_str("# HELP denali_findings_total Detection findings, by category.\n");
         out.push_str("# TYPE denali_findings_total counter\n");
         for (k, v) in self.categories() {
@@ -664,5 +839,128 @@ impl Stats {
             "denali_upstream_latency_milliseconds",
             "Upstream round trip per forwarded request.",
         );
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Persistence
+
+/// Entries saved per top-N table.
+const SNAP_TOP: usize = 512;
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct StatsSnap {
+    pub since_ms: u64,
+    pub actions: [u64; 4],
+    pub monitored: u64,
+    pub findings: u64,
+    pub low_signal: u64,
+    pub categories: std::collections::BTreeMap<String, u64>,
+    pub status: [u64; 6],
+    pub bytes_in: u64,
+    /// Series by step: "10s", "1m", "1h", "1d" -> (epoch, [requests, blocked, challenged, logged]).
+    pub series: std::collections::BTreeMap<String, Vec<(u64, [u64; 4])>>,
+    /// Top-N tables by name -> (key, count, last_ms).
+    pub top: std::collections::BTreeMap<String, Vec<(String, u64, u64)>>,
+    pub waf: HistSnap,
+    pub upstream: HistSnap,
+    pub geo: super::geo_stats::GeoSnap,
+}
+
+impl Stats {
+    fn tables(&self) -> [(&'static str, &TopK); 8] {
+        [
+            ("ips", &self.ips),
+            ("paths", &self.paths),
+            ("rules", &self.rules),
+            ("user_agents", &self.uas),
+            ("ja4", &self.ja4),
+            ("hosts", &self.hosts),
+            ("countries", &self.countries),
+            ("asns", &self.asns),
+        ]
+    }
+
+    fn series_all(&self) -> [(&'static str, &Series); 4] {
+        [
+            ("10s", &self.s10),
+            ("1m", &self.m1),
+            ("1h", &self.h1),
+            ("1d", &self.d1),
+        ]
+    }
+
+    pub fn snapshot(&self, now_ms: u64) -> StatsSnap {
+        StatsSnap {
+            since_ms: self.since_ms(),
+            actions: std::array::from_fn(|i| self.actions[i].load(Relaxed)),
+            monitored: self.monitored.load(Relaxed),
+            findings: self.findings.load(Relaxed),
+            low_signal: self.low_signal(),
+            categories: self
+                .categories()
+                .into_iter()
+                .filter(|(_, v)| *v > 0)
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+            status: std::array::from_fn(|i| self.status[i].load(Relaxed)),
+            bytes_in: self.bytes_in.load(Relaxed),
+            series: self
+                .series_all()
+                .iter()
+                .map(|(k, s)| (k.to_string(), s.export(now_ms)))
+                .collect(),
+            top: self
+                .tables()
+                .iter()
+                .map(|(k, t)| (k.to_string(), t.top(SNAP_TOP)))
+                .collect(),
+            waf: self.waf.export(),
+            upstream: self.upstream.export(),
+            geo: self.geo.snapshot(now_ms),
+        }
+    }
+
+    /// Add a snapshot's counts (call once, at startup, on fresh stats).
+    pub fn restore(&self, s: &StatsSnap, now_ms: u64) {
+        if s.since_ms > 0 {
+            self.started_ms.fetch_min(s.since_ms, Relaxed);
+        }
+        for (i, v) in s.actions.iter().enumerate() {
+            self.actions[i].fetch_add(*v, Relaxed);
+        }
+        self.monitored.fetch_add(s.monitored, Relaxed);
+        self.findings.fetch_add(s.findings, Relaxed);
+        self.low_signal.fetch_add(s.low_signal, Relaxed);
+        for (name, v) in &s.categories {
+            let Ok(cat) = serde_json::from_value::<crate::core::Category>(json!(name)) else {
+                continue;
+            };
+            let i = cat as usize;
+            if let Some(c) = self.categories.get(i) {
+                c.fetch_add(*v, Relaxed);
+                let _ = self.category_names[i].set(cat.as_str());
+            }
+        }
+        for (i, v) in s.status.iter().enumerate() {
+            self.status[i].fetch_add(*v, Relaxed);
+        }
+        self.bytes_in.fetch_add(s.bytes_in, Relaxed);
+        for (k, series) in self.series_all() {
+            if let Some(v) = s.series.get(k) {
+                series.import(v, now_ms);
+            }
+        }
+        for (k, t) in self.tables() {
+            if let Some(v) = s.top.get(k) {
+                for (key, c, l) in v {
+                    t.restore(key, *c, *l);
+                }
+            }
+        }
+        self.waf.import(&s.waf);
+        self.upstream.import(&s.upstream);
+        self.geo.restore(&s.geo, now_ms);
     }
 }

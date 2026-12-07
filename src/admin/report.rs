@@ -1,0 +1,279 @@
+//! `GET /api/report`: the security report for a period as XLSX, PDF or JSON.
+//!
+//! Query: `format=xlsx|pdf|json`, `period=1h|24h|7d|30d`, `source=memory|audit` (where the event
+//! table comes from) and `events=<n>` (rows in the event table, 1-1000, default 100).
+
+use super::http_util::*;
+use crate::audit::export::{Window, rfc3339, scan_audit_file};
+use crate::audit::report::{self, DEFAULT_EVENTS, MAX_EVENTS, Period, Report, TopEvents, fmt_int};
+use crate::core::now_ms;
+use crate::state::AppState;
+use bytes::Bytes;
+use http::{HeaderValue, Response, StatusCode, header};
+use serde_json::Value;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fmt {
+    Xlsx,
+    Pdf,
+    Json,
+}
+
+/// Sum a stats series over slots starting at or after `from_ms`.
+fn series_sum(ser: &Value, key: &str, from_ms: u64) -> u64 {
+    let start = ser["start_ms"].as_u64().unwrap_or(0);
+    let step = ser["step_ms"].as_u64().unwrap_or(1).max(1);
+    ser[key]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .enumerate()
+                .filter(|(i, _)| start + *i as u64 * step + step > from_ms)
+                .map(|(_, v)| v.as_u64().unwrap_or(0))
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+fn fmt_us(us: f64) -> String {
+    if us >= 1000.0 {
+        format!("{:.2} ms", us / 1000.0)
+    } else {
+        format!("{us:.0} µs")
+    }
+}
+
+fn top_pairs(v: &Value, n: usize) -> Vec<(String, u64)> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .take(n)
+                .map(|x| {
+                    (
+                        x["key"].as_str().unwrap_or("").to_string(),
+                        x["count"].as_u64().unwrap_or(0),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Everything except the event table (cheap, from the in-memory counters).
+fn build(st: &AppState, period: Period, now: u64) -> Report {
+    let s = st.audit.stats();
+    let from = now.saturating_sub(period.span_ms());
+    let ser = &s["series"][period.series()];
+    let req = series_sum(ser, "requests", from);
+    let blk = series_sum(ser, "blocked", from);
+    let chl = series_sum(ser, "challenged", from);
+    let lg = series_sum(ser, "logged", from);
+    let since = s["since_ms"].as_u64().unwrap_or(now);
+    let waf = &s["latency"]["waf_us"];
+    let p95 = if waf["recent"]["count"].as_u64().unwrap_or(0) > 0 {
+        waf["recent"]["p95"].as_f64()
+    } else if waf["count"].as_u64().unwrap_or(0) > 0 {
+        waf["p95"].as_f64()
+    } else {
+        None
+    };
+    let cfg = st.cfg.load();
+    let instance = cfg
+        .admin
+        .edge_name
+        .clone()
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "denali".into());
+    let mut attacks: Vec<(String, u64)> = s["categories"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0)))
+                .filter(|x| x.1 > 0)
+                .collect()
+        })
+        .unwrap_or_default();
+    attacks.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    attacks.truncate(20);
+    let mut bots: Vec<(String, u64)> = st.bot.stats()["ai_crawlers"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0)))
+                .collect()
+        })
+        .unwrap_or_default();
+    bots.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    bots.truncate(20);
+    let since_txt = rfc3339(since)[..16].replace('T', " ");
+    let mut notes = vec![format!(
+        "Key figures are for the period ({} series). Attack types, countries, AI agents and IPs count since {since_txt} UTC, when the statistics start.",
+        period.series()
+    )];
+    if since > from {
+        notes.push(format!(
+            "The statistics start {since_txt} UTC, after the period start: the key figures cover only part of the period."
+        ));
+    }
+    let red = st.audit.audit_info()["redaction"].clone();
+    if red["enabled"] == true {
+        notes.push("Credentials in query strings and finding evidence (tokens, keys, passwords, sessions, signatures, JWTs, long hex/base64 values) are replaced with [REDACTED] before events are stored.".into());
+    }
+    if !st.geo.load().enabled() {
+        notes.push("GeoIP is off, so source countries are unknown.".into());
+    }
+    Report {
+        title: "Denali security report".into(),
+        instance,
+        period: period.key().into(),
+        period_label: period.label().into(),
+        from_ms: from,
+        to_ms: now,
+        generated_ms: now,
+        version: env!("CARGO_PKG_VERSION").into(),
+        kpis: vec![
+            (
+                "Requests inspected".into(),
+                fmt_int(req),
+                period.label().into(),
+            ),
+            (
+                "Threats blocked".into(),
+                fmt_int(blk),
+                if req > 0 {
+                    format!("{:.2}% of requests", blk as f64 * 100.0 / req as f64)
+                } else {
+                    "no traffic".into()
+                },
+            ),
+            (
+                "Challenged".into(),
+                fmt_int(chl),
+                "proof-of-work pages served".into(),
+            ),
+            (
+                "Logged".into(),
+                fmt_int(lg),
+                "allowed, with findings".into(),
+            ),
+            (
+                "Added latency p95".into(),
+                p95.map(fmt_us).unwrap_or_else(|| "-".into()),
+                "time inside the WAF".into(),
+            ),
+            (
+                "Allowed, low bot signal".into(),
+                fmt_int(st.audit.low_signal()),
+                format!("since {since_txt}"),
+            ),
+        ],
+        attacks,
+        countries: top_pairs(&s["top"]["countries"], 20),
+        bots,
+        ips: top_pairs(&s["top"]["ips"], 20),
+        events: vec![],
+        events_source: String::new(),
+        events_scanned: 0,
+        notes,
+    }
+}
+
+pub async fn report(st: &Arc<AppState>, query: &str) -> Resp {
+    let params = parse_query(query);
+    let get = |k: &str| {
+        params
+            .iter()
+            .find(|(x, _)| x == k)
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("")
+    };
+    let fmt = match get("format") {
+        "" | "xlsx" => Fmt::Xlsx,
+        "pdf" => Fmt::Pdf,
+        "json" => Fmt::Json,
+        _ => return err(StatusCode::BAD_REQUEST, "format must be xlsx, pdf or json"),
+    };
+    let Some(period) = Period::parse(get("period")) else {
+        return err(StatusCode::BAD_REQUEST, "period must be 1h, 24h, 7d or 30d");
+    };
+    let from_audit = match get("source") {
+        "" | "memory" => false,
+        "audit" => true,
+        _ => return err(StatusCode::BAD_REQUEST, "source must be memory or audit"),
+    };
+    let audit_path = st.audit.path().map(std::path::PathBuf::from);
+    if from_audit && audit_path.is_none() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "the audit log is disabled ([audit] path)",
+        );
+    }
+    let n = get("events")
+        .parse::<usize>()
+        .unwrap_or(DEFAULT_EVENTS)
+        .clamp(1, MAX_EVENTS);
+    let now = now_ms();
+    let mut rep = build(st, period, now);
+    let events = (!from_audit).then(|| st.audit.ring_events());
+    let redactor = st.audit.redactor().clone();
+    let from = rep.from_ms;
+    let r = tokio::task::spawn_blocking(move || {
+        let mut top = TopEvents::new(n);
+        let source = if let Some(evs) = events {
+            for e in evs.iter().filter(|e| e.ts_ms >= from) {
+                top.offer(e);
+            }
+            "events in memory".to_string()
+        } else {
+            let w = Window {
+                from_ms: from,
+                redactor: Some(redactor),
+                ..Default::default()
+            };
+            if let Some(p) = &audit_path
+                && let Err(e) = scan_audit_file(p, &w, usize::MAX, |e| {
+                    top.offer(e);
+                    true
+                })
+            {
+                tracing::warn!(error = %e, "report: reading the audit log failed");
+            }
+            "audit log".to_string()
+        };
+        rep.events_scanned = top.scanned;
+        rep.events = top.into_rows();
+        rep.events_source = source;
+        let body = match fmt {
+            Fmt::Xlsx => report::xlsx::render(&rep).map_err(|e| e.to_string())?,
+            Fmt::Pdf => crate::audit::pdf::render(&rep),
+            Fmt::Json => serde_json::to_vec_pretty(&rep).map_err(|e| e.to_string())?,
+        };
+        Ok::<_, String>(body)
+    })
+    .await;
+    let body = match r {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("report: {e}")),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let (ctype, ext) = match fmt {
+        Fmt::Xlsx => (
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "xlsx",
+        ),
+        Fmt::Pdf => ("application/pdf", "pdf"),
+        Fmt::Json => ("application/json", "json"),
+    };
+    let stamp = rfc3339(now)[..16].replace([':', 'T'], "-");
+    let mut resp = Response::new(full(Bytes::from(body)));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"denali-report-{}-{stamp}.{ext}\"",
+        period.key()
+    )) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    resp
+}

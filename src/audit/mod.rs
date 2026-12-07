@@ -9,6 +9,11 @@
 pub mod chain;
 pub mod export;
 pub mod geo_stats;
+pub mod pdf;
+pub mod persist;
+pub mod redact;
+pub mod report;
+pub mod sink;
 pub mod stats;
 
 use crate::core::{Action, Event, now_ms};
@@ -52,6 +57,18 @@ pub struct AuditConfig {
     pub anchor_interval_secs: u64,
     /// Max distinct keys tracked per top-N table (IPs, paths, rules, user agents, JA4).
     pub top_capacity: usize,
+    /// Replace credentials in queries and finding evidence before events are kept anywhere
+    /// (ring, live feed, disk, sinks, exports). See [`redact`].
+    pub redact: bool,
+    /// Extra parameter / header / cookie names to redact, on top of [`redact::DEFAULT_PARAMS`].
+    pub redact_params: Vec<String>,
+    /// Statistics snapshot file. Default: `denali-stats.json` next to the audit log; none without one.
+    pub stats_path: Option<String>,
+    /// Seconds between statistics snapshots. 0 = do not persist statistics.
+    pub stats_snapshot_secs: u64,
+    /// SIEM streaming sinks (`[[audit.sink]]`).
+    #[serde(rename = "sink")]
+    pub sinks: Vec<sink::SinkConfig>,
 }
 
 impl Default for AuditConfig {
@@ -69,11 +86,31 @@ impl Default for AuditConfig {
             queue_size: 65_536,
             anchor_interval_secs: 60,
             top_capacity: 2048,
+            redact: true,
+            redact_params: Vec::new(),
+            stats_path: None,
+            stats_snapshot_secs: 60,
+            sinks: Vec::new(),
         }
     }
 }
 
 impl AuditConfig {
+    /// Where statistics snapshots go (None = not persisted).
+    pub fn stats_file(&self) -> Option<PathBuf> {
+        if self.stats_snapshot_secs == 0 {
+            return None;
+        }
+        if let Some(p) = self.stats_path.as_deref() {
+            return (!p.is_empty()).then(|| PathBuf::from(p));
+        }
+        let a = self.path.as_deref().filter(|p| !p.is_empty())?;
+        let dir = std::path::Path::new(a)
+            .parent()
+            .unwrap_or(std::path::Path::new(""));
+        Some(dir.join(persist::FILE_NAME))
+    }
+
     /// Resolve the configured HMAC key.
     pub fn key(&self) -> anyhow::Result<Option<Vec<u8>>> {
         let key = if let Some(p) = &self.hmac_key_file {
@@ -235,10 +272,16 @@ pub struct Auditor {
     queue_size: usize,
     tx: broadcast::Sender<Arc<Event>>,
     ring: Ring,
-    stats: stats::Stats,
+    stats: Arc<stats::Stats>,
     queue: Option<SyncSender<Msg>>,
     shared: Arc<Shared>,
     admin_log: Mutex<VecDeque<serde_json::Value>>,
+    redactor: redact::Redactor,
+    /// Events that had something redacted.
+    redacted: AtomicU64,
+    sinks: Vec<sink::SinkHandle>,
+    persist: Arc<persist::PersistState>,
+    persist_ctl: Option<SyncSender<persist::Ctl>>,
 }
 
 impl Auditor {
@@ -289,6 +332,23 @@ impl Auditor {
                 .spawn(move || w.run(qrx))?;
             queue = Some(qtx);
         }
+        let sinks = cfg
+            .sinks
+            .iter()
+            .enumerate()
+            .map(|(i, s)| sink::start(s, i))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let stats = Arc::new(stats::Stats::new(cfg.top_capacity.max(16)));
+        let persist = Arc::new(persist::PersistState {
+            path: cfg.stats_file(),
+            interval_secs: cfg.stats_snapshot_secs,
+            ..Default::default()
+        });
+        let mut persist_ctl = None;
+        if persist.path.is_some() {
+            persist.load(&stats);
+            persist_ctl = Some(persist::spawn(persist.clone(), Arc::downgrade(&stats))?);
+        }
         Ok(Self {
             log_allowed: cfg.log_allowed,
             path: cfg.path.clone(),
@@ -296,24 +356,70 @@ impl Auditor {
             queue_size: cfg.queue_size,
             tx,
             ring: Ring::new(cfg.ring_size),
-            stats: stats::Stats::new(cfg.top_capacity.max(16)),
+            stats,
             queue,
             shared,
             admin_log: Mutex::new(VecDeque::with_capacity(200)),
+            redactor: redact::Redactor::new(cfg.redact, &cfg.redact_params),
+            redacted: AtomicU64::new(0),
+            sinks,
+            persist,
+            persist_ctl,
         })
     }
 
-    /// Hot path: must never block on disk I/O.
-    pub fn record(&self, ev: Event) {
+    /// Hot path: must never block on disk I/O or the network.
+    pub fn record(&self, mut ev: Event) {
+        if self.redactor.event(&mut ev) {
+            self.redacted.fetch_add(1, Relaxed);
+        }
         self.stats.observe(&ev);
         let ev = Arc::new(ev);
-        if let Some(q) = &self.queue
-            && (self.log_allowed || ev.action != Action::Allow || ev.monitored)
-        {
+        let logged = self.log_allowed || ev.action != Action::Allow || ev.monitored;
+        if logged && let Some(q) = &self.queue {
             self.enqueue(q, Msg::Event(ev.clone()));
+        }
+        for s in &self.sinks {
+            s.offer_event(&ev, logged);
         }
         self.ring.push(ev.clone());
         let _ = self.tx.send(ev);
+    }
+
+    /// Count an allowed request whose only finding was a low bot-suspicion score. The proxy calls
+    /// this when it does not log such a request as an event (or logs it as a plain allow); the
+    /// console shows the count separately. Lock-free, never blocks.
+    pub fn count_low_signal(&self) {
+        self.stats.count_low_signal();
+    }
+
+    pub fn low_signal(&self) -> u64 {
+        self.stats.low_signal()
+    }
+
+    /// The redaction rules in force (exports from older audit files are redacted with them too).
+    pub fn redactor(&self) -> &redact::Redactor {
+        &self.redactor
+    }
+
+    /// SIEM sinks and their counters.
+    pub fn sinks(&self) -> &[sink::SinkHandle] {
+        &self.sinks
+    }
+
+    pub fn sinks_json(&self) -> serde_json::Value {
+        serde_json::Value::Array(self.sinks.iter().map(|s| s.status()).collect())
+    }
+
+    pub fn persist_json(&self) -> serde_json::Value {
+        self.persist.json()
+    }
+
+    /// Write a statistics snapshot now (blocking; no-op when persistence is off).
+    pub fn save_stats_blocking(&self) {
+        if let Some(c) = &self.persist_ctl {
+            save_now(c);
+        }
     }
 
     fn enqueue(&self, q: &SyncSender<Msg>, m: Msg) {
@@ -336,6 +442,12 @@ impl Auditor {
             "detail": detail,
         });
         tracing::info!(target: "denali::admin", %actor, %action, detail = %rec["detail"], "admin action");
+        if !self.sinks.is_empty() {
+            let shared = Arc::new(rec.clone());
+            for s in &self.sinks {
+                s.offer_admin(&shared);
+            }
+        }
         {
             let mut l = self.admin_log.lock();
             if l.len() >= 200 {
@@ -422,6 +534,14 @@ impl Auditor {
             "write_errors": self.shared.write_errors.load(Relaxed),
             "queue_size": self.queue_size,
             "log_allowed": self.log_allowed,
+            "redaction": {
+                "enabled": self.redactor.enabled(),
+                "params": self.redactor.names(),
+                "events_redacted": self.redacted.load(Relaxed),
+                "mark": redact::MARK,
+            },
+            "sinks": self.sinks_json(),
+            "stats_persistence": self.persist.json(),
         })
     }
 
@@ -452,20 +572,52 @@ impl Auditor {
             self.shared.write_errors.load(Relaxed),
             next as i64 - 1,
         );
+        let _ = write!(
+            out,
+            "# HELP denali_audit_redacted_total Events that had credentials redacted before being kept.\n\
+             # TYPE denali_audit_redacted_total counter\ndenali_audit_redacted_total {}\n",
+            self.redacted.load(Relaxed)
+        );
+        sink::prometheus(&self.sinks, out);
     }
 
-    /// Flush pending writes (called on shutdown).
+    /// Flush pending writes, deliver what the sinks hold and save a statistics snapshot
+    /// (called on shutdown).
     pub async fn flush(&self) {
-        if let Some(q) = self.queue.clone() {
-            let _ = tokio::task::spawn_blocking(move || flush_queue(&q)).await;
-        }
+        let q = self.queue.clone();
+        let sinks: Vec<sink::Flusher> = self.sinks.iter().map(|s| s.flusher()).collect();
+        let ctl = self.persist_ctl.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || flush_all(q.as_ref(), &sinks, ctl.as_ref())).await;
     }
 
     /// Blocking variant of [`flush`](Self::flush) for non-async callers and tests.
     pub fn flush_blocking(&self) {
-        if let Some(q) = &self.queue {
-            flush_queue(q);
-        }
+        let sinks: Vec<sink::Flusher> = self.sinks.iter().map(|s| s.flusher()).collect();
+        flush_all(self.queue.as_ref(), &sinks, self.persist_ctl.as_ref());
+    }
+}
+
+fn save_now(c: &SyncSender<persist::Ctl>) {
+    let (atx, arx) = sync_channel(1);
+    if c.send(persist::Ctl::SaveNow(atx)).is_ok() {
+        let _ = arx.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+fn flush_all(
+    q: Option<&SyncSender<Msg>>,
+    sinks: &[sink::Flusher],
+    ctl: Option<&SyncSender<persist::Ctl>>,
+) {
+    if let Some(q) = q {
+        flush_queue(q);
+    }
+    for s in sinks {
+        s.flush_blocking(Duration::from_secs(10));
+    }
+    if let Some(c) = ctl {
+        save_now(c);
     }
 }
 
@@ -665,3 +817,10 @@ pub fn verify_with_key(path: &std::path::Path, key: Option<&[u8]>) -> anyhow::Re
 
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod bench;
+#[cfg(test)]
+mod report_tests;
+#[cfg(test)]
+mod sink_tests;

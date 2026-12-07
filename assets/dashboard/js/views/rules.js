@@ -34,7 +34,9 @@ export function render(root, ctx, params) {
   ctx.setHeader('Rules & policies', 'The detection catalog, your own rules, rate limits and IP bans. Rules made here take effect at once and survive restarts.');
   let data = null;
   let selected = null; // id of an existing rule, or null = draft
-  let draft = { id: '', description: '', action: 'block', score: 5, conds: [{ field: 'paths', value: '' }] };
+  let editing = null; // id of the console rule open in the builder, or null = new rule
+  const blankDraft = () => ({ id: '', description: '', action: 'block', score: 5, conds: [{ field: 'paths', value: '' }] });
+  let draft = blankDraft();
   if (params.country) draft = { id: `country-${params.country.toLowerCase()}`, description: '', action: 'block', score: 5, conds: [{ field: 'countries', value: params.country }] };
   if (params.ip) draft = { id: '', description: '', action: 'block', score: 5, conds: [{ field: 'ips', value: params.ip }] };
 
@@ -48,7 +50,7 @@ export function render(root, ctx, params) {
     h('div', { class: 'grid g-2-1' },
       h('section', { class: 'glass card card-in' },
         h('div', { class: 'row between' }, h('div', null, h('h2', { text: 'Custom rules' }), h('p', { class: 'card-sub', text: 'Evaluated top to bottom, before the detection engine.' })),
-          h('button', { class: 'btn deep sm', type: 'button', onclick: () => { selected = null; drawList(); drawEditor(); } }, icon('plus', 15), 'New rule')),
+          h('button', { class: 'btn deep sm', type: 'button', onclick: () => { selected = null; editing = null; draft = blankDraft(); drawList(); drawEditor(); } }, icon('plus', 15), 'New rule')),
         listBox),
       h('section', { class: 'glass card card-in wide' }, editor)),
     h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Test a request' }), h('p', { class: 'card-sub', text: 'Runs your custom rules and the detection engine on a request you write. Nothing is sent to the upstream.' })), tester),
@@ -60,13 +62,13 @@ export function render(root, ctx, params) {
   function drawList() {
     const rules = data.custom;
     mount(listBox, rules.length ? rules.map((r) => {
-      const b = h('button', { class: 'rule-btn', type: 'button', 'aria-pressed': String(selected === r.id) },
+      const b = h('button', { class: 'rule-btn', type: 'button', 'aria-pressed': String(selected === r.id || editing === r.id) },
         h('span', { class: 'mono small muted', text: String(r.priority) }),
         h('span', { class: 'col gap4 grow' }, h('b', { class: 'ell', text: r.id }), h('span', { class: 'mono small muted ell', text: exprOf(r.rule) })),
         h('span', { class: 'col gap4', style: { 'align-items': 'flex-end' } },
           r.rule.action ? badge(r.rule.action, POLICY_LABEL[r.rule.action]) : h('span', { class: 'badge soft', text: `score +${r.rule.score}` }),
           h('span', { class: 'small muted', text: `${fmtNum(r.hits)} hits · ${r.source === 'console' ? 'console' : 'denali.toml'}${r.enabled ? '' : ' · disabled'}` })));
-      b.addEventListener('click', () => { selected = r.id; drawList(); drawEditor(); });
+      b.addEventListener('click', () => { selected = r.id; editing = null; drawList(); drawEditor(); });
       return b;
     }) : h('p', { class: 'empty', text: 'No custom rules yet. Build one on the right; it is checked against recent traffic before you save it.' }));
   }
@@ -126,11 +128,14 @@ export function render(root, ctx, params) {
         h('dl', { class: 'kv' }, h('dt', { text: 'Priority' }), h('dd', { text: String(r.priority) }), h('dt', { text: 'Hits since start' }), h('dd', { text: fmtInt(r.hits) }), h('dt', { text: 'State' }), h('dd', { text: r.enabled ? 'enabled' : 'disabled (enabled = false)' })),
         h('div', { class: 'col' }, h('div', { class: 'row between' }, h('b', { class: 'small', text: 'As TOML' }), h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(r.toml) }, icon('copy', 15), 'Copy')), h('pre', { class: 'code', text: r.toml })),
         h('div', { class: 'row wrap' },
-          h('button', { class: 'btn', type: 'button', onclick: () => { draft = fromRule(r.rule); draft.id = r.id + '-copy'; selected = null; drawList(); drawEditor(); } }, 'Duplicate into a new rule'),
+          r.source === 'console' ? h('button', { class: 'btn primary', type: 'button', onclick: () => { draft = fromRule(r.rule); draft.id = r.id; editing = r.id; selected = null; drawList(); drawEditor(); } }, 'Edit') : null,
+          h('button', { class: 'btn', type: 'button', onclick: () => { draft = fromRule(r.rule); draft.id = r.id + '-copy'; selected = null; editing = null; drawList(); drawEditor(); } }, 'Duplicate into a new rule'),
           r.source === 'console' ? h('button', { class: 'btn danger', type: 'button', onclick: () => del(r.id) }, icon('trash', 15), 'Delete') : h('span', { class: 'small muted', text: 'Edit denali.toml and reload to change this rule.' })));
       return;
     }
-    const id = h('input', { type: 'text', value: draft.id, placeholder: 'block-old-admin', 'aria-label': 'Rule id', required: true, maxlength: 64 });
+    const editRule = editing && data.custom.find((r) => r.id === editing);
+    if (editing && !editRule) editing = null;
+    const id = h('input', { type: 'text', value: draft.id, placeholder: 'block-old-admin', 'aria-label': 'Rule id', required: true, maxlength: 64, readonly: !!editing, title: editing ? 'The id stays the same when you edit a rule; duplicate it to make one with a new id.' : '' });
     id.addEventListener('input', () => { draft.id = id.value; });
     const desc = h('input', { type: 'text', value: draft.description, placeholder: 'What this rule is for', 'aria-label': 'Description', maxlength: 300 });
     desc.addEventListener('input', () => { draft.description = desc.value; });
@@ -157,14 +162,15 @@ export function render(root, ctx, params) {
       if (!tomlBox.hidden) { tomlBox.hidden = true; toml.textContent = 'View as TOML'; return; }
       try { const r = await api('/api/rules/toml', { method: 'POST', json: { rule: draftRule() } }); tomlBox.textContent = r.toml; tomlBox.hidden = false; toml.textContent = 'Hide TOML'; } catch (e) { toast(e.message, true); }
     });
-    const save = h('button', { class: 'btn primary', type: 'submit', text: 'Create rule' });
+    const save = h('button', { class: 'btn primary', type: 'submit', text: editing ? 'Save changes' : 'Create rule' });
+    const cancel = editing ? h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => { selected = editing; editing = null; draft = blankDraft(); drawList(); drawEditor(); } }) : null;
     const form = h('form', { class: 'col gap16' },
-      h('div', null, h('span', { class: 'small', style: { color: 'var(--link)', 'font-weight': '700', 'letter-spacing': '.08em', 'text-transform': 'uppercase' }, text: 'New rule' }), h('h2', { text: 'Rule builder' })),
+      h('div', null, h('span', { class: 'small', style: { color: 'var(--link)', 'font-weight': '700', 'letter-spacing': '.08em', 'text-transform': 'uppercase' }, text: editing ? `Editing · priority ${editRule.priority}` : 'New rule' }), h('h2', { text: editing ? `Edit ${editing}` : 'Rule builder' })),
       h('div', { class: 'grid g-kpi' }, h('label', { class: 'field' }, h('span', { text: 'Rule id' }), id), h('label', { class: 'field' }, h('span', { text: 'Description' }), desc)),
       h('div', { class: 'col' }, h('b', { class: 'small', text: 'When the incoming request matches' }), conds, add),
       h('div', { class: 'col' }, h('b', { class: 'small', text: 'Then' }), h('div', { class: 'row wrap' }, actions, score)),
       dryBox,
-      h('div', { class: 'row wrap' }, save, toml, h('span', { class: 'small muted', text: 'Saved to the console overrides file and active immediately.' })),
+      h('div', { class: 'row wrap' }, save, cancel, toml, h('span', { class: 'small muted', text: editing ? 'Keeps the id and its place in the order; active immediately.' : 'Saved to the console overrides file and active immediately.' })),
       tomlBox);
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -172,11 +178,14 @@ export function render(root, ctx, params) {
       if (!rule.id) { toast('Give the rule an id', true); id.focus(); return; }
       save.disabled = true;
       try {
-        const r = await api('/api/rules', { method: 'POST', json: { rule } });
+        const r = editing
+          ? await api('/api/rules/' + encodeURIComponent(editing), { method: 'PUT', json: { rule: { ...rule, id: editing } } })
+          : await api('/api/rules', { method: 'POST', json: { rule } });
         data = r;
-        toast(`Rule ${rule.id} is active`);
-        selected = rule.id;
-        draft = { id: '', description: '', action: 'block', score: 5, conds: [{ field: 'paths', value: '' }] };
+        toast(editing ? `Rule ${editing} updated` : `Rule ${rule.id} is active`);
+        selected = editing || rule.id;
+        editing = null;
+        draft = blankDraft();
         drawList(); drawEditor();
       } catch (er) { toast(er.message, true); } finally { save.disabled = false; }
     });
