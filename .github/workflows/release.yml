@@ -89,7 +89,9 @@ jobs:
           set -eu
           mkdir -p rel/v0.0.0
           T=x86_64-unknown-linux-musl
-          cp rel/${GITHUB_REF_NAME}/denali-${GITHUB_REF_NAME}-$T.tar.gz rel/v0.0.0/denali-v0.0.0-$T.tar.gz
+          # A stand-in "old version": reports 0.0.0 and idles so the service stays up.
+          mkdir -p old && printf '#!/bin/sh\n[ "$1" = --version ] && { echo "denali 0.0.0"; exit 0; }\nexec sleep infinity\n' > old/denali
+          chmod +x old/denali && tar -C old -czf rel/v0.0.0/denali-v0.0.0-$T.tar.gz denali
           (cd rel/v0.0.0 && sha256sum denali-v0.0.0-$T.tar.gz > denali-v0.0.0-$T.tar.gz.sha256)
           (cd rel && python3 -m http.server 8777 >/dev/null 2>&1 &)
           sleep 1
@@ -115,7 +117,9 @@ jobs:
           sudo sh -c 'echo "# operator edit" >> /etc/denali/denali.toml'
           sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version ${GITHUB_REF_NAME} | grep 'already installed'
           sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version v0.0.0
-          sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version ${GITHUB_REF_NAME} | grep 'upgraded'
+          denali --version | grep 0.0.0
+          sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version ${GITHUB_REF_NAME} | grep 'upgraded v0.0.0'
+          sleep 1
           sudo grep -q 'operator edit' /etc/denali/denali.toml
           systemctl is-active denali
       - name: Tampered checksum is refused
