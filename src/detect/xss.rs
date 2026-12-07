@@ -185,6 +185,12 @@ impl Xss {
                     start: m.start(),
                     end: m.end(),
                 });
+            } else if let Some((st, en)) = global_bracket_call(lower) {
+                out.push(Hit {
+                    rule: Rule::XssSinkCall,
+                    start: st,
+                    end: en,
+                });
             }
         }
         // Tag-splitting obfuscation: `o<x>nfocus=alert<x>(1)`.
@@ -225,6 +231,68 @@ impl Xss {
     }
 }
 
+/// `this['al'+'ert'](...)`, `self[/*x*/'alert'](...)`, `globalThis[/al/.source+/ert/.source](...)`,
+/// JSFuck `window[(![]+[])[+!+[]]...](...)`: a computed member of a global object, built from
+/// strings, concatenation or regex sources, that is immediately called.
+fn global_bracket_call(s: &str) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    for name in [
+        "this",
+        "self",
+        "window",
+        "globalthis",
+        "top",
+        "parent",
+        "frames",
+        "document",
+        "content",
+    ] {
+        for p in memchr::memmem::find_iter(b, name.as_bytes()) {
+            if p > 0 && (b[p - 1].is_ascii_alphanumeric() || matches!(b[p - 1], b'_' | b'$' | b'.'))
+            {
+                continue;
+            }
+            let mut i = p + name.len();
+            while i < b.len() && is_ws(b[i]) {
+                i += 1;
+            }
+            if b.get(i) != Some(&b'[') {
+                continue;
+            }
+            // Bracket-match the member expression (bounded), then require a call.
+            let mut depth = 0i32;
+            let mut j = i;
+            let lim = b.len().min(i + 4096);
+            let mut built = false;
+            while j < lim {
+                match b[j] {
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    b'\'' | b'"' | b'`' | b'+' | b'/' | b'!' => built = true,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if j >= lim || !built {
+                continue;
+            }
+            let mut k = j + 1;
+            while k < b.len() && is_ws(b[k]) {
+                k += 1;
+            }
+            if b.get(k) == Some(&b'(') {
+                return Some((p, k + 1));
+            }
+        }
+    }
+    None
+}
+
 fn is_ws(c: u8) -> bool {
     matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c | 0x0b)
 }
@@ -246,7 +314,23 @@ fn tags(s: &str, out: &mut Vec<Hit>) {
         }
         let name = &s[ns..j];
         let boundary = j >= b.len() || is_ws(b[j]) || b[j] == b'/' || b[j] == b'>';
-        if name == "script" && boundary && !reported.0 {
+        // `<script` must open a real tag: `>`, `/`, or attributes that reach a `>` or load a
+        // source. "binary<script is incorrect" and a bare "1<script" search are prose.
+        let script_tag = name == "script"
+            && boundary
+            && (j < b.len() && matches!(b[j], b'>' | b'/') || {
+                // Attributes up to the closing `>`: names and values, no prose punctuation
+                // ("<script  ability, but it > the ...").
+                let rest = &b[j..b.len().min(j + 512)];
+                let region: &[u8] = match rest.iter().position(|&c| c == b'>' || c == b'<') {
+                    Some(e) if rest[e] == b'>' => &rest[..e],
+                    _ => &[],
+                };
+                let closed = !region.is_empty() || rest.first() == Some(&b'>');
+                closed && (region.contains(&b'=') || !region.contains(&b','))
+                    || memchr::memmem::find(rest, b"src").is_some()
+            });
+        if script_tag && !reported.0 {
             out.push(Hit {
                 rule: Rule::XssScriptTag,
                 start: lt,
@@ -426,7 +510,20 @@ fn schemes(s: &str, out: &mut Vec<Hit>) {
             while k < b.len() && is_ws(b[k]) {
                 k += 1;
             }
-            let codey = if k >= b.len() {
+            // `javascript:void(0)`, `javascript:;` are the standard inert link targets.
+            let code_end = b[k..]
+                .iter()
+                .position(|&c| matches!(c, b'"' | b'\'' | b'>' | b'<' | b'`'))
+                .map_or(b.len(), |p| k + p);
+            let code: String = s[k..code_end]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let inert = matches!(
+                code.trim_end_matches(';'),
+                "" | "void(0)" | "void0" | "void(null)" | "void(0);void(0)" | "undefined" | "false"
+            );
+            let codey = if k >= b.len() || inert {
                 false
             } else if k == end && b[k].is_ascii_alphabetic() {
                 // "javascript:alert..." with nothing in between is code, prose puts a space there.
@@ -477,6 +574,12 @@ mod tests {
             "data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==",
             "<div style=\"width: expression(alert(1))\">",
             "<details open ontoggle=alert(1)>",
+            "this['\\x61\\x6c\\x65\\x72\\x74'](this['\\x64\\x6f\\x63\\x75\\x6d\\x65\\x6e\\x74']['\\x64\\x6f\\x6d\\x61\\x69\\x6e']);//",
+            "self[/*foo*/'alert'/*bar*/](self[/*foo*/'document'/*bar*/]['domain']);//",
+            "globalthis[/al/.source+/ert/.source](/xss/.source);//",
+            "';this['ale'+'rt'](this['doc'+'ument']['dom'+'ain']);//",
+            "window[(+{}+[])[+!![]]+(![]+[])[!+[]+!![]]]((+{}+[])[+!![]])",
+            "<img src=x onerror=location=atob`amf2yxnjcmlwddphbgvydchkb2n1bwvudc5kb21haw4p`>",
         ] {
             assert!(!ids(p).is_empty(), "missed {p}");
         }
@@ -493,6 +596,12 @@ mod tests {
             "the conversion rate is 3:1",
             "data: 12, 13, 14",
             "<div class=\"note\">hello</div>",
+            "binary<script is incorrect",
+            "compiled languages <script  ability, but it > the capabilities of regular expressions",
+            "1<script",
+            "{\"href\":\"javascript:void(0);\"}",
+            "<a href=\"javascript:;\">menu</a>",
+            "window[name](args) and this[key]",
         ] {
             assert!(ids(p).is_empty(), "FP on {p}: {:?}", ids(p));
         }

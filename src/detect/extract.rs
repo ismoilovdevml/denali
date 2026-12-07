@@ -23,7 +23,10 @@ const MAX_FILE_INSPECT: usize = 64 * 1024;
 pub enum Source {
     Path,
     Query,
+    /// Raw body content (multipart field, free text, XML): no decoding layer of its own.
     Body,
+    /// An `application/x-www-form-urlencoded` body parameter (form-decoded).
+    Form,
     /// A JSON body (string values and keys).
     Json,
     Cookie,
@@ -75,7 +78,7 @@ impl Item<'_> {
         match self.source {
             Source::Path => Location::Path,
             Source::Query => Location::Query(n),
-            Source::Body | Source::Json => Location::Body(n),
+            Source::Body | Source::Form | Source::Json => Location::Body(n),
             Source::Cookie => Location::Cookie(n),
             Source::Header => Location::Header(n),
         }
@@ -234,8 +237,27 @@ fn parse_urlencoded<'a>(s: &'a str, source: Source, out: &mut Collected<'a>) {
     }
 }
 
+/// Raw request bytes as text. A raw NUL byte is binary data, not an injected terminator (those
+/// arrive encoded: `%00`, `\u0000`, `&#0;`), so it becomes U+FFFD and only decoded NULs count.
+fn raw_text(b: &[u8]) -> Cow<'_, str> {
+    let s = String::from_utf8_lossy(b);
+    if s.contains('\0') {
+        Cow::Owned(s.replace('\0', "\u{FFFD}"))
+    } else {
+        s
+    }
+}
+
 /// Decode a JSON string body (between the quotes). Borrows when there are no escapes.
 fn json_string<'a>(raw: &'a [u8]) -> Cow<'a, str> {
+    if raw.contains(&0) {
+        // Raw control bytes make it binary data; only escapes are decoded.
+        let s = raw_text(raw).into_owned();
+        return match json_string(s.as_bytes()) {
+            Cow::Owned(o) => Cow::Owned(o),
+            Cow::Borrowed(b) => Cow::Owned(b.to_string()),
+        };
+    }
     if !raw.contains(&b'\\') {
         return match std::str::from_utf8(raw) {
             Ok(s) => Cow::Borrowed(s),
@@ -542,7 +564,7 @@ fn parse_multipart<'a>(body: &'a [u8], ct: &str, truncated: bool, out: &mut Coll
                         source: Source::Body,
                         name: Cow::Owned(name),
                         kind: Kind::Value,
-                        value: String::from_utf8_lossy(content),
+                        value: raw_text(content),
                     },
                 );
             }
@@ -565,31 +587,33 @@ fn parse_body<'a>(req: &ReqView<'_>, body: &'a [u8], truncated: bool, out: &mut 
                 source: Source::Body,
                 name: Cow::Borrowed(""),
                 kind: Kind::Value,
-                value: String::from_utf8_lossy(body),
+                value: raw_text(body),
             },
         );
     };
     match body::body_type(&ct, body) {
         BodyType::Form => {
-            if let Ok(s) = std::str::from_utf8(body) {
-                parse_urlencoded(s, Source::Body, out);
-            } else {
-                let s = String::from_utf8_lossy(body).into_owned();
-                let mut tmp = Collected::default();
-                parse_urlencoded(&s, Source::Body, &mut tmp);
-                for it in tmp.items {
-                    push(
-                        out,
-                        Item {
-                            source: it.source,
-                            name: Cow::Owned(it.name.into_owned()),
-                            kind: it.kind,
-                            value: Cow::Owned(it.value.into_owned()),
-                        },
-                    );
-                }
-                if let Some(o) = tmp.overflow {
-                    out.flag(o);
+            match std::str::from_utf8(body) {
+                Ok(s) if !s.contains('\0') => parse_urlencoded(s, Source::Form, out),
+                _ => {
+                    // Raw NUL bytes / invalid UTF-8 are binary noise, not a decoded `%00`.
+                    let s = raw_text(body).into_owned();
+                    let mut tmp = Collected::default();
+                    parse_urlencoded(&s, Source::Form, &mut tmp);
+                    for it in tmp.items {
+                        push(
+                            out,
+                            Item {
+                                source: it.source,
+                                name: Cow::Owned(it.name.into_owned()),
+                                kind: it.kind,
+                                value: Cow::Owned(it.value.into_owned()),
+                            },
+                        );
+                    }
+                    if let Some(o) = tmp.overflow {
+                        out.flag(o);
+                    }
                 }
             }
         }
@@ -601,7 +625,7 @@ fn parse_body<'a>(req: &ReqView<'_>, body: &'a [u8], truncated: bool, out: &mut 
             }
         }
         BodyType::Xml => {
-            let doc = String::from_utf8_lossy(body);
+            let doc = raw_text(body);
             // Sniffed (undeclared) markup may be an HTML fragment or a raw payload such as
             // `<script>...</script>`: inspect the text as a whole value too.
             if !ct.contains("xml") {
@@ -790,7 +814,7 @@ fn header_kind(name: &str) -> Option<Kind> {
         | "x-originating-ip" => Kind::Forward,
         "x-forwarded-host" | "x-host" | "x-original-host" | "x-original-url" | "x-rewrite-url"
         | "x-forwarded-server" => Kind::UrlHeader,
-        "cookie" | "content-length" | "content-type" | "transfer-encoding" => return None,
+        "cookie" | "content-length" | "transfer-encoding" => return None,
         n if structured_header(n) => Kind::OtherHeader,
         n if n.ends_with("-url") || n.ends_with("-uri") || n.ends_with("-host") => Kind::UrlHeader,
         _ => Kind::Custom,
@@ -934,6 +958,28 @@ pub fn collect<'a>(req: &ReqView<'a>, body: &'a [u8], truncated: bool) -> Collec
         };
         if value.is_empty() {
             continue;
+        }
+        // A referring URL carries the parameters of the page it came from (a reflected payload
+        // often only shows up there): judge them as form-decoded values too.
+        if matches!(kind, Kind::Referer | Kind::UrlHeader)
+            && let Some((_, q)) = value.split_once('?')
+        {
+            let q = q.split('#').next().unwrap_or(q).to_string();
+            let mut tmp = Collected::default();
+            parse_urlencoded(&q, Source::Header, &mut tmp);
+            for it in tmp.items {
+                if it.kind == Kind::Value {
+                    push(
+                        &mut out,
+                        Item {
+                            source: Source::Header,
+                            name: Cow::Borrowed(n),
+                            kind,
+                            value: Cow::Owned(it.value.into_owned()),
+                        },
+                    );
+                }
+            }
         }
         if n == "forwarded" {
             let hosts: Vec<String> = forwarded_hosts(&value).map(str::to_string).collect();

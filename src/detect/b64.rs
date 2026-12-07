@@ -106,6 +106,104 @@ pub fn decode_text(s: &str, plus_spaces: bool) -> Option<String> {
     printable(&decode(b)?)
 }
 
+/// Nested encodings: at most this many decoded layers per value, this deep, this many bytes.
+const MAX_LAYERS: usize = 8;
+const MAX_DEPTH: usize = 3;
+const MAX_LAYER_BYTES: usize = 64 * 1024;
+/// Texts longer than this are not searched for embedded base64 tokens.
+const EMBED_SCAN_MAX: usize = 16 * 1024;
+const EMBED_MIN: usize = 12;
+
+fn b64_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_')
+}
+
+/// Base64 tokens embedded in a larger text: quoted JSON values (`{"id":"MSB8fCB3aG9hbWk="}`), PHP
+/// serialized strings (`s:16:"L2V0Yy9wYXNzd2Q=";`), parameters inside decoded layers.
+fn embedded<'a>(text: &'a str, out: &mut Vec<&'a str>) {
+    if text.len() > EMBED_SCAN_MAX {
+        return;
+    }
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() && out.len() < MAX_LAYERS {
+        if !b64_byte(b[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b64_byte(b[i]) {
+            i += 1;
+        }
+        let mut end = i;
+        while end < b.len() && end - i < 2 && b[end] == b'=' {
+            end += 1;
+        }
+        i = end;
+        // Data URIs (`data:image/png;base64,...`) are judged by the data-URI rule: their payload
+        // is the file itself.
+        let data_uri = text[..start].ends_with("base64,");
+        if end - start >= EMBED_MIN && end - start < b.len() && !data_uri {
+            out.push(&text[start..end]);
+        }
+    }
+}
+
+/// Decoded layers of a value hidden under base64, nested base64 and base64 inside JSON / PHP
+/// serialized data, breadth-first and bounded (depth 3, 8 layers, 64 KiB). `raw` is the value as
+/// extracted, `text` its normalized form (percent, `\u`, entity decoding already applied); each
+/// returned layer is normalized again by the caller.
+pub fn nested_layers(
+    raw: &str,
+    text: &str,
+    plus_spaces: bool,
+    normalize: &dyn Fn(&str) -> String,
+) -> Vec<String> {
+    let mut layers: Vec<String> = Vec::new();
+    let mut bytes = 0;
+    let mut frontier: Vec<String> = Vec::new();
+    let mut seen: Vec<&str> = Vec::new();
+    if let Some(d) = decode_text(raw, plus_spaces) {
+        frontier.push(d);
+    }
+    embedded(text, &mut seen);
+    for t in &seen {
+        if *t != raw.trim()
+            && let Some(d) = decode_text(t, false)
+        {
+            frontier.push(d);
+        }
+    }
+    for _ in 0..MAX_DEPTH {
+        let mut next = Vec::new();
+        for d in frontier {
+            if layers.len() >= MAX_LAYERS || bytes + d.len() > MAX_LAYER_BYTES {
+                return layers;
+            }
+            bytes += d.len();
+            let n = normalize(&d);
+            if let Some(dd) = decode_text(&n, false) {
+                next.push(dd);
+            }
+            let mut toks = Vec::new();
+            embedded(&n, &mut toks);
+            for t in toks {
+                if t != n.trim()
+                    && let Some(dd) = decode_text(t, false)
+                {
+                    next.push(dd);
+                }
+            }
+            layers.push(n);
+        }
+        if next.is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    layers
+}
+
 /// UTF-7 (RFC 2152) decoding: `+<modified base64 of UTF-16BE>-`, `+-` is a literal plus.
 pub fn decode_utf7(s: &str) -> String {
     let b = s.as_bytes();
@@ -195,6 +293,38 @@ mod tests {
         ] {
             assert_eq!(decode_text(s, true), None, "{s}");
         }
+    }
+
+    fn layers(s: &str) -> Vec<String> {
+        nested_layers(s, s, false, &|x| x.replace("\\u0022", "\""))
+    }
+
+    #[test]
+    fn nested() {
+        // base64(base64("<svg onload=alert(1)>"))
+        let inner = "PHN2ZyBvbmxvYWQ9YWxlcnQoMSk+";
+        let outer = "UEhOMlp5QnZibXh2WVdROVlXeGxjblFvTVNrKw==";
+        assert!(layers(outer).iter().any(|l| l == inner));
+        assert!(layers(outer).iter().any(|l| l == "<svg onload=alert(1)>"));
+        // Base64 inside JSON and PHP serialized data.
+        assert!(
+            layers(r#"{"id":"MSB8fCB3aG9hbWkgfHwg"}"#)
+                .iter()
+                .any(|l| l == "1 || whoami || ")
+        );
+        assert!(
+            layers(r#"s:11:"avatar_link";s:16:"L2V0Yy9wYXNzd2Q=";"#)
+                .iter()
+                .any(|l| l == "/etc/passwd")
+        );
+        // Tokens and hashes decode to binary and are dropped.
+        assert!(
+            layers("rsv_t=e6a4WhvrUl37rhTmwmFKc4Zw7q8TCCkEJ1+JvSX+AXgbQixwaB7LxGaYuoU").is_empty()
+        );
+        assert!(
+            layers("sha=9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08")
+                .is_empty()
+        );
     }
 
     #[test]

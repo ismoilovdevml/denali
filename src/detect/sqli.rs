@@ -561,10 +561,65 @@ fn breakout(q: &Seq) -> Option<(usize, bool)> {
     }
 }
 
-fn tautology(q: &Seq, out: &mut Vec<Hit>) {
+/// Complete SQL statements that only appear in exploitation: error-based `select case when ...
+/// then ... else ... end`, PostgreSQL `copy ... to program`, `create [or replace] function ...
+/// returns ... as $$`.
+fn statements(q: &Seq, out: &mut Vec<Hit>) {
+    for k in 0..q.len() {
+        let rule = if q.is(k, "case")
+            && q.is(k + 1, "when")
+            && k > 0
+            && q.is(k - 1, "select")
+            && (k + 2..q.len()).any(|j| q.is(j, "then"))
+            && (k + 2..q.len()).any(|j| q.is(j, "end"))
+        {
+            Some(Rule::SqliErrorBased)
+        } else if q.is(k, "to")
+            && q.is(k + 1, "program")
+            && q.t(k + 2) == Some(T::Str)
+            && (0..k).any(|j| q.is(j, "copy"))
+        {
+            Some(Rule::SqliFileAccess)
+        } else if q.is(k, "create")
+            && (q.is(k + 1, "function") || q.is(k + 1, "or") && q.is(k + 2, "replace"))
+            && (k + 2..q.len()).any(|j| q.is(j, "returns"))
+        {
+            Some(Rule::SqliStacked)
+        } else {
+            None
+        };
+        if let Some(rule) = rule {
+            let (s, e) = q.span(k, k + 3);
+            out.push(Hit {
+                rule,
+                start: s,
+                end: e,
+            });
+            return;
+        }
+    }
+}
+
+fn tautology(q: &Seq, decoded: bool, out: &mut Vec<Hit>) {
     let Some((p, strong)) = breakout(q) else {
         return;
     };
+    // `' or 1 limit 1 --`, `' or 1 order by 2#`: a truthy literal after a quote break-out, then a
+    // clause keyword or a truncating comment.
+    if strong
+        && q.t(p) == Some(T::Logic)
+        && matches!(q.t(p + 1), Some(T::Num | T::Str))
+        && (matches!(q.text(p + 2), "limit" | "order" | "group" | "having")
+            || q.t(p + 2).is_none() && q.trailing_comment_after(p + 1))
+    {
+        let (s, e) = q.span(p, p + 2);
+        out.push(Hit {
+            rule: Rule::SqliTautology,
+            start: s,
+            end: e,
+        });
+        return;
+    }
     // `1 rlike (select ...)`, `1=(select ...)`: comparison against a subquery right after the break-out.
     if q.t(p) == Some(T::Cmp) && p > 0 {
         if let Some(b) = operand(q, p + 1)
@@ -615,6 +670,16 @@ fn tautology(q: &Seq, out: &mut Vec<Hit>) {
         if cmp == "is" && q.t(bpos) == Some(T::Op) && q.is(bpos, "not") {
             bpos += 1;
         }
+        // SQL `IS` only takes NULL / TRUE / FALSE / UNKNOWN / DISTINCT FROM: "it is like (" is
+        // English.
+        if cmp == "is"
+            && !matches!(
+                q.text(bpos),
+                "null" | "true" | "false" | "unknown" | "distinct"
+            )
+        {
+            return;
+        }
         if matches!(q.t(bpos), Some(T::Cmp)) && q.is(bpos, "like") {
             bpos += 1;
         }
@@ -638,7 +703,7 @@ fn tautology(q: &Seq, out: &mut Vec<Hit>) {
         if !is_term(q, end) {
             return;
         }
-        if strong || b.subquery {
+        if strong || decoded || b.subquery {
             hit(out, end);
             return;
         }
@@ -679,6 +744,10 @@ fn union_select(q: &Seq, out: &mut Vec<Hit>) {
             continue;
         }
         for m in j + 1..(j + 7).min(q.len() + 1) {
+            // Column names are ASCII identifiers: "union select 关键字" is a search phrase.
+            if q.t(m) == Some(T::Word) && !q.text(m).is_ascii() {
+                break;
+            }
             let ok = match q.t(m) {
                 None => m > j + 1 && q.trailing_comment_after(m - 1),
                 Some(T::Num | T::Str | T::Var | T::Func | T::Comma | T::LParen) => true,
@@ -982,7 +1051,12 @@ fn functions(q: &Seq, out: &mut Vec<Hit>) {
                 let txt = w;
                 if txt.starts_with("0x") && txt.len() >= 10 && k > 0 {
                     let prev = q.t(k - 1);
-                    if matches!(prev, Some(T::Cmp | T::Logic | T::Comma | T::LParen))
+                    // A hex literal is SQL only next to SQL: `select 0x..`, `or x=0x..`,
+                    // `where id in (0x..)`. Hex ids in URLs (`rsv_pq=0xc026..`) and driver strings
+                    // (`(0x0000C0DE)`) have no keyword or boolean operator nearby.
+                    let sql_near = (k.saturating_sub(6)..k)
+                        .any(|j| matches!(q.t(j), Some(T::Kw | T::Logic)) || q.is(j, "select"));
+                    if matches!(prev, Some(T::Cmp | T::Logic | T::Comma | T::LParen)) && sql_near
                         || q.is(k - 1, "select")
                     {
                         push(out, Rule::SqliObfuscation, k);
@@ -1090,9 +1164,17 @@ const WINDOW: usize = 1024;
 const OVERLAP: usize = 192;
 
 /// `may_match(window)`: the engine's SQLi prefilter; windows it rules out are not tokenized.
-pub fn scan(lower: &str, paranoia: u8, may_match: &dyn Fn(&str) -> bool, out: &mut Vec<Hit>) {
+/// `decoded`: the text came out of a base64 layer; a boolean probe there (`1 and 1=2`) needs no
+/// quote break-out to be suspicious.
+pub fn scan(
+    lower: &str,
+    paranoia: u8,
+    decoded: bool,
+    may_match: &dyn Fn(&str) -> bool,
+    out: &mut Vec<Hit>,
+) {
     if lower.len() <= WINDOW {
-        scan_one(lower, paranoia, out);
+        scan_one(lower, paranoia, decoded, out);
         return;
     }
     let mut e0 = WINDOW;
@@ -1100,7 +1182,7 @@ pub fn scan(lower: &str, paranoia: u8, may_match: &dyn Fn(&str) -> bool, out: &m
         e0 -= 1;
     }
     if may_match(&lower[..e0]) {
-        scan_one(lower, paranoia, out);
+        scan_one(lower, paranoia, decoded, out);
     }
     let mut start = WINDOW - OVERLAP;
     while start < lower.len() {
@@ -1125,7 +1207,7 @@ pub fn scan(lower: &str, paranoia: u8, may_match: &dyn Fn(&str) -> bool, out: &m
             continue;
         }
         let before = out.len();
-        scan_one(&lower[s..e], paranoia, out);
+        scan_one(&lower[s..e], paranoia, decoded, out);
         for h in &mut out[before..] {
             h.start += s;
             h.end += s;
@@ -1137,7 +1219,7 @@ pub fn scan(lower: &str, paranoia: u8, may_match: &dyn Fn(&str) -> bool, out: &m
     }
 }
 
-fn scan_one(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
+fn scan_one(lower: &str, paranoia: u8, decoded: bool, out: &mut Vec<Hit>) {
     if lower.contains("/*!") {
         versioned_comment(lower, out);
     }
@@ -1148,7 +1230,10 @@ fn scan_one(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
         let Some(q) = Seq::new(lower, quote) else {
             continue;
         };
-        tautology(&q, out);
+        tautology(&q, decoded, out);
+        if quote == 0 {
+            statements(&q, out);
+        }
         union_select(&q, out);
         stacked(&q, out);
         comment_trunc(&q, out);
@@ -1175,7 +1260,7 @@ mod tests {
 
     fn rules(s: &str) -> Vec<&'static str> {
         let mut out = Vec::new();
-        scan(&s.to_ascii_lowercase(), 1, &|_| true, &mut out);
+        scan(&s.to_ascii_lowercase(), 1, false, &|_| true, &mut out);
         let mut v: Vec<_> = out.iter().map(|h| h.rule.id()).collect();
         v.sort();
         v.dedup();
@@ -1207,6 +1292,10 @@ mod tests {
             "' order by 3--",
             "1' and 1=(select count(*) from users)--",
             "' or 1 in (select 1)--",
+            "' or 1 limit 1 --",
+            "select case when (1=1) then to_char(1/0) else null end from dual",
+            "copy (select '') to program 'nslookup x.example'",
+            "create or replace function f() returns void as $$ begin end $$ language plpgsql",
         ] {
             assert!(!rules(p).is_empty(), "missed: {p}");
         }
@@ -1229,6 +1318,11 @@ mod tests {
             "Don't -- really",
             "it's 5 o'clock",
             "Let's drop the table from the plan",
+            "segmentfault.com union select 关键字怎么用",
+            "fenlei=256&rsv_pq=0xc026fadc0001137d&rsv_t=488bpq",
+            "(Subzero) (0x0000C0DE)), SwiftShader driver",
+            "in case when it rains then bring an umbrella, end of story",
+            "setting touch') and it is like ('dimensions windows height",
         ] {
             assert!(rules(p).is_empty(), "FP on {p}: {:?}", rules(p));
         }

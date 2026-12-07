@@ -151,6 +151,7 @@ pub struct Rce {
     asp_shell: Regex,
     ssi: Regex,
     ldap: Regex,
+    php_split: Regex,
 }
 
 use super::re;
@@ -206,7 +207,8 @@ impl Rce {
             )),
             java: re(concat!(
                 r"java\.lang\.(?:runtime|processbuilder)\b|getruntime\s*\(\s*\)\s*\.\s*exec|\bnew\s+processbuilder\s*\(",
-                r"|#_memberaccess|@ognl\.ognlcontext|ognlcontext|#context\s*\[|%\{\s*\(?\s*#|\(#[a-z_]+\s*=|@java\.lang\.",
+                r"|#_memberaccess|@ognl\.ognlcontext|ognlcontext|#context\s*(?:\[|\.\s*get\s*\()|%\{\s*\(?\s*#|\(#[a-z_]+\s*=|@java\.lang\.",
+                r"|(?:^|[^\w])#[a-z_]+\s*=\s*#(?:context|_memberaccess|application|request|session|parameters|attr)\b",
                 r"|\bt\s*\(\s*java\.|class\.module\.classloader|\bclass\.classloader|\.getclass\s*\(\s*\)\s*\.\s*forname\s*\(",
                 r"|javax\.script\.scriptenginemanager|\bscriptenginemanager\s*\("
             )),
@@ -232,6 +234,16 @@ impl Rce {
             ssi: re(
                 r"<!--\s*#\s*(?:exec|include|echo|config|set|printenv|fsize|flastmod|if|elif)\b",
             ),
+            // PHP sink called through a comment split (`file_put_contents/**/(`), or inside a
+            // CMS template condition (`{pboot:if(...)}`, `{dede:field ... runphp='yes'}`).
+            php_split: re(concat!(
+                r"\b(?:file_put_contents|file_get_contents|fwrite|fputs|fopen|readfile|system|exec|passthru|shell_exec|popen|proc_open|assert|eval|call_user_func(?:_array)?|create_function|base64_decode|phpinfo|implode|chr)\s*(?:/\*[^*]{0,40}\*/\s*)+\(",
+                r"|\{[a-z0-9_]{1,24}(?:/[a-z0-9_]{1,24}){0,3}:if\s*\([^}]{0,300}\b(?:file_put_contents|file_get_contents|fwrite|fopen|system|exec|passthru|shell_exec|assert|eval|call_user_func|base64_decode|implode|phpinfo|chr)\s*(?:/\*[^*]{0,40}\*/\s*)*\(",
+                r#"|\{[a-z]{2,12}:[a-z]{1,24}\b[^}]{0,200}\brunphp\s*=\s*['"]?yes"#,
+                r"|\bruntime\.getruntime\s*\(\s*\)[^\n]{0,80}\.exec\s*\(",
+                // String built from character codes: `chr(121)+chr(101)+chr(115)`, `chr(97).chr(98)`.
+                r"|\bchr\s*\(\s*\d{1,3}\s*\)\s*[+.]\s*chr\s*\(\s*\d{1,3}\s*\)\s*[+.]\s*chr\s*\(\s*\d{1,3}\s*\)"
+            )),
             ldap: re(concat!(
                 r"\(\s*[&|!]\s*\(\s*[a-z][\w.;-]*\s*[~<>]?=|\*\s*\)\s*\(\s*[|&!]?\s*\(?\s*[a-z][\w.;-]*\s*[~<>]?=",
                 r"|\)\s*\(\s*[|&!]\s*\(|\*\s*\)\s*\(\s*\(\s*[|&!]|\)\s*\(\s*[&|]\s*\)|\b[a-z][\w-]*(?::dn)?:[0-9]+(?:\.[0-9]+){2,}:=|\bobjectclass\s*=\s*\*"
@@ -303,6 +315,17 @@ impl Rce {
                 })
         {
             push(out, Rule::RcePhpCode, m);
+        }
+        if let Some(m) = self.php_split.find(lower) {
+            push(out, Rule::RcePhpCode, m);
+        }
+        // ThinkPHP dispatcher abuse (`s=index/\think\app/invokefunction`).
+        if lower.contains("invokefunction") && lower.contains("think") {
+            out.push(Hit {
+                rule: Rule::RcePhpCode,
+                start: 0,
+                end: lower.len().min(64),
+            });
         }
         if let Some(m) = self.script.find(lower) {
             push(out, Rule::RceScriptCode, m);
@@ -376,6 +399,33 @@ impl Rce {
         }
         deser_markers(text, lower, out);
     }
+}
+
+/// PHP functions an attacker passes as a callback name.
+const PHP_CALLABLES: &[&str] = &[
+    "call_user_func",
+    "call_user_func_array",
+    "system",
+    "exec",
+    "shell_exec",
+    "passthru",
+    "popen",
+    "proc_open",
+    "pcntl_exec",
+    "assert",
+    "create_function",
+    "file_put_contents",
+    "phpinfo",
+    "invokefunction",
+];
+
+/// A request parameter that names a dangerous PHP callable (`function=call_user_func`,
+/// `callback=system`): the ThinkPHP / callback-injection pattern.
+pub fn php_callable_param(name: &str, lower: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "function" | "func" | "callback" | "cb" | "call" | "filter" | "handler"
+    ) && PHP_CALLABLES.contains(&lower.trim())
 }
 
 fn gate(lits: &[&str]) -> AhoCorasick {
@@ -648,7 +698,10 @@ fn shell_commands(lower: &str, out: &mut Vec<Hit>) {
         }
         let (after, spaced) = skip_space(b, end);
         let brace_arg = end < b.len() && b[end] == b',';
-        let hit = if strong {
+        let hit = if strong && name.len() == 1 {
+            // `w` (who is logged in) is a single letter: random tokens contain ";w&" and ";w/".
+            after >= b.len() || matches!(b[after], b';' | b'|' | b'\n' | b'#')
+        } else if strong {
             after >= b.len()
                 || matches!(
                     b[after],
@@ -738,10 +791,14 @@ fn substitution(lower: &str, out: &mut Vec<Hit>) {
         let close = pair.get(1).copied().unwrap_or(b.len());
         let glued = open == 0 || !is_ws(b[open - 1]);
         let (after, spaced) = skip_space(b, end);
+        let net = matches!(
+            name.as_str(),
+            "nslookup" | "dig" | "ping" | "curl" | "wget" | "nc" | "ncat" | "telnet" | "ssh"
+        );
         let args_ok = if strong {
             after >= close || b[after] == b'-' || b[after] == b'/'
         } else {
-            spaced && arg_looks_shell(b, after)
+            spaced && (arg_looks_shell(b, after) || net && arg_is_host(b, after))
         };
         if glued && args_ok {
             out.push(Hit {
@@ -770,6 +827,14 @@ mod tests {
         for p in [
             ";id",
             "| cat /etc/passwd",
+            "ax--exec=`id`--remote=origin",
+            "`ping acs.14z6oc22.example.com`",
+            "{pboot:if(1)}file_put_contents/**/('x.php','<?php phpinfo();?>'){/pboot:if}",
+            "{dede:field name='source' runphp='yes'}echo md5(1);{/dede:field}",
+            "script::Runtime r = Runtime.getRuntime(); r.exec(\"touch /tmp/mvel\");",
+            "index/\\think\\app/invokefunction",
+            "#req=#context.get('com.opensymphony.xwork2.dispatcher.HttpServletRequest')",
+            ",chr(97)) or 1: print chr(121)+chr(101)+chr(115)",
             "$(whoami)",
             "`id`",
             "a && whoami",
@@ -795,6 +860,9 @@ mod tests {
         for p in [
             "Tom & Jerry; cat videos",
             "R&D department",
+            "Runtime.getRuntime().availableProcessors()",
+            "{if:condition}hello{/if}",
+            "_rvJvfd!2BwTCF6v;w&/DihqT@SidKDvO^Fm",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
             "Run `npm install` first",
             "$(document).ready(function(){})",
