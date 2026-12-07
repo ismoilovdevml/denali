@@ -68,7 +68,8 @@ pub fn score(
             .headers
             .contains_key("x-devtools-emulate-network-conditions-client-id")
     {
-        s.add(4, "headless / automation browser");
+        // Headless browsers are how most AI agents and scrapers browse; enough to challenge HTML navigations.
+        s.add(6, "headless / automation browser");
     }
     let ja4 = req.ja4();
     let claim = if class.declared {
@@ -327,7 +328,7 @@ mod tests {
             HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36"),
         );
         let r = run(&h, None);
-        assert_eq!(r.points, 4, "{:?}", r.reasons);
+        assert_eq!(r.points, 6, "{:?}", r.reasons);
     }
 
     #[test]

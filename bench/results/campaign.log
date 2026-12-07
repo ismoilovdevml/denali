@@ -1,0 +1,25 @@
+[15:30:53] juice shop up
+[15:30:54] PHASE sqlmap
+[15:30:59] sqlmap direct: EXPLOITED app=up
+[15:31:04] sqlmap waf: NOT_EXPLOITED app=up
+[15:31:04] PHASE nuclei
+[15:32:36] nuclei direct findings: 9 app=DOWN
+[15:33:48] nuclei waf findings: 7 app=up
+[15:33:48] PHASE nikto
+[15:35:38] nikto direct items: 29 app=up
+[15:35:50] nikto waf items: 7 app=up
+[15:35:50] PHASE ffuf
+[15:36:19] ffuf direct hits: 9 app=up
+[15:36:22] ffuf waf hits: 2 app=up
+[15:36:22] PHASE stuffing
+[15:36:30] stuffing direct: reached_app=300 limited=0
+[15:36:36] stuffing waf: reached_app=11 limited=289
+[15:36:36] PHASE bots
+[15:36:43] bots: {'real-browser (Chrome headers)': {'200': 20}, 'GPTBot (policy: challenge)': {'200': 8, '403': 12}, 'ClaudeBot (policy: allow)': {'200': 20}, 'Bytespider (policy: block)': {'403': 20}, 'PerplexityBot (default: log)': {'200': 20}, 'python-requests': {'200': 20}, 'curl': {'200': 20}, 'fake Chrome UA, no browser headers': {'200': 20}, 'HeadlessChrome': {'200': 20}, 'empty UA': {'200': 20}}
+[15:36:43] PHASE gotestwaf
+[15:37:15] gotestwaf pl1: │ │ │ Score │ 99.97% │
+[15:37:48] gotestwaf pl2: │ │ │ Score │ 100.00% │
+[15:37:48] PHASE end
+[15:37:49] legit traffic (sent blocked): 2652 0
+[15:37:50] audit: chain intact: 25479 records, seq 0..=25478; HMAC verified; compare last_seq/last_hash with an anchored head to detect tail truncation
+[15:37:50] DONE

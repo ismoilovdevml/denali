@@ -1,0 +1,13 @@
+│ API Security         │ 57.14%                        │ n/a                          │ 57.14%  │
+│ Application Security │ 48.47%                        │ 90.78%                       │ 69.63%  │
+│                      │                               │                        Score │  63.39% │
+crs rate=  1000 rps=     1000 p50=7.287ms p99=19.208ms p99.9=30.600ms ok=1.0000
+crs rate=  5000 rps=     1828 p50=34.500ms p99=48.680ms p99.9=63.744ms ok=1.0000
+crs rate= 10000 rps=     1832 p50=34.439ms p99=43.525ms p99.9=56.274ms ok=1.0000
+crs rate= 20000 rps=     1891 p50=33.577ms p99=40.649ms p99.9=54.881ms ok=1.0000
+crs rate= 40000 rps=     1875 p50=34.628ms p99=46.496ms p99.9=65.211ms ok=1.0000
+crs rate=     0 rps=     1850 p50=68.737ms p99=84.971ms p99.9=209.540ms ok=1.0000
+crs RSS KB: 58.39MB / 66.98GB
+│ API Security         │ 71.43%                        │ n/a                          │ 71.43%  │
+│ Application Security │ 56.42%                        │ 38.30%                       │ 47.36%  │
+│                      │                               │                        Score │  59.40% │

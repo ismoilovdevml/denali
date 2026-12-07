@@ -1,0 +1,43 @@
+== latency Mon Dec  7 03:26:34 PM +05 2026
+direct  rate=  1000 rps=     1000 p50=0.057ms p99=0.149ms p99.9=0.347ms ok=1.0000
+denali  rate=  1000 rps=     1000 p50=0.157ms p99=0.354ms p99.9=0.687ms ok=1.0000
+direct  rate=  5000 rps=     4999 p50=0.066ms p99=0.153ms p99.9=0.402ms ok=1.0000
+denali  rate=  5000 rps=     5000 p50=0.187ms p99=0.366ms p99.9=0.777ms ok=1.0000
+direct  rate= 10000 rps=    10000 p50=0.069ms p99=0.161ms p99.9=0.357ms ok=1.0000
+denali  rate= 10000 rps=     9999 p50=0.212ms p99=0.464ms p99.9=0.991ms ok=1.0000
+direct  rate= 20000 rps=    19999 p50=0.076ms p99=0.189ms p99.9=0.524ms ok=1.0000
+denali  rate= 20000 rps=    19998 p50=0.314ms p99=0.713ms p99.9=1.168ms ok=1.0000
+direct  rate= 40000 rps=    39995 p50=0.097ms p99=0.248ms p99.9=0.490ms ok=1.0000
+denali  rate= 40000 rps=    39996 p50=0.552ms p99=1.104ms p99.9=1.744ms ok=1.0000
+direct  rate=     0 rps=   397132 p50=0.314ms p99=0.612ms p99.9=0.861ms ok=1.0000
+denali  rate=     0 rps=    77230 p50=1.635ms p99=2.805ms p99.9=3.345ms ok=1.0000
+denali RSS KB: 79464
+attack-only rps=91090 p99=1.481ms codes={'403': 911214}
+== campaign Mon Dec  7 03:30:50 PM +05 2026
+[15:30:53] juice shop up
+ok: /data/denali/results/20261207-1526-v2/campaign/denali.toml
+[15:30:54] PHASE sqlmap
+[15:30:59] sqlmap direct: EXPLOITED app=up
+[15:31:04] sqlmap waf: NOT_EXPLOITED app=up
+[15:31:04] PHASE nuclei
+[15:32:36] nuclei direct findings: 9 app=DOWN
+[15:33:48] nuclei waf findings: 7 app=up
+[15:33:48] PHASE nikto
+[15:35:38] nikto direct items: 29 app=up
+[15:35:50] nikto waf items: 7 app=up
+[15:35:50] PHASE ffuf
+[15:36:19] ffuf direct hits: 9 app=up
+[15:36:22] ffuf waf hits: 2 app=up
+[15:36:22] PHASE stuffing
+[15:36:30] stuffing direct: reached_app=300 limited=0
+[15:36:36] stuffing waf: reached_app=11 limited=289
+[15:36:36] PHASE bots
+[15:36:43] bots: {'real-browser (Chrome headers)': {'200': 20}, 'GPTBot (policy: challenge)': {'200': 8, '403': 12}, 'ClaudeBot (policy: allow)': {'200': 20}, 'Bytespider (policy: block)': {'403': 20}, 'PerplexityBot (default: log)': {'200': 20}, 'python-requests': {'200': 20}, 'curl': {'200': 20}, 'fake Chrome UA, no browser headers': {'200': 20}, 'HeadlessChrome': {'200': 20}, 'empty UA': {'200': 20}}
+[15:36:43] PHASE gotestwaf
+[15:37:15] gotestwaf pl1: │ │ │ Score │ 99.97% │
+[15:37:48] gotestwaf pl2: │ │ │ Score │ 100.00% │
+[15:37:48] PHASE end
+[15:37:49] legit traffic (sent blocked): 2652 0
+[15:37:50] audit: chain intact: 25479 records, seq 0..=25478; HMAC verified; compare last_seq/last_hash with an anchored head to detect tail truncation
+[15:37:50] DONE
+== ALL DONE Mon Dec  7 03:37:50 PM +05 2026

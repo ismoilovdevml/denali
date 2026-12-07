@@ -1,0 +1,14 @@
+{
+  "records": 25479,
+  "ok": true,
+  "first_bad_line": null,
+  "message": "chain intact: 25479 records, seq 0..=25478; HMAC verified; compare last_seq/last_hash with an anchored head to detect tail truncation",
+  "first_bad_file": null,
+  "files": [
+    "/data/denali/results/20261207-1526-v2/campaign/audit.jsonl"
+  ],
+  "alg": "hmac-sha256",
+  "first_seq": 0,
+  "last_seq": 25478,
+  "last_hash": "ddb399ecef783b4b8d44e5c8909c77a4ee6bfabb16cbef6751a0bf32e0772bd7"
+}

@@ -1,0 +1,79 @@
+# Denali example configuration. Every key is optional unless marked required; defaults are shown.
+# Reload without restart: kill -HUP <pid>  (or POST /api/reload on the admin API).
+
+[server]
+listen = "0.0.0.0:8080"                 # plain HTTP listener
+upstream = "http://127.0.0.1:3000"      # required (or use [[route]])
+max_body_bytes = 16777216               # larger bodies get 413
+inspect_body_bytes = 524288             # bytes of body the engine inspects (cost is linear)
+trusted_proxies = []                    # CIDRs whose X-Forwarded-For is trusted, e.g. ["10.0.0.0/8"]
+upstream_timeout_secs = 60
+
+# [tls]
+# listen = "0.0.0.0:8443"
+# cert = "/etc/denali/fullchain.pem"
+# key = "/etc/denali/privkey.pem"
+
+# Host-based routing; the first match wins, otherwise server.upstream.
+# [[route]]
+# hosts = ["api.example.com", "*.example.org"]
+# upstream = "http://10.0.0.5:8000"
+
+[waf]
+mode = "block"                          # "block" or "monitor" (log only)
+block_threshold = 5                     # anomaly score that blocks (one critical finding = 5)
+log_threshold = 1
+
+[access]
+allow = []                              # CIDRs that skip every check
+deny = []                               # CIDRs that are always blocked
+
+[detect]
+paranoia = 1                            # 1 = fewest false positives .. 4 = most aggressive
+disabled_rules = []                     # e.g. ["ssrf-002"]
+llm_paths = []                          # prompt-injection checks only here, e.g. ["/api/chat"]
+
+[bot]
+rate_rps = 50.0                         # per client IP (IPv6 grouped by /64)
+rate_burst = 200.0
+ai_default_action = "log"               # allow | log | challenge | block for known AI crawlers
+challenge_threshold = 6                 # automation suspicion that triggers the proof-of-work page
+challenge_difficulty = 16               # leading zero bits (~65k hashes, well under a second)
+challenge_all = false                   # "under attack" mode: challenge every HTML navigation
+exempt_paths = ["/api/*", "/.well-known/*", "/robots.txt", "/favicon.ico", "/sitemap*.xml"]
+trap_enabled = true                     # /.env, /.git/config, ... ban the client
+trap_ban_secs = 3600
+scanner_enabled = true                  # many 4xx on many distinct paths -> ban
+block_scanner_agents = true             # sqlmap, nikto, nuclei, ... user agents
+
+[bot.ai_crawlers]                       # per-crawler overrides
+# GPTBot = "challenge"
+# Bytespider = "block"
+# ClaudeBot = "allow"
+
+[[bot.path_limits]]                     # stricter limits for sensitive endpoints
+path = "/login*"
+rps = 0.2
+burst = 10.0
+methods = ["POST"]
+
+[audit]
+path = "/var/lib/denali/audit.jsonl"    # hash-chained JSONL; non-allowed requests only
+log_allowed = false
+hmac_key_file = "/etc/denali/audit.key" # >= 16 bytes; without it the chain is plain SHA-256
+max_file_mb = 100
+max_files = 10
+stdout_json = false                     # also print events to stdout (Docker / Loki)
+
+[admin]
+listen = "127.0.0.1:9090"               # dashboard, API and /metrics
+token_file = "/etc/denali/admin.token"  # required when listen is not loopback
+metrics_public = false
+
+# Custom rules: every condition present must match. action: allow | log | challenge | block
+[[rule]]
+id = "admin-internal-only"
+description = "Admin area only from the office network"
+action = "block"
+paths = ["/admin*"]
+not_ips = ["10.0.0.0/8"]

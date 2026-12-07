@@ -13,5 +13,6 @@ COPY --from=build /denali /usr/local/bin/denali
 EXPOSE 8080 8443 9090
 VOLUME ["/var/lib/denali"]
 WORKDIR /var/lib/denali
+USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/denali"]
 CMD ["run", "-c", "/etc/denali/denali.toml"]

@@ -843,3 +843,39 @@ fn bench_check() {
         println!("check() {name}: {ns:.0} ns/op");
     }
 }
+
+#[test]
+fn headless_navigation_is_challenged_empty_ua_only_logged() {
+    let g = guard(|_| {});
+    let ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36";
+    let r = Req::get(
+        "198.51.100.9",
+        "/",
+        &[
+            ("user-agent", ua),
+            ("accept", "text/html"),
+            ("accept-language", "en-US"),
+            ("accept-encoding", "gzip"),
+        ],
+    );
+    assert_eq!(
+        g.check(&r.view(), 1_000_000).action,
+        Some(Action::Challenge)
+    );
+    // The same client on an exempt API path is only scored, never challenged.
+    let r = Req::get(
+        "198.51.100.9",
+        "/api/items",
+        &[("user-agent", ua), ("accept", "application/json")],
+    );
+    assert_ne!(
+        g.check(&r.view(), 1_000_000).action,
+        Some(Action::Challenge)
+    );
+    let r = Req::get(
+        "198.51.100.10",
+        "/",
+        &[("user-agent", ""), ("accept", "*/*")],
+    );
+    assert_eq!(g.check(&r.view(), 1_000_000).action, None);
+}
