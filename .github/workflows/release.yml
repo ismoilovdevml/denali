@@ -123,7 +123,6 @@ jobs:
           sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version v0.0.0
           denali --version | grep 0.0.0
           sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version ${GITHUB_REF_NAME} | grep 'upgraded v0.0.0'
-          sleep 1
           sudo grep -q 'operator edit' /etc/denali/denali.toml
           systemctl is-active denali
       - name: Tampered checksum is refused

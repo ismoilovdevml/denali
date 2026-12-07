@@ -31,7 +31,7 @@ The installer:
 - upgrades in place when you run it again (config and keys are kept);
 - removes the binary and service with `| sudo sh -s -- --uninstall`.
 
-To pin a version, add `-s -- --version v0.1.0`.
+To pin a version, add `-s -- --version v0.1.1`.
 
 Other ways:
 

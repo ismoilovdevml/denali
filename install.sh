@@ -260,8 +260,12 @@ EOF
   say "service started (systemctl status denali)"
 else
   systemctl daemon-reload
-  if systemctl is-active --quiet denali; then
-    systemctl restart denali && say "service restarted on $VERSION"
+  # Restart whenever the service is meant to run, even if it is crash-looping on the old binary.
+  if systemctl is-enabled --quiet denali || systemctl is-active --quiet denali; then
+    systemctl restart denali || die "service failed to restart: journalctl -u denali"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do systemctl is-active --quiet denali && break; sleep 1; done
+    systemctl is-active --quiet denali || die "service is not running on $VERSION: journalctl -u denali"
+    say "service restarted on $VERSION"
   fi
 fi
 
