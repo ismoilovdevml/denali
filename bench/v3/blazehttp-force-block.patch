@@ -1,0 +1,32 @@
+diff --git a/cmd/blazehttp/main.go b/cmd/blazehttp/main.go
+index 18587c24..4197a104 100644
+--- a/cmd/blazehttp/main.go
++++ b/cmd/blazehttp/main.go
+@@ -28,6 +28,7 @@ var (
+ 	c                 = 10   // default 10 concurrent workers
+ 	mHost             string // modify host header
+ 	requestPerSession bool   // send request per session
++	forceBlockCode    int    // Denali benchmark patch: use this status as "blocked" instead of probing
+ )
+ 
+ func init() {
+@@ -41,6 +42,7 @@ func init() {
+ 	flag.IntVar(&timeout, "timeout", 1000, "connection timeout, default 1000 ms")
+ 	flag.StringVar(&mHost, "H", "", "modify host header")
+ 	flag.BoolVar(&requestPerSession, "rps", true, "send request per session")
++	flag.IntVar(&forceBlockCode, "b", 0, "force the block status code (skip the probe); 0 = probe")
+ 	flag.Parse()
+ 	if url, err := url.Parse(target); err != nil || url.Scheme == "" || url.Host == "" {
+ 		fmt.Println("invalid target url, example: http://chaitin.com:9443")
+@@ -61,6 +63,11 @@ func main() {
+ 	}
+ 
+ 	isWaf, blockStatusCode, err := utils.GetWafBlockStatusCode(target, mHost)
++	if forceBlockCode != 0 {
++		// The probe URL carries raw < > " which RFC 3986 parsers (e.g. hyper) reject with 400 before any
++		// WAF logic runs; the probe then learns 400 as the block code and counts every real 403 as a pass.
++		isWaf, blockStatusCode, err = true, forceBlockCode, nil
++	}
+ 	if err != nil {
+ 		fmt.Println(err)
+ 		os.Exit(1)
