@@ -50,10 +50,14 @@ done
 log "== 2. small GETs while 40 clients POST 512 KiB"
 head -c 524288 /dev/urandom | base64 -w0 | head -c 524288 > "$OUT/body.txt"
 taskset -c 8-15 $OHA --no-tui --output-format json -z 20s -c 32 -q 2000 "${H[@]}" "http://$HTTP$URL" > "$OUT/get-alone.json" 2>/dev/null; row "$OUT/get-alone.json" "GET alone 2k rps"
+log "   control: the same POST load straight to the upstream"
+taskset -c 12-15 $OHA --no-tui -z 15s -c 40 -m POST -T 'application/x-www-form-urlencoded' -D "$OUT/body.txt" "${H[@]}" "http://$UP/upload" > "$OUT/post-direct.txt" 2>&1
+grep -E "Requests/sec|\[[0-9]{3}\]" "$OUT/post-direct.txt" | head -4
 taskset -c 12-15 $OHA --no-tui -z 25s -c 40 -m POST -T 'application/x-www-form-urlencoded' -D "$OUT/body.txt" "${H[@]}" "http://$HTTP/upload" > "$OUT/post-load.txt" 2>&1 &
+POSTPID=$!
 sleep 3
 taskset -c 8-11 $OHA --no-tui --output-format json -z 20s -c 32 -q 2000 "${H[@]}" "http://$HTTP$URL" > "$OUT/get-under-post.json" 2>/dev/null; row "$OUT/get-under-post.json" "GET under 40x512KiB POST"
-wait; grep -E "Requests/sec|\[2|\[4|\[5" "$OUT/post-load.txt" | head -5
+wait $POSTPID; grep -E "Requests/sec|\[[0-9]{3}\]" "$OUT/post-load.txt" | head -5
 log "== 3. legitimate client during slowloris + slow body"
 podman rm -f denali-v3-slow >/dev/null 2>&1
 podman run -d --name denali-v3-slow --network host docker.io/shekyan/slowhttptest -H -c 4000 -r 400 -i 10 -l 120 -u "http://$HTTP/" >/dev/null
@@ -67,8 +71,10 @@ podman logs --tail 6 denali-v3-slow 2>&1 | tail -4; podman rm -f denali-v3-slow 
 log "== 4. soak ${SOAK_MIN} min: 3k rps benign + 300 rps attacks, RSS every 30 s"
 ( while kill -0 $DP 2>/dev/null; do echo "$(date +%s) $(ps -o rss= -p $DP)"; sleep 30; done ) > "$OUT/rss.txt" &
 taskset -c 8-13 $OHA --no-tui -z ${SOAK_MIN}m -c 64 -q 3000 "${H[@]}" "http://$HTTP$URL" > "$OUT/soak-benign.txt" 2>&1 &
+S1=$!
 taskset -c 14-15 $OHA --no-tui -z ${SOAK_MIN}m -c 8 -q 300 "${H[@]}" "http://$HTTP/search?q=1%27%20union%20select%20password%20from%20users--" > "$OUT/soak-attack.txt" 2>&1 &
-wait $(jobs -p | tail -2)
+S2=$!
+wait $S1 $S2
 python3 - "$OUT/rss.txt" <<'PY'
 import sys
 r=[(int(a),int(b)) for a,b in (l.split() for l in open(sys.argv[1]) if len(l.split())==2)]
