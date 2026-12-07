@@ -23,11 +23,13 @@ hyper = { version = "1.13.0", features = ["server", "client", "http1", "http2"] 
 hyper-rustls = { version = "0.27.10", default-features = false, features = ["ring", "http1", "http2", "webpki-roots", "tls12"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "client-legacy", "http1", "http2"] }
 ipnet = "2.12.3"
+ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
 maxminddb = "0.33.0"
 memchr = "2.8.4"
 mimalloc = "0.1.52"
 parking_lot = "0.13.0"
 rand = "0.10.4"
+ring = "0.17.14"
 regex = "1.13.2"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.2.0"
@@ -39,6 +41,20 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+webpki-roots = "1.0.12"
+
+[dev-dependencies]
+# In-process fake LDAP server and test PKI for the auth tests.
+futures-util = { version = "0.3.34", features = ["sink"] }
+ldap3_proto = "0.9.0"
+rcgen = "0.14.11"
+# RS256 test keys (ring cannot generate RSA keys). Test-only.
+rsa = { version = "0.9.10", features = ["getrandom"] }
+tokio-util = { version = "0.7.20", features = ["codec"] }
+
+# RSA key generation in tests is slow unoptimized.
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
 
 [profile.release]
 lto = "fat"
