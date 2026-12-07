@@ -58,7 +58,7 @@ CFG
 start/modsec)
   podman rm -f "denali-v3-modsec-$port" >/dev/null 2>&1 || true
   podman run -d --name "denali-v3-modsec-$port" --network host --cpuset-cpus "$CPUS" \
-    -e PORT=$port -e BACKEND=http://$up -e PARANOIA=$pl -e BLOCKING_PARANOIA=$pl -e ANOMALY_INBOUND=5 \
+    -e PORT=$port -e SSL_PORT=$((port+1000)) -e BACKEND=http://$up -e PARANOIA=$pl -e BLOCKING_PARANOIA=$pl -e ANOMALY_INBOUND=5 \
     -e MODSEC_RULE_ENGINE=On -e MODSEC_AUDIT_ENGINE=Off -e NGINX_WORKER_PROCESSES=4 -e SERVER_NAME=localhost \
     docker.io/owasp/modsecurity-crs:nginx >/dev/null ;;
 start/safeline) : ;;   # always-on stack, configured in its console; just wait for the port below
