@@ -145,7 +145,13 @@ fn js_unescape(s: &str) -> Option<String> {
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'\\' && i + 1 < b.len() {
+        if b[i] != b'\\' {
+            let next = memchr::memchr(b'\\', &b[i..]).map_or(b.len(), |p| i + p);
+            out.extend_from_slice(&b[i..next]);
+            i = next;
+            continue;
+        }
+        if i + 1 < b.len() {
             let n = b[i + 1];
             if (n == b'u' || n == b'U') && b.get(i + 2) == Some(&b'{') {
                 if let Some(close) = b[i + 3..].iter().take(8).position(|&c| c == b'}') {
@@ -351,12 +357,20 @@ fn fold_unicode(s: &str, inv: &mut Invisible) -> Option<String> {
     if s.is_ascii() {
         return None;
     }
-    let mut out = String::with_capacity(s.len());
+    // Unchanged runs are copied as slices; only folded/dropped characters are touched.
+    let mut out = String::new();
+    let mut last = 0;
     let mut changed = false;
     let mut run = 0u32;
     let mut in_flag = false;
-    for c in s.chars() {
+    for (i, c) in s.char_indices() {
+        if c.is_ascii() {
+            in_flag = false;
+            run = 0;
+            continue;
+        }
         let cp = c as u32;
+        let next = i + c.len_utf8();
         if (0xE0000..=0xE007F).contains(&cp) {
             // Emoji subdivision flags (black flag + tag letters + cancel tag) are legitimate.
             if !in_flag {
@@ -365,6 +379,8 @@ fn fold_unicode(s: &str, inv: &mut Invisible) -> Option<String> {
             if cp == 0xE007F {
                 in_flag = false;
             }
+            out.push_str(&s[last..i]);
+            last = next;
             changed = true;
             continue;
         }
@@ -375,6 +391,8 @@ fn fold_unicode(s: &str, inv: &mut Invisible) -> Option<String> {
             if !matches!(c, '\u{200C}' | '\u{200D}' | '\u{00AD}') {
                 inv.zw_hard += 1;
             }
+            out.push_str(&s[last..i]);
+            last = next;
             changed = true;
             continue;
         }
@@ -382,7 +400,8 @@ fn fold_unicode(s: &str, inv: &mut Invisible) -> Option<String> {
         let mapped = match cp {
             0xFF01..=0xFF5E => char::from_u32(cp - 0xFEE0),
             0x3000 => Some(' '),
-            0x2024 | 0xFE52 | 0x2E31 => Some('.'),
+            // One-dot leader, small full stop, ideographic and halfwidth full stops (IDNA dots).
+            0x2024 | 0xFE52 | 0x2E31 | 0x3002 | 0xFF61 => Some('.'),
             0x2215 | 0x2044 | 0x29F8 => Some('/'),
             0x2216 | 0xFE68 | 0x29F9 => Some('\\'),
             0x2460..=0x2468 => char::from_u32('1' as u32 + cp - 0x2460),
@@ -392,18 +411,29 @@ fn fold_unicode(s: &str, inv: &mut Invisible) -> Option<String> {
             0x2028 | 0x2029 | 0x0085 => Some('\n'),
             _ => None,
         };
-        match mapped {
-            Some(m) => {
-                out.push(m);
-                changed = true;
-                if !m.is_whitespace() {
-                    inv.mapped += 1;
-                }
+        if let Some(m) = mapped {
+            out.push_str(&s[last..i]);
+            out.push(m);
+            last = next;
+            changed = true;
+            if !m.is_whitespace() {
+                inv.mapped += 1;
             }
-            None => out.push(c),
         }
     }
-    if changed { Some(out) } else { None }
+    if !changed {
+        return None;
+    }
+    out.push_str(&s[last..]);
+    Some(out)
+}
+
+/// A decodable `%XX` or `%uXXXX` escape exists (a bare "50%" in prose needs no decoding pass).
+fn has_escape(b: &[u8]) -> bool {
+    memchr::memchr_iter(b'%', b).any(|i| {
+        let h = |k: usize| b.get(i + k).is_some_and(|c| c.is_ascii_hexdigit());
+        h(1) && h(2) || matches!(b.get(i + 1), Some(b'u' | b'U')) && h(2) && h(3) && h(4) && h(5)
+    })
 }
 
 fn needs_work(s: &str) -> bool {
@@ -419,7 +449,7 @@ pub fn normalize(input: &str) -> Normalized<'_> {
     } else {
         let mut cur: Cow<str> = Cow::Borrowed(input);
         for _ in 0..3 {
-            if !cur.contains('%') {
+            if !has_escape(cur.as_bytes()) {
                 break;
             }
             let next = bytes_to_string(percent_decode(cur.as_bytes(), false));
@@ -438,7 +468,7 @@ pub fn normalize(input: &str) -> Normalized<'_> {
             }
         }
         // Entities may have produced fresh percent escapes (`&#37;3c`).
-        if cur.contains('%') {
+        if has_escape(cur.as_bytes()) {
             let next = bytes_to_string(percent_decode(cur.as_bytes(), false));
             if next != *cur {
                 cur = Cow::Owned(next);

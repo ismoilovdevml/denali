@@ -73,6 +73,24 @@ pub fn check_request(req: &ReqView, out: &mut Vec<(Rule, &'static str, String)>)
             ));
         }
     }
+    for host in h.get_all("host") {
+        // RFC 3986 reg-name / IP-literal plus port: anything else (quotes, angle brackets, `$`, `{`,
+        // `%`, `@`, `/`, spaces, control bytes) is an injection attempt or a malformed client.
+        if let Some(bad) = host.as_bytes().iter().find(|c| {
+            !(c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_' | b':' | b'[' | b']'))
+        }) {
+            out.push((
+                Rule::ProtoBadHost,
+                "host",
+                format!(
+                    "{:?} in {}",
+                    *bad as char,
+                    crate::core::truncate(&String::from_utf8_lossy(host.as_bytes()), 100)
+                ),
+            ));
+            break;
+        }
+    }
     if h.get_all("host").iter().count() > 1 {
         out.push((
             Rule::ProtoMultiHost,

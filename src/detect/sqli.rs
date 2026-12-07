@@ -1089,10 +1089,18 @@ fn versioned_comment(lower: &str, out: &mut Vec<Hit>) {
 const WINDOW: usize = 1024;
 const OVERLAP: usize = 192;
 
-pub fn scan(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
-    scan_one(lower, paranoia, out);
+/// `may_match(window)`: the engine's SQLi prefilter; windows it rules out are not tokenized.
+pub fn scan(lower: &str, paranoia: u8, may_match: &dyn Fn(&str) -> bool, out: &mut Vec<Hit>) {
     if lower.len() <= WINDOW {
+        scan_one(lower, paranoia, out);
         return;
+    }
+    let mut e0 = WINDOW;
+    while !lower.is_char_boundary(e0) {
+        e0 -= 1;
+    }
+    if may_match(&lower[..e0]) {
+        scan_one(lower, paranoia, out);
     }
     let mut start = WINDOW - OVERLAP;
     while start < lower.len() {
@@ -1100,17 +1108,21 @@ pub fn scan(lower: &str, paranoia: u8, out: &mut Vec<Hit>) {
         while !lower.is_char_boundary(s) {
             s += 1;
         }
-        // Begin windows at a token boundary.
-        if let Some(ws) =
-            lower[s..].find(|c: char| c.is_ascii_whitespace() || c == '\'' || c == '"')
+        // Begin windows at a token boundary (looked for in the next 64 bytes only: a value without
+        // whitespace must not make every window scan to the end).
+        if let Some(ws) = lower.as_bytes()[s..(s + 64).min(lower.len())]
+            .iter()
+            .position(|&c| c.is_ascii_whitespace() || c == b'\'' || c == b'"')
         {
-            if ws < 64 {
-                s += ws;
-            }
+            s += ws;
         }
         let mut e = (s + WINDOW).min(lower.len());
         while !lower.is_char_boundary(e) {
             e -= 1;
+        }
+        if !may_match(&lower[s..e]) {
+            start = s + WINDOW - OVERLAP;
+            continue;
         }
         let before = out.len();
         scan_one(&lower[s..e], paranoia, out);
@@ -1163,7 +1175,7 @@ mod tests {
 
     fn rules(s: &str) -> Vec<&'static str> {
         let mut out = Vec::new();
-        scan(&s.to_ascii_lowercase(), 1, &mut out);
+        scan(&s.to_ascii_lowercase(), 1, &|_| true, &mut out);
         let mut v: Vec<_> = out.iter().map(|h| h.rule.id()).collect();
         v.sort();
         v.dedup();

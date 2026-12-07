@@ -3,7 +3,23 @@
 
 use super::Hit;
 use super::rules::Rule;
+use aho_corasick::{AhoCorasick, MatchKind};
 use std::borrow::Cow;
+use std::sync::LazyLock;
+
+/// One pass over the value for each list instead of one `find` per entry.
+static ABSOLUTE_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostFirst)
+        .build(ABSOLUTE)
+        .expect("lfi absolute")
+});
+static WRAPPERS_AC: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostFirst)
+        .build(WRAPPERS)
+        .expect("lfi wrappers")
+});
 
 /// Targets that make even a single `../` an attack.
 const SENSITIVE: &[&str] = &[
@@ -93,38 +109,48 @@ const WRAPPERS: &[&str] = &[
 ];
 
 fn canonical(lower: &str) -> Cow<'_, str> {
-    if !lower.contains('\\') && !lower.contains("//") && !lower.contains("/./") {
+    let lb = lower.as_bytes();
+    if memchr::memchr(b'\\', lb).is_none()
+        && memchr::memmem::find(lb, b"//").is_none()
+        && memchr::memmem::find(lb, b"/./").is_none()
+    {
         return Cow::Borrowed(lower);
     }
-    let mut s = lower.replace('\\', "/");
-    // Keep "://" of URLs/wrappers intact while collapsing other slash runs.
-    let mut out = String::with_capacity(s.len());
-    let b = s.as_bytes();
+    // Byte-level: only ASCII '/', '\\' and '.' change, so UTF-8 stays valid.
+    let mut out: Vec<u8> = Vec::with_capacity(lb.len());
     let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'/' {
-            let colon = i > 0 && b[i - 1] == b':';
-            let mut j = i;
-            while j < b.len() && b[j] == b'/' {
-                j += 1;
-            }
-            if colon {
-                out.push_str(&s[i..j]);
-            } else {
-                out.push('/');
-            }
-            i = j;
+    while i < lb.len() {
+        let c = lb[i];
+        if c != b'/' && c != b'\\' {
+            let next = memchr::memchr2(b'/', b'\\', &lb[i..]).map_or(lb.len(), |p| i + p);
+            out.extend_from_slice(&lb[i..next]);
+            i = next;
+            continue;
+        }
+        // Keep "://" of URLs/wrappers intact while collapsing other slash runs.
+        let colon = i > 0 && lb[i - 1] == b':';
+        let mut j = i;
+        while j < lb.len() && (lb[j] == b'/' || lb[j] == b'\\') {
+            j += 1;
+        }
+        if colon {
+            out.extend(std::iter::repeat_n(b'/', j - i));
         } else {
-            let ch = s[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            out.push(b'/');
+        }
+        i = j;
+        // Drop "./" segments right after a slash.
+        while lb.get(i) == Some(&b'.') && matches!(lb.get(i + 1), Some(b'/') | Some(b'\\')) {
+            i += 2;
+            while i < lb.len() && (lb[i] == b'/' || lb[i] == b'\\') {
+                i += 1;
+            }
         }
     }
-    while out.contains("/./") {
-        out = out.replace("/./", "/");
-    }
-    s = out;
-    Cow::Owned(s)
+    Cow::Owned(
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    )
 }
 
 /// Count `..` path segments (`../`, `..;/`, `..../`, trailing `/..`).
@@ -165,15 +191,23 @@ fn traversals(s: &str) -> (usize, usize) {
 pub fn scan(lower: &str, out: &mut Vec<Hit>) {
     let s = canonical(lower);
     if s.contains("..") {
-        // Judge each path-like token on its own: separate "../x" mentions in a long text do not add up.
+        // Judge each path-like token on its own: separate "../x" mentions in a long text do not add
+        // up. Only tokens around a ".." are looked at (one pass over the value).
+        let sb = s.as_bytes();
+        let delim = |c: u8| c.is_ascii_whitespace() || matches!(c, b'"' | b'\'' | b'<' | b'>');
         let mut best: Option<(Rule, usize)> = None;
-        let mut off = 0;
-        for tok in s.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>')) {
-            let here = off;
-            off += tok.len() + 1;
-            if !tok.contains("..") {
+        let mut next_from = 0;
+        for p in memchr::memmem::find_iter(sb, b"..") {
+            if p < next_from {
                 continue;
             }
+            let here = sb[..p].iter().rposition(|&c| delim(c)).map_or(0, |q| q + 1);
+            let end = sb[p..]
+                .iter()
+                .position(|&c| delim(c))
+                .map_or(sb.len(), |q| p + q);
+            next_from = end;
+            let tok = &s[here..end];
             let (n, first) = traversals(tok);
             if n == 0 {
                 continue;
@@ -213,15 +247,12 @@ pub fn scan(lower: &str, out: &mut Vec<Hit>) {
             end: (p + 40).min(lower.len()),
         });
     }
-    for a in ABSOLUTE {
-        if let Some(p) = s.find(a) {
-            out.push(Hit {
-                rule: Rule::LfiSensitiveFile,
-                start: p.min(lower.len()),
-                end: (p + a.len()).min(lower.len()),
-            });
-            break;
-        }
+    if let Some(m) = ABSOLUTE_AC.find(&*s) {
+        out.push(Hit {
+            rule: Rule::LfiSensitiveFile,
+            start: m.start().min(lower.len()),
+            end: m.end().min(lower.len()),
+        });
     }
     let t = s.trim_start();
     if t.starts_with("etc/passwd")
@@ -236,17 +267,14 @@ pub fn scan(lower: &str, out: &mut Vec<Hit>) {
             end: lower.len().min(24),
         });
     }
-    if s.contains(':') {
-        for w in WRAPPERS {
-            if let Some(p) = s.find(w) {
-                out.push(Hit {
-                    rule: Rule::LfiWrapper,
-                    start: p.min(lower.len()),
-                    end: (p + w.len() + 24).min(lower.len()),
-                });
-                break;
-            }
-        }
+    if s.contains(':')
+        && let Some(m) = WRAPPERS_AC.find(&*s)
+    {
+        out.push(Hit {
+            rule: Rule::LfiWrapper,
+            start: m.start().min(lower.len()),
+            end: (m.end() + 24).min(lower.len()),
+        });
     }
 }
 

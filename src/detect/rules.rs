@@ -89,6 +89,12 @@ rules! {
     RceShellshock => ("rce-015", Rce, CRITICAL, 1, "Shellshock function definition () { :; };"),
     RceProtoPollution => ("rce-016", Rce, CRITICAL, 1, "Prototype pollution (__proto__[...], constructor[prototype])"),
     RceAspShell => ("rce-017", Rce, CRITICAL, 1, "ASP/VBScript web shell code (Execute(Request), Server.ScriptTimeout + On Error Resume Next, WScript.Shell)"),
+    RceJspShell => ("rce-018", Rce, CRITICAL, 1, "JSP/JSPX web shell code (Runtime.exec, ProcessBuilder, ClassLoader/defineClass or AES loader inside a scriptlet)"),
+    RceAspxShell => ("rce-019", Rce, CRITICAL, 1, "ASP/ASPX/ASHX web shell code (Process.Start, eval(Request), Assembly.Load, WScript.Shell)"),
+    RceCgiShell => ("rce-020", Rce, CRITICAL, 1, "Perl/Python/shell CGI script with an execution primitive in an upload or raw body"),
+    UploadExtension => ("upload-001", Rce, CRITICAL, 1, "Uploaded file name with a server-side script extension (incl. double extensions, NUL, ::$DATA, trailing dots); list in detect.upload_block_extensions"),
+    UploadDirScript => ("upload-002", Rce, CRITICAL, 1, "Request for a server-side script inside an upload/static directory (detect.upload_dirs)"),
+    UploadShellParam => ("upload-003", Rce, CRITICAL, 1, "Web-shell access: shell command in a cmd/c/exec/command/shell/pass parameter of a script path"),
     SsiDirective => ("ssi-001", Rce, CRITICAL, 1, "Server-side include directive (<!--#exec, <!--#include, <!--#echo ...); category rce"),
     LdapInjection => ("ldap-001", Rce, CRITICAL, 1, "LDAP filter injection (*)(|(objectclass=*)), (&(...)(!(...))), extensible match :oid:=); category rce"),
 
@@ -134,6 +140,11 @@ rules! {
     ProtoNulPath => ("proto-005", Protocol, CRITICAL, 1, "NUL byte in path"),
     ProtoNulValue => ("proto-006", Protocol, CRITICAL, 1, "NUL byte in a parameter value"),
     ProtoBadTe => ("proto-007", Protocol, CRITICAL, 1, "Malformed or obfuscated Transfer-Encoding"),
+    ProtoUndecodable => ("proto-008", Protocol, CRITICAL, 1, "Request body Content-Encoding the WAF cannot decode (unsupported coding or corrupt stream)"),
+    ProtoDecodeCap => ("proto-009", Protocol, CRITICAL, 1, "Compressed body inflates past the decompression cap (zip-bomb guard)"),
+    ProtoLimits => ("proto-010", Protocol, CRITICAL, 1, "Request exceeds inspection limits (too many parameters or JSON nested too deep); action follows detect.overflow"),
+    ProtoBudget => ("proto-011", Protocol, CRITICAL, 1, "Inspection CPU budget exhausted before the whole request was inspected; action follows detect.overflow"),
+    ProtoBadHost => ("proto-012", Protocol, CRITICAL, 1, "Host header with characters no hostname can contain"),
     MailInjection => ("mail-001", Protocol, CRITICAL, 1, "IMAP/SMTP command or mail header injection after CR/LF; category protocol"),
 
     // Scanners
