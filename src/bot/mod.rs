@@ -1141,6 +1141,9 @@ impl BotGuard {
 
     /// Serves internal endpoints under `/.denali/` (challenge verify, assets). None = not ours.
     pub fn handle_internal(&self, req: &ReqView, now_ms: u64) -> Option<http::Response<Bytes>> {
+        if req.path == challenge::WORKER_PATH {
+            return Some(worker_response());
+        }
         if req.path != VERIFY_PATH {
             return None;
         }
@@ -1339,6 +1342,29 @@ fn signature_agent_name(req: &ReqView) -> Option<&'static str> {
     } else {
         "web-bot-auth agent"
     })
+}
+
+/// The proof-of-work worker script: static, cacheable, under its own strict CSP.
+fn worker_response() -> http::Response<Bytes> {
+    let mut r = http::Response::new(Bytes::from_static(challenge::WORKER_JS.as_bytes()));
+    let h = r.headers_mut();
+    h.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/javascript; charset=utf-8"),
+    );
+    h.insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("public, max-age=86400"),
+    );
+    h.insert(
+        http::header::CONTENT_SECURITY_POLICY,
+        http::HeaderValue::from_static(challenge::WORKER_CSP),
+    );
+    h.insert(
+        "x-content-type-options",
+        http::HeaderValue::from_static("nosniff"),
+    );
+    r
 }
 
 fn simple(status: u16, ctype: &'static str, body: String) -> http::Response<Bytes> {

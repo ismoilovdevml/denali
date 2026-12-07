@@ -297,6 +297,56 @@ fn pass_cookie_can_bind_to_ja4() {
     );
 }
 
+#[test]
+fn worker_script_is_served_under_strict_csp() {
+    let g = guard(|c| c.challenge_all = true);
+    let r = g
+        .handle_internal(
+            &Req::browser("203.0.113.70", challenge::WORKER_PATH).view(),
+            T0,
+        )
+        .expect("worker path is ours");
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["content-type"],
+        "text/javascript; charset=utf-8"
+    );
+    assert_eq!(r.headers()["content-security-policy"], "default-src 'none'");
+    assert!(
+        r.headers()["cache-control"]
+            .to_str()
+            .unwrap()
+            .contains("max-age")
+    );
+    let js = std::str::from_utf8(r.body()).unwrap();
+    assert!(
+        js.contains("self.onmessage") && !js.contains("eval(") && !js.contains("importScripts")
+    );
+    // The challenge page allows exactly this worker and points at it.
+    let page = g.challenge_response(&Req::browser("203.0.113.70", "/").view(), T0);
+    let csp = page.headers()["content-security-policy"].to_str().unwrap();
+    assert!(csp.contains("worker-src 'self'") && !csp.contains("blob:") && !csp.contains("unsafe"));
+    let html = std::str::from_utf8(page.body()).unwrap();
+    assert_eq!(attr(html, "data-w"), challenge::WORKER_PATH);
+    assert!(html.contains("<progress id=\"denali-p\""));
+}
+
+/// Writes the real challenge page (token placeholder), its CSP and the worker script for the
+/// browser timing harness: `DENALI_DUMP_DIR=... cargo test --lib dump_challenge_assets -- --ignored`.
+#[test]
+#[ignore]
+fn dump_challenge_assets() {
+    let dir = std::path::PathBuf::from(std::env::var("DENALI_DUMP_DIR").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("page.html"),
+        challenge::render_page("@@TOKEN@@", 99, "/"),
+    )
+    .unwrap();
+    std::fs::write(dir.join("csp.txt"), challenge::PageAssets::new().csp).unwrap();
+    std::fs::write(dir.join("worker.js"), challenge::WORKER_JS).unwrap();
+}
+
 // ---------------------------------------------------------------------------------------------
 // Item 6: JA4 data
 
