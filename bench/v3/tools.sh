@@ -9,15 +9,17 @@ TOOLS=${TOOLS:-/data/denali/tools}; OUT=${OUT:?}; mkdir -p "$OUT"
 SYSTEMS=${*:-direct denali safeline coraza modsec}
 # Below the ephemeral range (32768+), so a client socket in TIME_WAIT can never block the bind.
 JUICE=${JUICE:-29700}; DVWA=${DVWA:-29710}
+# TAG separates container names so several systems can be measured at the same time.
+TAG=${TAG:-v3}
 RES="$OUT/results.jsonl"; : > "$RES"
 log() { echo "[$(date +%T)] $*"; }
 rec() { printf '{"system":"%s","tool":"%s","target":"%s","outcome":"%s","detail":"%s","app":"%s"}\n' "$@" >> "$RES"; log "$1 $2 $3 -> $4 ($5) app=$6"; }
 
 fresh_apps() {
-  podman rm -f denali-v3-juice denali-v3-dvwa >/dev/null 2>&1
-  podman run -d --name denali-v3-juice -p 127.0.0.1:$JUICE:3000 docker.io/bkimminich/juice-shop:latest >/dev/null
-  podman run -d --name denali-v3-dvwa -p 127.0.0.1:$DVWA:80 docker.io/vulnerables/web-dvwa:latest >/dev/null
-  for c in denali-v3-juice denali-v3-dvwa; do
+  podman rm -f denali-$TAG-juice denali-$TAG-dvwa >/dev/null 2>&1
+  podman run -d --name denali-$TAG-juice -p 127.0.0.1:$JUICE:3000 docker.io/bkimminich/juice-shop:latest >/dev/null
+  podman run -d --name denali-$TAG-dvwa -p 127.0.0.1:$DVWA:80 docker.io/vulnerables/web-dvwa:latest >/dev/null
+  for c in denali-$TAG-juice denali-$TAG-dvwa; do
     [ "$(podman inspect -f '{{.State.Running}}' $c 2>/dev/null)" = true ] || { log "$c did not start"; podman logs --tail 3 $c; return 1; }
   done
   for _ in $(seq 90); do curl -sf -o /dev/null http://127.0.0.1:$JUICE/rest/admin/application-version && break; sleep 1; done
@@ -127,5 +129,5 @@ for sys in $SYSTEMS; do
     stop_front "$sys"
   done
 done
-podman rm -f denali-v3-juice denali-v3-dvwa >/dev/null 2>&1
+podman rm -f denali-$TAG-juice denali-$TAG-dvwa >/dev/null 2>&1
 log TOOLS_DONE
