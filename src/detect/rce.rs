@@ -154,6 +154,8 @@ pub struct Rce {
 }
 
 use super::re;
+use aho_corasick::AhoCorasick;
+use std::sync::LazyLock;
 
 impl Rce {
     pub fn new() -> Self {
@@ -281,19 +283,33 @@ impl Rce {
         if let Some(m) = self.powershell.find(lower) {
             push(out, Rule::RcePowershell, m);
         }
+        // Literal gates below are necessary conditions of each regex (every match contains one
+        // of the literals), so a regex only scans values that can match it.
         if (memchr::memchr(b'(', b).is_some() || lower.contains("<?") || lower.contains("$_"))
-            && let Some(m) = self
-                .php_exec
-                .find(lower)
-                .or_else(|| self.php_eval.find(lower))
-                .or_else(|| self.php_misc.find(lower))
+            && let Some(m) = (GATE_PHP_EXEC.is_match(lower))
+                .then(|| self.php_exec.find(lower))
+                .flatten()
+                .or_else(|| {
+                    GATE_PHP_EVAL
+                        .is_match(lower)
+                        .then(|| self.php_eval.find(lower))
+                        .flatten()
+                })
+                .or_else(|| {
+                    GATE_PHP_MISC
+                        .is_match(lower)
+                        .then(|| self.php_misc.find(lower))
+                        .flatten()
+                })
         {
             push(out, Rule::RcePhpCode, m);
         }
         if let Some(m) = self.script.find(lower) {
             push(out, Rule::RceScriptCode, m);
         }
-        if let Some(m) = self.java.find(lower) {
+        if GATE_JAVA.is_match(lower)
+            && let Some(m) = self.java.find(lower)
+        {
             push(out, Rule::RceJavaExpr, m);
         }
         if (lower.contains("__proto__") || lower.contains("prototype"))
@@ -309,21 +325,18 @@ impl Rce {
         {
             push(out, Rule::SsiDirective, m);
         }
-        if (memchr::memchr(b'(', b).is_some() || lower.contains(":="))
+        if ldap_gate(b)
             && let Some(m) = self.ldap.find(lower)
         {
             push(out, Rule::LdapInjection, m);
         }
         deser_markers(text, lower, out);
-        if (lower.contains(":\"") || lower.contains(":{"))
+        if php_deser_gate(b)
             && let Some(m) = self.php_deser.find(lower)
         {
             push(out, Rule::RcePhpDeser, m);
         }
-        if (lower.contains("type")
-            || lower.contains('!')
-            || lower.contains('\n')
-            || lower.contains("system."))
+        if GATE_GADGET.is_match(lower)
             && let Some(m) = self.gadget.find(lower)
         {
             push(out, Rule::RceGadgetDeser, m);
@@ -363,6 +376,81 @@ impl Rce {
         }
         deser_markers(text, lower, out);
     }
+}
+
+fn gate(lits: &[&str]) -> AhoCorasick {
+    AhoCorasick::new(lits).expect("rce gate")
+}
+static GATE_PHP_EXEC: LazyLock<AhoCorasick> =
+    LazyLock::new(|| gate(&["system", "exec", "passthru", "popen", "proc_open"]));
+static GATE_PHP_EVAL: LazyLock<AhoCorasick> = LazyLock::new(|| gate(&["eval", "assert"]));
+static GATE_PHP_MISC: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    gate(&[
+        "<?",
+        "phpinfo",
+        "create_function",
+        "include",
+        "require",
+        "call_user_func",
+        "$_",
+    ])
+});
+static GATE_JAVA: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    gate(&[
+        "java.",
+        "getruntime",
+        "processbuilder",
+        "#_memberaccess",
+        "ognlcontext",
+        "#context",
+        "%{",
+        "(#",
+        "classloader",
+        "getclass",
+        "scriptenginemanager",
+    ])
+});
+static GATE_GADGET: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    gate(&[
+        "$type",
+        "@type",
+        "_type",
+        "!!",
+        "!ruby/",
+        "tag:yaml.org",
+        "cos\n",
+        "cposix\n",
+        "csubprocess\n",
+        "c__builtin__\n",
+        "cbuiltins\n",
+        "objectdataprovider",
+        "system.diagnostics.process,",
+        "typeconfusedelegate",
+    ])
+});
+
+fn next_non_space(b: &[u8], i: usize) -> Option<u8> {
+    b[i..].iter().copied().find(|c| !c.is_ascii_whitespace())
+}
+
+/// Necessary condition of the LDAP regex: `( &|!`, `) (`, `* )`, `:=` or `objectclass`.
+fn ldap_gate(b: &[u8]) -> bool {
+    memchr::memchr3_iter(b'(', b')', b'*', b).any(|i| {
+        let n = next_non_space(b, i + 1);
+        match b[i] {
+            b'(' => matches!(n, Some(b'&' | b'|' | b'!')),
+            b')' => n == Some(b'('),
+            _ => n == Some(b')'),
+        }
+    }) || memchr::memmem::find(b, b":=").is_some()
+        || memchr::memmem::find(b, b"objectclass").is_some()
+}
+
+/// Necessary condition of the PHP-serialization regex: `o:` / `c:` followed by a digit.
+fn php_deser_gate(b: &[u8]) -> bool {
+    memchr::memchr_iter(b':', b).any(|i| {
+        i > 0 && matches!(b[i - 1], b'o' | b'c') && b.get(i + 1).is_some_and(u8::is_ascii_digit)
+    })
 }
 
 fn deser_markers(text: &str, lower: &str, out: &mut Vec<Hit>) {
@@ -504,6 +592,18 @@ fn arg_looks_shell(b: &[u8], i: usize) -> bool {
             && rest[1] == b':'
             && rest[0].is_ascii_alphabetic()
             && matches!(rest[2], b'\\' | b'/'))
+}
+
+/// The whole value is a shell command line (`id`, `ls -la /`, `cat /etc/passwd`): used for the
+/// `shell.php?cmd=...` web-shell access check, where no metacharacter precedes the command.
+pub fn looks_like_command(lower: &str) -> bool {
+    let t = lower.trim();
+    if t.len() < 2 {
+        return false;
+    }
+    let mut out = Vec::new();
+    shell_commands(&format!(";{t}"), &mut out);
+    !out.is_empty()
 }
 
 fn shell_commands(lower: &str, out: &mut Vec<Hit>) {

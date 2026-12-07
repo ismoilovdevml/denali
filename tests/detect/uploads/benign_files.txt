@@ -1,0 +1,11 @@
+# <file name> TAB <content>; ⏎ = newline. Real-world upload content that must stay clean.
+index.html	<!doctype html><html><head><title>Shop</title><link rel="stylesheet" href="/static/app.css"></head><body><h1>Welcome</h1><script src="/static/app.js"></script></body></html>
+app.js	import { render } from "./ui.js";⏎export function run(cmd) { return fetch("/api/run", { method: "POST", body: JSON.stringify({ cmd }) }).then((r) => r.json()); }⏎
+style.css	body { font-family: system-ui, sans-serif; } .exec-summary { color: #333; } @media (max-width: 600px) { .nav { display: none; } }
+data.json	{"orders":[{"id":1,"status":"shipped","note":"Leave at door; ring bell"},{"id":2,"status":"pending"}]}
+export.csv	id,name,email,comment⏎1,Ali Valiyev,ali@example.com,"Great service; fast delivery"⏎2,Olga,olga@example.com,"Price < 100, ok"⏎
+template.ejs	<h1><%= title %></h1><ul><% items.forEach(function(i){ %><li><%= i.name %></li><% }) %></ul>
+page.jsp.txt	<%@ page contentType="text/html;charset=UTF-8" %><html><body>${message}</body></html>
+notes.md	# Deploy⏎Run `npm install` then `npm start`. Use Runtime settings from the admin page.⏎
+build.log	[INFO] Building module core⏎[INFO] exec-maven-plugin: running tests⏎[INFO] BUILD SUCCESS⏎
+README.txt	Contact us at support@example.com. Office hours 9:00-18:00 (Mon-Fri).

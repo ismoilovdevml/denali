@@ -10,6 +10,8 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::time::Instant;
 
+mod audit;
+
 const CHROME_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 struct Req {
@@ -135,10 +137,13 @@ fn load(rel: &str) -> Vec<String> {
         .collect()
 }
 
+/// Corpus tests check detection logic, so the wall-clock CPU budget is off (debug builds are slow);
+/// `timing` and `audit::cpu_budget_is_enforced` cover the budget.
 fn engine(paranoia: u8) -> Engine {
     Engine::new(&DetectConfig {
         paranoia,
         llm_paths: vec!["/api/chat".into()],
+        cpu_budget_ms: 0.0,
         ..Default::default()
     })
 }
@@ -727,10 +732,105 @@ fn percentile(v: &mut [f64], p: f64) -> f64 {
     v[((v.len() as f64 - 1.0) * p).round() as usize]
 }
 
+/// Large-body corpus for the timing table: (name, content-type, body) at the given size.
+fn big_bodies(size: usize) -> Vec<(&'static str, &'static str, Vec<u8>)> {
+    let values = load("benign.txt");
+    let fill = |unit: &dyn Fn(usize) -> String, head: &str, tail: &str| {
+        // Whole units only, so every document stays well-formed.
+        let mut s = String::from(head);
+        let mut i = 0;
+        loop {
+            let u = unit(i);
+            if s.len() + u.len() + tail.len() > size {
+                break;
+            }
+            s.push_str(&u);
+            i += 1;
+        }
+        s.push_str(tail);
+        s.into_bytes()
+    };
+    // Form: the benign corpus as one long message field (worst case: dense quotes, code, SQL words).
+    let form = fill(&|i| enc(&values[i % values.len()]) + "+", "message=", "");
+    let notes = [
+        "It's O'Reilly's \"best\" book; 5 stars (would buy again) & recommend",
+        "Delivery to 12 Amir Temur St., apt #4 - call before 9:00",
+        "<b>Gift</b> wrap please, it's for my mother's birthday :)",
+    ];
+    let json = fill(
+        &|i| {
+            format!(
+                r#"{{"id":{i},"customer":"Customer {i}","email":"user{i}@example.com","tags":["vip","repeat"],"note":{},"total":{}.50}},"#,
+                json_string(notes[i % notes.len()]),
+                i * 7 % 1000
+            )
+        },
+        r#"{"items":["#,
+        r#"{}]}"#,
+    );
+    // JSON whose strings are the benign corpus (every value distinct within one cycle).
+    let json_corpus = fill(
+        &|i| format!("{},", json_string(&values[i % values.len()])),
+        r#"{"comments":["#,
+        r#""end"]}"#,
+    );
+    let text = fill(&|i| values[i % values.len()].clone() + "\n", "", "");
+    let blob = "QUJDRGVmZ2hpamtsbW5vcHFyc3R1dnd4eXo0NTY3ODkwKy8".repeat(4);
+    let b64_form = fill(&|_| blob.clone(), "file=", "");
+    let b64_json = fill(
+        &|i| format!(r#"{{"name":"scan-{i}.png","data":"{}"}},"#, blob.repeat(20)),
+        r#"{"files":["#,
+        r#"{}]}"#,
+    );
+    // Natural technical prose: the project README as a plain-text body.
+    let readme = include_str!("../../README.md");
+    let markdown = fill(&|_| readme.to_string(), "", "");
+    vec![
+        ("text markdown", "text/plain", markdown),
+        ("json records", "application/json", json),
+        ("json corpus", "application/json", json_corpus),
+        ("form prose", "application/x-www-form-urlencoded", form),
+        ("text prose", "text/plain", text),
+        ("form base64", "application/x-www-form-urlencoded", b64_form),
+        ("json base64", "application/json", b64_json),
+    ]
+}
+
 #[test]
 #[ignore]
 fn timing() {
     let e = engine(1);
+    let budget = Engine::new(&DetectConfig {
+        llm_paths: vec!["/api/chat".into()],
+        ..Default::default()
+    });
+    println!(
+        "\n{:<14} {:>7} {:>10} {:>10} {:>9} default budget",
+        "body", "size", "p50 ms", "max ms", "findings"
+    );
+    for size in [64 * 1024, 512 * 1024, 1024 * 1024] {
+        for (name, ct, body) in big_bodies(size) {
+            let r = Req::post("/api/v1/import", ct, body);
+            let iters = if size > 512 * 1024 { 20 } else { 40 };
+            let mut samples = Vec::with_capacity(iters);
+            let mut n = 0;
+            for _ in 0..iters {
+                let t = Instant::now();
+                n = std::hint::black_box(inspect(&e, &r)).len();
+                samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            let p50 = percentile(&mut samples, 0.50);
+            let max = percentile(&mut samples, 1.0);
+            let with_budget: Vec<String> = inspect(&budget, &r)
+                .into_iter()
+                .map(|f| f.rule_id)
+                .collect();
+            println!(
+                "{name:<14} {:>5}KB {p50:>10.2} {max:>10.2} {n:>9} {with_budget:?}",
+                r.body.len() / 1024
+            );
+        }
+    }
     let benign = Req::get(
         "/api/v1/products/123",
         "q=running+shoes&page=2&sort=price_asc&lang=en&utm_source=google",
@@ -752,58 +852,6 @@ fn timing() {
     .header("cookie", "session=6f1c2a9e8b7d4c3f");
     let json_body = br#"{"user":{"name":"Ali Valiyev","email":"ali@example.com","bio":"Backend developer from Tashkent. I like Rust, Go & coffee."},"items":[{"sku":"A-1","qty":2,"note":"gift wrap please"}],"coupon":"SAVE20"}"#.to_vec();
     let json = Req::post("/api/v1/orders", "application/json", json_body);
-    // 1 MiB urlencoded form: realistic prose (benign) and the same with an attack at the very end.
-    let prose = load("benign.txt").join(" ");
-    let mut big = String::from("message=");
-    let kb: usize = std::env::var("DENALI_BIG_KB")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(1024);
-    while big.len() < kb * 1024 {
-        big.push_str(&enc(&prose));
-    }
-    big.truncate(kb * 1024);
-    while big.ends_with('%') || big.as_bytes()[big.len() - 2] == b'%' {
-        big.pop();
-    }
-    let big_benign = Req::post(
-        "/contact",
-        "application/x-www-form-urlencoded",
-        big.clone().into_bytes(),
-    );
-    let big_attack = Req::post(
-        "/contact",
-        "application/x-www-form-urlencoded",
-        format!(
-            "{big}&c={}",
-            enc("' union select username,password from users--")
-        )
-        .into_bytes(),
-    );
-    let big_b64 = Req::post(
-        "/upload",
-        "application/x-www-form-urlencoded",
-        format!("blob={}", "QUJDRGVmZ2g".repeat(95_000)).into_bytes(),
-    );
-    for (name, r, iters) in [
-        ("1 MiB form benign", &big_benign, 30),
-        ("1 MiB form + attack", &big_attack, 30),
-        ("1 MiB base64 field", &big_b64, 30),
-    ] {
-        let mut samples = Vec::with_capacity(iters);
-        let mut n = 0;
-        for _ in 0..iters {
-            let t = Instant::now();
-            n = std::hint::black_box(inspect(&e, r)).len();
-            samples.push(t.elapsed().as_secs_f64() * 1000.0);
-        }
-        let p50 = percentile(&mut samples, 0.50);
-        let max = percentile(&mut samples, 1.0);
-        println!(
-            "{name:<20} {} KB  p50 {p50:7.2} ms  max {max:7.2} ms  findings {n}",
-            r.body.len() / 1024
-        );
-    }
     for (name, r) in [
         ("benign GET", &benign),
         ("attack GET", &attack),

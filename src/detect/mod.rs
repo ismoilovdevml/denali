@@ -6,6 +6,7 @@
 //! -> rule gating (paranoia, disabled_rules) -> one finding per (value, category), strongest wins.
 
 mod b64;
+mod body;
 mod extract;
 mod lfi;
 mod misc;
@@ -17,6 +18,7 @@ pub mod rules;
 mod scanner;
 mod sqli;
 mod ssrf;
+mod upload;
 mod xss;
 
 use crate::core::{Category, Finding, Location, ReqView};
@@ -24,6 +26,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use extract::{Item, Kind, Source};
 use rules::Rule;
 use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +40,46 @@ pub struct DetectConfig {
     pub llm_paths: Vec<String>,
     /// Upper bound on findings returned per request.
     pub max_findings: usize,
+    /// What an inspection-limit finding (too many parameters, JSON too deep, CPU budget spent)
+    /// does: `block` (scores like a critical rule) or `log` (recorded with score 0).
+    pub overflow: Overflow,
+    /// Wall-clock budget for inspecting one request, in milliseconds; 0 disables it. When it runs
+    /// out, inspection stops with a `proto-011` finding whose action follows `overflow`. The
+    /// default leaves headroom for a 512 KiB (default inspect limit) body of dense, code-like text,
+    /// which costs 30-40 ms on a 2-vCPU-class VM; typical requests take 5-50 µs.
+    pub cpu_budget_ms: f64,
+    /// Largest decompressed body inspected (`Content-Encoding` gzip/deflate/br); keep it equal to
+    /// `server.inspect_body_bytes`. A body that inflates past it is flagged (`proto-009`).
+    pub max_decompressed_bytes: usize,
+    /// Largest decompression ratio accepted once the output passes 64 KiB (zip-bomb guard).
+    pub max_decompress_ratio: u32,
+    /// Per-path false-positive tuning: `[[detect.exclusion]]` tables.
+    pub exclusion: Vec<Exclusion>,
+    /// Multipart file names with any of these extensions are blocked (`upload-001`); double
+    /// extensions (`x.php.jpg`) and NUL / `;` / `::$DATA` / trailing-dot tricks are unwrapped.
+    pub upload_block_extensions: Vec<String>,
+    /// Directories that hold user files: requesting a server-side script there is blocked
+    /// (`upload-002`).
+    pub upload_dirs: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Overflow {
+    #[default]
+    Block,
+    Log,
+}
+
+/// Drop findings of `rules` (ids, `*` globs allowed) on requests whose normalized path matches one
+/// of `paths` (`*` globs). `locations` (optional) narrows it to parameters: `body:content`,
+/// `query:q`, `header:x-note`, `cookie:theme`, `path`; a bare `body` means every body parameter.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Exclusion {
+    pub paths: Vec<String>,
+    pub rules: Vec<String>,
+    pub locations: Vec<String>,
 }
 
 impl Default for DetectConfig {
@@ -47,6 +90,19 @@ impl Default for DetectConfig {
             disabled_rules: vec![],
             llm_paths: vec![],
             max_findings: 32,
+            overflow: Overflow::Block,
+            cpu_budget_ms: 50.0,
+            max_decompressed_bytes: 512 * 1024,
+            max_decompress_ratio: 100,
+            exclusion: vec![],
+            upload_block_extensions: upload::DEFAULT_BLOCK_EXTENSIONS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            upload_dirs: upload::DEFAULT_UPLOAD_DIRS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
         }
     }
 }
@@ -281,9 +337,13 @@ fn kind_mask(kind: Kind) -> u16 {
         Kind::Segment => SQLI | XSS | RCE | SSTI | JNDI | NOSQLI | CRLF | OAST,
         Kind::Xml => XXE | JNDI | OAST | RCE,
         Kind::File => 0,
-        Kind::UserAgent | Kind::Referer => SQLI | XSS | RCE | LFI | SSTI | JNDI | OAST,
+        Kind::UserAgent => SQLI | XSS | RCE | LFI | SSTI | JNDI | OAST,
+        Kind::Referer => SQLI | XSS | RCE | LFI | SSTI | JNDI | OAST | SSRF,
         Kind::Forward => SQLI | XSS | RCE | LFI | SSTI | JNDI | OAST | CRLF,
         Kind::Custom => SQLI | XSS | RCE | LFI | SSTI | JNDI | NOSQLI | CRLF | OAST,
+        Kind::UrlHeader => SQLI | XSS | RCE | LFI | SSTI | JNDI | NOSQLI | CRLF | OAST | SSRF,
+        Kind::Host => SQLI | XSS | RCE | SSTI | JNDI | CRLF | OAST,
+        Kind::PathUrl => SSRF,
         Kind::OtherHeader => JNDI | RCE | OAST,
     }
 }
@@ -292,14 +352,157 @@ fn kind_mask(kind: Kind) -> u16 {
 fn base64_candidate(item: &Item) -> bool {
     matches!(
         item.kind,
-        Kind::Value | Kind::Path | Kind::Segment | Kind::Custom | Kind::Forward
+        Kind::Value | Kind::Path | Kind::Segment | Kind::Custom | Kind::Forward | Kind::UrlHeader
     ) && item.source != Source::Cookie
+}
+
+/// Values at least this long check the CPU budget between analyzers, not only between values.
+const LONG_VALUE: usize = 8 * 1024;
+
+/// `*` / `?` glob over bytes (iterative, linear in practice: one backtrack point).
+fn glob(pat: &str, s: &str) -> bool {
+    let (p, s) = (pat.as_bytes(), s.as_bytes());
+    let (mut pi, mut si) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while si < s.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, si));
+            pi += 1;
+        } else if let Some((sp, ss)) = star {
+            pi = sp + 1;
+            si = ss + 1;
+            star = Some((sp, ss + 1));
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LocKind {
+    Path,
+    Query,
+    Body,
+    Header,
+    Cookie,
+}
+
+/// An `[[detect.exclusion]]` compiled once at engine build: path globs, a per-rule bitmap and
+/// location matchers.
+struct CompiledExclusion {
+    paths: Vec<String>,
+    /// Indexed by `Rule as usize`.
+    rules: Vec<bool>,
+    locations: Vec<(LocKind, Option<String>)>,
+}
+
+impl CompiledExclusion {
+    fn new(x: &Exclusion) -> Self {
+        let pats: Vec<String> = x
+            .rules
+            .iter()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .collect();
+        let rules = Rule::ALL
+            .iter()
+            .map(|r| pats.iter().any(|p| glob(p, r.def().id)))
+            .collect();
+        let locations = x
+            .locations
+            .iter()
+            .filter_map(|l| {
+                let l = l.trim();
+                let (k, name) = match l.split_once(':') {
+                    Some((k, n)) => (k, Some(n.to_string())),
+                    None => (l, None),
+                };
+                let kind = match k.to_ascii_lowercase().as_str() {
+                    "path" => LocKind::Path,
+                    "query" | "args" => LocKind::Query,
+                    "body" => LocKind::Body,
+                    "header" => LocKind::Header,
+                    "cookie" => LocKind::Cookie,
+                    other => {
+                        tracing::warn!(
+                            "detect.exclusion: unknown location kind {other:?}, ignored"
+                        );
+                        return None;
+                    }
+                };
+                let name = name.map(|n| {
+                    if kind == LocKind::Header {
+                        n.to_ascii_lowercase()
+                    } else {
+                        n
+                    }
+                });
+                Some((kind, name))
+            })
+            .collect();
+        Self {
+            paths: x.paths.iter().map(|p| p.trim().to_string()).collect(),
+            rules,
+            locations,
+        }
+    }
+
+    fn covers(&self, rule: Rule, loc: &Location) -> bool {
+        if !self.rules[rule as usize] {
+            return false;
+        }
+        if self.locations.is_empty() {
+            return true;
+        }
+        let (kind, name) = match loc {
+            Location::Path => (LocKind::Path, None),
+            Location::Query(n) => (LocKind::Query, Some(n.as_str())),
+            Location::Body(n) => (LocKind::Body, Some(n.as_str())),
+            Location::Header(n) => (LocKind::Header, Some(n.as_str())),
+            Location::Cookie(n) => (LocKind::Cookie, Some(n.as_str())),
+            Location::Connection => return false,
+        };
+        self.locations.iter().any(|(k, n)| {
+            *k == kind
+                && match (n, name) {
+                    (None, _) => true,
+                    (Some(p), Some(v)) => glob(p, v),
+                    (Some(_), None) => false,
+                }
+        })
+    }
+}
+
+/// Per-request state shared by the analysis steps.
+struct Ctx<'e> {
+    llm: bool,
+    deadline: Option<Instant>,
+    excl: Vec<&'e CompiledExclusion>,
+    budget_hit: bool,
+}
+
+impl Ctx<'_> {
+    fn out_of_time(&mut self) -> bool {
+        if !self.budget_hit
+            && let Some(d) = self.deadline
+            && Instant::now() >= d
+        {
+            self.budget_hit = true;
+        }
+        self.budget_hit
+    }
 }
 
 pub struct Engine {
     cfg: DetectConfig,
     /// Indexed by `Rule as usize`.
     enabled: Vec<bool>,
+    exclusions: Vec<CompiledExclusion>,
+    llm_paths: Vec<String>,
+    uploads: upload::Uploads,
     prefilter: AhoCorasick,
     xss: xss::Xss,
     rce: rce::Rce,
@@ -333,6 +536,22 @@ impl Engine {
                 ..cfg.clone()
             },
             enabled,
+            exclusions: cfg.exclusion.iter().map(CompiledExclusion::new).collect(),
+            uploads: upload::Uploads::new(&cfg.upload_block_extensions, &cfg.upload_dirs),
+            llm_paths: cfg
+                .llm_paths
+                .iter()
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    let n = body::normalize_path(p);
+                    // Keep a configured trailing slash out of the prefix test.
+                    if n.len() > 1 {
+                        n.trim_end_matches('/').to_string()
+                    } else {
+                        n
+                    }
+                })
+                .collect(),
             prefilter,
             xss: xss::Xss::new(),
             rce: rce::Rce::new(),
@@ -363,66 +582,200 @@ impl Engine {
         if !self.cfg.enabled {
             return findings;
         }
+        let deadline = (self.cfg.cpu_budget_ms > 0.0)
+            .then(|| Instant::now() + Duration::from_secs_f64(self.cfg.cpu_budget_ms / 1000.0));
+        let path = body::normalize_path(req.path);
+        let mut ctx = Ctx {
+            llm: self.llm_paths.iter().any(|p| path.starts_with(p.as_str())),
+            deadline,
+            excl: self
+                .exclusions
+                .iter()
+                .filter(|x| x.paths.iter().any(|p| glob(p, &path)))
+                .collect(),
+            budget_hit: false,
+        };
         let mut proto = Vec::new();
         protocol::check_request(req, &mut proto);
         for (rule, header, evidence) in proto {
-            if self.on(rule) {
-                let location = if header.is_empty() {
-                    Location::Path
-                } else {
-                    Location::Header(header.to_string())
-                };
-                findings.push(make_finding(rule, location, evidence));
-            }
+            let location = if header.is_empty() {
+                Location::Path
+            } else {
+                Location::Header(header.to_string())
+            };
+            self.push(&ctx, rule, location, evidence, &mut findings);
         }
         for (name, _) in req.headers.iter() {
-            if scanner::SCANNER_HEADERS.contains(&name.as_str()) && self.on(Rule::ScanHeader) {
-                findings.push(make_finding(
+            if scanner::SCANNER_HEADERS.contains(&name.as_str()) {
+                self.push(
+                    &ctx,
                     Rule::ScanHeader,
                     Location::Header(name.as_str().to_string()),
                     name.as_str().to_string(),
-                ));
+                    &mut findings,
+                );
                 break;
             }
         }
-        let llm = !self.cfg.llm_paths.is_empty()
-            && self
-                .cfg
-                .llm_paths
-                .iter()
-                .any(|p| !p.is_empty() && req.path.starts_with(p.as_str()));
-        let items = extract::collect(req);
+        let decoded = body::decode(
+            req,
+            self.cfg.max_decompressed_bytes,
+            self.cfg.max_decompress_ratio,
+        );
+        if let Some((rule, evidence)) = &decoded.issue {
+            self.push(
+                &ctx,
+                *rule,
+                Location::Header("content-encoding".into()),
+                evidence.clone(),
+                &mut findings,
+            );
+        }
+        let collected = extract::collect(req, &decoded.bytes, decoded.truncated);
+        if let Some(what) = &collected.overflow {
+            self.push(
+                &ctx,
+                Rule::ProtoLimits,
+                Location::Connection,
+                what.clone(),
+                &mut findings,
+            );
+        }
+        self.upload_checks(&ctx, &path, &collected, &mut findings);
         let mut hits: Vec<Hit> = Vec::new();
-        for item in &items {
+        for item in &collected.items {
+            if ctx.out_of_time() {
+                break;
+            }
             hits.clear();
-            self.analyze(item, llm, &mut hits, &mut findings);
+            self.analyze(item, &mut ctx, &mut hits, &mut findings);
             if findings.len() >= self.cfg.max_findings {
                 findings.truncate(self.cfg.max_findings);
                 break;
             }
         }
+        if ctx.budget_hit {
+            let evidence = format!(
+                "inspection stopped after {:.1} ms (budget {} ms)",
+                deadline
+                    .map(|d| {
+                        let start = d - Duration::from_secs_f64(self.cfg.cpu_budget_ms / 1000.0);
+                        start.elapsed().as_secs_f64() * 1000.0
+                    })
+                    .unwrap_or(0.0),
+                self.cfg.cpu_budget_ms
+            );
+            findings.truncate(self.cfg.max_findings.saturating_sub(1));
+            self.push(
+                &ctx,
+                Rule::ProtoBudget,
+                Location::Connection,
+                evidence,
+                &mut findings,
+            );
+        }
         findings
     }
 
-    fn analyze(&self, item: &Item, llm: bool, hits: &mut Vec<Hit>, findings: &mut Vec<Finding>) {
+    /// Dangerous upload names, scripts requested from upload directories, `shell.php?cmd=id`.
+    fn upload_checks(
+        &self,
+        ctx: &Ctx,
+        path: &str,
+        collected: &extract::Collected,
+        findings: &mut Vec<Finding>,
+    ) {
+        for (field, name) in &collected.filenames {
+            if let Some(ext) = self.uploads.blocked_filename(name) {
+                self.push(
+                    ctx,
+                    Rule::UploadExtension,
+                    Location::Body(format!("{field}:filename")),
+                    format!("{name} (.{ext})"),
+                    findings,
+                );
+            }
+        }
+        if self.uploads.script_in_upload_dir(path) {
+            self.push(
+                ctx,
+                Rule::UploadDirScript,
+                Location::Path,
+                path.to_string(),
+                findings,
+            );
+        }
+        if upload::script_path(path)
+            && let Some(item) = collected.items.iter().find(|i| {
+                i.kind == Kind::Value
+                    && matches!(i.source, Source::Query | Source::Body | Source::Json)
+                    && upload::cmd_param(&i.name)
+                    && rce::looks_like_command(&normalize::normalize(&i.value).lower)
+            })
+        {
+            self.push(
+                ctx,
+                Rule::UploadShellParam,
+                item.location(),
+                format!("{}={}", item.name, item.value),
+                findings,
+            );
+        }
+    }
+
+    /// Gate (enabled, exclusions) and record one finding.
+    fn push(
+        &self,
+        ctx: &Ctx,
+        rule: Rule,
+        location: Location,
+        evidence: String,
+        out: &mut Vec<Finding>,
+    ) {
+        if !self.on(rule) || ctx.excl.iter().any(|x| x.covers(rule, &location)) {
+            return;
+        }
+        let mut f = make_finding(rule, location, evidence);
+        if matches!(rule, Rule::ProtoLimits | Rule::ProtoBudget)
+            && self.cfg.overflow == Overflow::Log
+        {
+            f.score = 0;
+        }
+        out.push(f);
+    }
+
+    fn analyze(
+        &self,
+        item: &Item,
+        ctx: &mut Ctx,
+        hits: &mut Vec<Hit>,
+        findings: &mut Vec<Finding>,
+    ) {
         let norm = normalize::normalize(&item.value);
         if item.kind == Kind::File {
             self.rce.scan_file(&norm.text, &norm.lower, hits);
+            upload::shell_content(&norm.lower, hits);
             if norm.lower.contains("<!") {
                 self.misc.xxe(&norm.lower, hits);
             }
             if !hits.is_empty() {
                 let tagged: Vec<(Hit, &str)> = hits.iter().map(|h| (*h, &*norm.text)).collect();
-                self.emit(item, &tagged, findings);
+                self.emit(ctx, item, &tagged, findings);
             }
             return;
         }
-        self.scan_text(item, &norm, llm, hits);
+        self.scan_text(item, &norm, ctx, hits);
         let mut tagged: Vec<(Hit, &str)> = hits.iter().map(|h| (*h, &*norm.text)).collect();
 
         // Second pass over an encoded form of the whole value: base64, or UTF-7 XML.
-        let decoded: Option<String> = if base64_candidate(item) {
-            b64::decode_text(&item.value)
+        let decoded: Option<String> = if ctx.budget_hit {
+            None
+        } else if base64_candidate(item) {
+            // Only form/query decoding turned a literal '+' into a space.
+            b64::decode_text(
+                &item.value,
+                matches!(item.source, Source::Query | Source::Body),
+            )
         } else if item.kind == Kind::Xml
             && (norm.lower.contains("utf-7") || norm.lower.contains("+adw"))
         {
@@ -433,15 +786,21 @@ impl Engine {
         let norm2 = decoded.as_deref().map(normalize::normalize);
         let mut hits2 = Vec::new();
         if let Some(n2) = &norm2 {
-            self.scan_text(item, n2, llm, &mut hits2);
+            self.scan_text(item, n2, ctx, &mut hits2);
             tagged.extend(hits2.iter().map(|h| (*h, &*n2.text)));
         }
         if !tagged.is_empty() {
-            self.emit(item, &tagged, findings);
+            self.emit(ctx, item, &tagged, findings);
         }
     }
 
-    fn scan_text(&self, item: &Item, norm: &normalize::Normalized, llm: bool, hits: &mut Vec<Hit>) {
+    fn scan_text(
+        &self,
+        item: &Item,
+        norm: &normalize::Normalized,
+        ctx: &mut Ctx,
+        hits: &mut Vec<Hit>,
+    ) {
         let lower: &str = &norm.lower;
         let pl = self.cfg.paranoia;
         let allowed = kind_mask(item.kind);
@@ -451,6 +810,15 @@ impl Engine {
             // Best-fit line breaks (U+560D ...) only exist outside ASCII.
             (self.triggers(lower) | if lower.is_ascii() { 0 } else { CRLF }) & allowed
         };
+        // Long values check the budget between analyzers.
+        let long = lower.len() >= LONG_VALUE;
+        macro_rules! budget {
+            () => {
+                if long && ctx.out_of_time() {
+                    return;
+                }
+            };
+        }
 
         if norm.had_nul
             && matches!(
@@ -468,40 +836,57 @@ impl Engine {
             self.scanner.user_agent(lower, hits);
         }
         if mask & SQLI != 0 {
-            sqli::scan(lower, pl, hits);
+            sqli::scan(lower, pl, &|w: &str| self.triggers(w) & SQLI != 0, hits);
+            budget!();
         }
         if mask & XSS != 0 {
             self.xss.scan(lower, pl, hits);
+            budget!();
         }
         if mask & RCE != 0 {
             let shell = !matches!(item.kind, Kind::Xml | Kind::OtherHeader);
             self.rce.scan(&norm.text, lower, &item.name, shell, hits);
+            budget!();
         }
         if mask & LFI != 0 {
             lfi::scan(lower, hits);
+            budget!();
         }
         if mask & SSRF != 0 {
-            ssrf::scan(lower, pl, norm.invisible.mapped > 0, hits);
+            // Routing/URL headers: intranet referers and dev hosts are normal there.
+            let header = matches!(item.kind, Kind::Referer | Kind::UrlHeader);
+            ssrf::scan(lower, pl, norm.invisible.mapped > 0, header, hits);
         }
         if mask & SSTI != 0 {
             self.misc.ssti(lower, hits);
         }
         if mask & JNDI != 0 {
             self.misc.jndi(lower, hits);
+            budget!();
         }
         if mask & XXE != 0 {
             self.misc.xxe(lower, hits);
         }
         if mask & NOSQLI != 0 || item.kind == Kind::Key && lower.contains('$') {
             self.misc.nosqli(lower, item.kind == Kind::Key, hits);
+            budget!();
         }
         if mask & CRLF != 0 {
-            protocol::crlf(lower, item.source == Source::Body, hits);
+            protocol::crlf(
+                lower,
+                matches!(item.source, Source::Body | Source::Json),
+                hits,
+            );
         }
         if mask & OAST != 0 {
             self.scanner.oast(lower, hits);
         }
-        if llm && matches!(item.kind, Kind::Value) {
+        if matches!(item.kind, Kind::Value | Kind::Xml)
+            && matches!(item.source, Source::Body | Source::Json)
+        {
+            upload::shell_content(lower, hits);
+        }
+        if ctx.llm && matches!(item.kind, Kind::Value) {
             self.prompt.scan(lower, norm.invisible, hits);
         }
         for h in hits.iter_mut() {
@@ -510,11 +895,12 @@ impl Engine {
         }
     }
 
-    fn emit(&self, item: &Item, hits: &[(Hit, &str)], findings: &mut Vec<Finding>) {
+    fn emit(&self, ctx: &Ctx, item: &Item, hits: &[(Hit, &str)], findings: &mut Vec<Finding>) {
         // Strongest enabled hit per category; prompt-injection signals add up (each is only a warning).
+        let location = item.location();
         let mut best: Vec<(Category, Hit, &str)> = Vec::new();
         for &(h, text) in hits {
-            if !self.on(h.rule) {
+            if !self.on(h.rule) || ctx.excl.iter().any(|x| x.covers(h.rule, &location)) {
                 continue;
             }
             let d = h.rule.def();
@@ -536,7 +922,7 @@ impl Engine {
         }
         for (_, h, text) in best {
             let evidence = normalize::excerpt(text, h.start, h.end);
-            findings.push(make_finding(h.rule, item.location(), evidence));
+            findings.push(make_finding(h.rule, location.clone(), evidence));
         }
     }
 

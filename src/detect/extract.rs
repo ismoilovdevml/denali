@@ -2,25 +2,36 @@
 //! cookies and a few headers. Values are decoded once here (form semantics); deeper decoding
 //! happens in `normalize`.
 
+use super::body::{self, BodyType};
 use super::normalize::{form_decode, percent_decode};
 use crate::core::{Location, ReqView};
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 
-const MAX_ITEMS: usize = 512;
-const MAX_JSON_DEPTH: usize = 20;
+/// Distinct values inspected per request (a repeated value at the same place counts once). Each
+/// costs one pass of the analyzers (~0.25 µs for a short value), so the total stays linear and
+/// small; past this, `proto-010` is reported instead of silently skipping the rest.
+pub const MAX_ITEMS: usize = 8192;
+/// Values longer than this are not deduplicated (hashing them is not worth it).
+const DEDUP_MAX_LEN: usize = 4096;
+/// JSON nesting reported as an anomaly (values past it are still extracted: the scanner is flat).
+pub const MAX_JSON_DEPTH: usize = 64;
 const MAX_FILE_INSPECT: usize = 64 * 1024;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
     Path,
     Query,
     Body,
+    /// A JSON body (string values and keys).
+    Json,
     Cookie,
     Header,
 }
 
 /// What a value is; decides which analyzers run on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     /// Parameter value (query, form, JSON string, multipart field, cookie).
     Value,
@@ -41,6 +52,14 @@ pub enum Kind {
     Custom,
     /// Well-known structured header (Accept, Authorization, sec-*, ...): only JNDI / Shellshock.
     OtherHeader,
+    /// Host header value.
+    Host,
+    /// Header that carries a URL or host for routing (X-Forwarded-Host, X-Original-URL,
+    /// Forwarded host=, custom X-*-Url): injection analyzers plus SSRF.
+    UrlHeader,
+    /// URL or IP host embedded in the path (`/proxy/http://...`, `/fetch/169.254.169.254/...`):
+    /// SSRF only, the path itself is inspected as `Path`.
+    PathUrl,
 }
 
 pub struct Item<'a> {
@@ -56,7 +75,7 @@ impl Item<'_> {
         match self.source {
             Source::Path => Location::Path,
             Source::Query => Location::Query(n),
-            Source::Body => Location::Body(n),
+            Source::Body | Source::Json => Location::Body(n),
             Source::Cookie => Location::Cookie(n),
             Source::Header => Location::Header(n),
         }
@@ -68,11 +87,45 @@ fn plain_key(k: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b' '))
 }
 
-fn push<'a>(out: &mut Vec<Item<'a>>, item: Item<'a>) -> bool {
-    if out.len() >= MAX_ITEMS {
+/// Extracted values plus whether an inspection limit was hit.
+#[derive(Default)]
+pub struct Collected<'a> {
+    pub items: Vec<Item<'a>>,
+    /// Which limit was exceeded (evidence for `proto-010`).
+    pub overflow: Option<String>,
+    /// (form field, file name) of every multipart file part.
+    pub filenames: Vec<(String, String)>,
+    /// Keyed (per-process random) hashes of (source, kind, name, value) already collected: bulk
+    /// bodies repeat values, and each distinct one is analyzed once.
+    seen: HashSet<u64>,
+    hasher: RandomState,
+}
+
+impl<'a> Collected<'a> {
+    fn full(&self) -> bool {
+        self.items.len() >= MAX_ITEMS
+    }
+    fn flag(&mut self, what: String) {
+        if self.overflow.is_none() {
+            self.overflow = Some(what);
+        }
+    }
+}
+
+fn push<'a>(out: &mut Collected<'a>, item: Item<'a>) -> bool {
+    if item.value.len() <= DEDUP_MAX_LEN
+        && !out.seen.insert(
+            out.hasher
+                .hash_one((item.source, item.kind, &item.name, &item.value)),
+        )
+    {
+        return true;
+    }
+    if out.full() {
+        out.flag(format!("more than {MAX_ITEMS} distinct values"));
         return false;
     }
-    out.push(item);
+    out.items.push(item);
     true
 }
 
@@ -121,7 +174,7 @@ fn split_params(s: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-fn parse_urlencoded<'a>(s: &'a str, source: Source, out: &mut Vec<Item<'a>>) {
+fn parse_urlencoded<'a>(s: &'a str, source: Source, out: &mut Collected<'a>) {
     // Raw, unencoded input (`cmd=1 && ls`, `Ex"&"ecute(...)`) is cut apart by `&`; when a piece
     // does not look like a parameter at all, also inspect the whole string as one value.
     let mut malformed = false;
@@ -181,45 +234,193 @@ fn parse_urlencoded<'a>(s: &'a str, source: Source, out: &mut Vec<Item<'a>>) {
     }
 }
 
-fn walk_json<'a>(v: &serde_json::Value, name: &str, depth: usize, out: &mut Vec<Item<'a>>) {
-    if depth > MAX_JSON_DEPTH || out.len() >= MAX_ITEMS {
-        return;
+/// Decode a JSON string body (between the quotes). Borrows when there are no escapes.
+fn json_string<'a>(raw: &'a [u8]) -> Cow<'a, str> {
+    if !raw.contains(&b'\\') {
+        return match std::str::from_utf8(raw) {
+            Ok(s) => Cow::Borrowed(s),
+            Err(_) => String::from_utf8_lossy(raw),
+        };
     }
-    match v {
-        serde_json::Value::String(s) => {
-            push(
-                out,
-                Item {
-                    source: Source::Body,
-                    name: Cow::Owned(name.to_string()),
-                    kind: Kind::Value,
-                    value: Cow::Owned(s.clone()),
-                },
-            );
+    let hex4 = |b: &[u8]| -> Option<u32> {
+        if b.len() < 4 {
+            return None;
         }
-        serde_json::Value::Array(a) => {
-            for x in a {
-                walk_json(x, name, depth + 1, out);
-            }
+        let s = std::str::from_utf8(&b[..4]).ok()?;
+        u32::from_str_radix(s, 16).ok()
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let c = raw[i];
+        if c != b'\\' || i + 1 >= raw.len() {
+            out.push(c);
+            i += 1;
+            continue;
         }
-        serde_json::Value::Object(m) => {
-            for (k, x) in m {
-                if !plain_key(k) {
-                    push(
-                        out,
-                        Item {
-                            source: Source::Body,
-                            name: Cow::Owned(k.clone()),
-                            kind: Kind::Key,
-                            value: Cow::Owned(k.clone()),
-                        },
-                    );
+        let e = raw[i + 1];
+        i += 2;
+        let ch = match e {
+            b'n' => '\n',
+            b'r' => '\r',
+            b't' => '\t',
+            b'b' => '\u{8}',
+            b'f' => '\u{c}',
+            b'u' => match hex4(&raw[i..]) {
+                Some(hi) => {
+                    i += 4;
+                    if (0xD800..0xDC00).contains(&hi)
+                        && raw.get(i) == Some(&b'\\')
+                        && raw.get(i + 1) == Some(&b'u')
+                        && let Some(lo) = hex4(&raw[i + 2..])
+                        && (0xDC00..0xE000).contains(&lo)
+                    {
+                        i += 6;
+                        char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00))
+                            .unwrap_or('\u{FFFD}')
+                    } else {
+                        char::from_u32(hi).unwrap_or('\u{FFFD}')
+                    }
                 }
-                walk_json(x, k, depth + 1, out);
+                None => 'u',
+            },
+            other => other as char,
+        };
+        let mut buf = [0u8; 4];
+        out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+    }
+    Cow::Owned(match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
+/// Streaming JSON value extraction: one linear pass, no DOM. Emits every string value (named by
+/// its nearest key, like before) and every unusual key. Lenient: a document cut by the inspect
+/// limit yields all complete strings (plus the cut one). Returns false on a syntax error, so the
+/// caller can fall back to inspecting the raw text of a malformed (non-truncated) body.
+fn scan_json<'a>(b: &'a [u8], truncated: bool, out: &mut Collected<'a>) -> bool {
+    // (is_object, name for values at this level)
+    let mut stack: Vec<(bool, Cow<'a, str>)> = Vec::with_capacity(16);
+    let mut expect_key = false;
+    let mut done = false;
+    let mut ok = true;
+    let mut i = 0;
+    let n = b.len();
+    let name_of = |stack: &Vec<(bool, Cow<'a, str>)>| -> Cow<'a, str> {
+        stack
+            .last()
+            .map(|(_, n)| n.clone())
+            .unwrap_or(Cow::Borrowed(""))
+    };
+    while i < n {
+        let c = b[i];
+        match c {
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                i += 1;
+                continue;
+            }
+            _ if done => {
+                ok = false;
+                break;
+            }
+            b'{' | b'[' => {
+                let name = name_of(&stack);
+                stack.push((c == b'{', name));
+                expect_key = c == b'{';
+                if stack.len() > MAX_JSON_DEPTH {
+                    out.flag(format!("JSON nested deeper than {MAX_JSON_DEPTH}"));
+                }
+                i += 1;
+            }
+            b'}' | b']' => {
+                match stack.pop() {
+                    Some((obj, _)) if obj == (c == b'}') => {}
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+                expect_key = false;
+                done = stack.is_empty();
+                i += 1;
+            }
+            b',' => {
+                expect_key = matches!(stack.last(), Some((true, _)));
+                i += 1;
+            }
+            b':' => {
+                expect_key = false;
+                i += 1;
+            }
+            b'"' => {
+                let start = i + 1;
+                let mut j = start;
+                let end = loop {
+                    match memchr::memchr2(b'"', b'\\', &b[j..]) {
+                        Some(p) if b[j + p] == b'\\' => j = (j + p + 2).min(n),
+                        Some(p) => break Some(j + p),
+                        None => break None,
+                    }
+                };
+                let (raw, next) = match end {
+                    Some(e) => (&b[start..e], e + 1),
+                    None => {
+                        ok = truncated;
+                        (&b[start.min(n)..], n)
+                    }
+                };
+                let s = json_string(raw);
+                if expect_key && matches!(stack.last(), Some((true, _))) {
+                    if !plain_key(&s)
+                        && !push(
+                            out,
+                            Item {
+                                source: Source::Json,
+                                name: s.clone(),
+                                kind: Kind::Key,
+                                value: s.clone(),
+                            },
+                        )
+                    {
+                        return true;
+                    }
+                    if let Some(top) = stack.last_mut() {
+                        top.1 = s;
+                    }
+                    expect_key = false;
+                } else {
+                    if !s.is_empty()
+                        && !push(
+                            out,
+                            Item {
+                                source: Source::Json,
+                                name: name_of(&stack),
+                                kind: Kind::Value,
+                                value: s,
+                            },
+                        )
+                    {
+                        return true;
+                    }
+                    done = stack.is_empty();
+                }
+                i = next;
+            }
+            b'-' | b'0'..=b'9' | b't' | b'f' | b'n' => {
+                while i < n && (b[i].is_ascii_alphanumeric() || matches!(b[i], b'-' | b'+' | b'.'))
+                {
+                    i += 1;
+                }
+                done = stack.is_empty();
+            }
+            _ => {
+                ok = false;
+                break;
             }
         }
-        _ => {}
     }
+    ok && (stack.is_empty() || truncated)
 }
 
 fn header_param<'h>(h: &'h str, key: &str) -> Option<&'h str> {
@@ -242,7 +443,7 @@ fn header_param<'h>(h: &'h str, key: &str) -> Option<&'h str> {
     None
 }
 
-fn parse_multipart<'a>(body: &'a [u8], ct: &str, out: &mut Vec<Item<'a>>) {
+fn parse_multipart<'a>(body: &'a [u8], ct: &str, truncated: bool, out: &mut Collected<'a>) {
     let Some(boundary) = header_param(ct, "boundary") else {
         return;
     };
@@ -251,7 +452,15 @@ fn parse_multipart<'a>(body: &'a [u8], ct: &str, out: &mut Vec<Item<'a>>) {
     }
     let delim = format!("--{boundary}");
     let finder = memchr::memmem::Finder::new(delim.as_bytes());
-    let positions: Vec<usize> = finder.find_iter(body).collect();
+    let mut positions: Vec<usize> = finder.find_iter(body).collect();
+    // A body cut by the inspect limit has no closing delimiter: inspect the last part as it is.
+    if truncated
+        && positions
+            .last()
+            .is_some_and(|&p| p + delim.len() < body.len())
+    {
+        positions.push(body.len());
+    }
     for w in positions.windows(2) {
         let part = &body[w[0] + delim.len()..w[1]];
         let part = part
@@ -279,6 +488,12 @@ fn parse_multipart<'a>(body: &'a [u8], ct: &str, out: &mut Vec<Item<'a>>) {
                 }
                 if let Some(f) = header_param(line, "filename") {
                     filename = Some(f.to_string());
+                } else if let Some(f) = header_param(line, "filename*") {
+                    // RFC 5987: charset'lang'percent-encoded
+                    let v = f.rsplit('\'').next().unwrap_or(f);
+                    filename = Some(
+                        String::from_utf8_lossy(&percent_decode(v.as_bytes(), false)).into_owned(),
+                    );
                 }
             }
         }
@@ -292,6 +507,9 @@ fn parse_multipart<'a>(body: &'a [u8], ct: &str, out: &mut Vec<Item<'a>>) {
                     value: Cow::Owned(name.clone()),
                 },
             );
+        }
+        if let Some(f) = &filename {
+            out.filenames.push((name.clone(), f.clone()));
         }
         match filename {
             Some(f) => {
@@ -329,122 +547,100 @@ fn parse_multipart<'a>(body: &'a [u8], ct: &str, out: &mut Vec<Item<'a>>) {
                 );
             }
         }
-        if out.len() >= MAX_ITEMS {
+        if out.full() {
             return;
         }
     }
 }
 
-fn parse_body<'a>(req: &ReqView<'a>, out: &mut Vec<Item<'a>>) {
-    let body = req.body;
+fn parse_body<'a>(req: &ReqView<'_>, body: &'a [u8], truncated: bool, out: &mut Collected<'a>) {
     if body.is_empty() {
         return;
     }
     let ct = req.content_type().to_ascii_lowercase();
-    let first = body
-        .iter()
-        .find(|b| !b.is_ascii_whitespace())
-        .copied()
-        .unwrap_or(0);
-    if ct.contains("x-www-form-urlencoded") {
-        if let Ok(s) = std::str::from_utf8(body) {
-            parse_urlencoded(s, Source::Body, out);
-        } else {
-            let s = String::from_utf8_lossy(body).into_owned();
-            let mut tmp = Vec::new();
-            parse_urlencoded(&s, Source::Body, &mut tmp);
-            for it in tmp {
-                push(
-                    out,
-                    Item {
-                        source: it.source,
-                        name: Cow::Owned(it.name.into_owned()),
-                        kind: it.kind,
-                        value: Cow::Owned(it.value.into_owned()),
-                    },
-                );
-            }
-        }
-        return;
-    }
-    if ct.contains("multipart/form-data") {
-        parse_multipart(body, req.content_type(), out);
-        return;
-    }
-    if ct.contains("json")
-        || (ct.is_empty() || ct.starts_with("text/plain")) && (first == b'{' || first == b'[')
-    {
-        match serde_json::from_slice::<serde_json::Value>(body) {
-            Ok(v) => walk_json(&v, "", 0, out),
-            Err(_) => {
-                push(
-                    out,
-                    Item {
-                        source: Source::Body,
-                        name: Cow::Borrowed(""),
-                        kind: Kind::Value,
-                        value: String::from_utf8_lossy(body),
-                    },
-                );
-            }
-        }
-        return;
-    }
-    if ct.contains("xml")
-        || first == b'<' && (body.starts_with(b"<?xml") || body.starts_with(b"<!"))
-    {
-        let doc = String::from_utf8_lossy(body);
-        xml_values(&doc, out);
-        push(
-            out,
-            Item {
-                source: Source::Body,
-                name: Cow::Borrowed("xml"),
-                kind: Kind::Xml,
-                value: doc,
-            },
-        );
-        return;
-    }
-    let binary = ct.starts_with("image/")
-        || ct.starts_with("audio/")
-        || ct.starts_with("video/")
-        || ct.starts_with("font/")
-        || ct.contains("octet-stream")
-        || ct.contains("protobuf")
-        || ct.contains("grpc")
-        || ct.contains("zip");
-    if binary {
-        // Only look for serialized-object markers in binary bodies.
+    let whole = |out: &mut Collected<'a>| {
         push(
             out,
             Item {
                 source: Source::Body,
                 name: Cow::Borrowed(""),
-                kind: Kind::File,
-                value: String::from_utf8_lossy(&body[..body.len().min(MAX_FILE_INSPECT)]),
+                kind: Kind::Value,
+                value: String::from_utf8_lossy(body),
             },
         );
-        return;
+    };
+    match body::body_type(&ct, body) {
+        BodyType::Form => {
+            if let Ok(s) = std::str::from_utf8(body) {
+                parse_urlencoded(s, Source::Body, out);
+            } else {
+                let s = String::from_utf8_lossy(body).into_owned();
+                let mut tmp = Collected::default();
+                parse_urlencoded(&s, Source::Body, &mut tmp);
+                for it in tmp.items {
+                    push(
+                        out,
+                        Item {
+                            source: it.source,
+                            name: Cow::Owned(it.name.into_owned()),
+                            kind: it.kind,
+                            value: Cow::Owned(it.value.into_owned()),
+                        },
+                    );
+                }
+                if let Some(o) = tmp.overflow {
+                    out.flag(o);
+                }
+            }
+        }
+        BodyType::Multipart => parse_multipart(body, req.content_type(), truncated, out),
+        BodyType::Json => {
+            if !scan_json(body, truncated, out) {
+                // Malformed JSON: whatever the backend makes of it, inspect the raw text too.
+                whole(out);
+            }
+        }
+        BodyType::Xml => {
+            let doc = String::from_utf8_lossy(body);
+            // Sniffed (undeclared) markup may be an HTML fragment or a raw payload such as
+            // `<script>...</script>`: inspect the text as a whole value too.
+            if !ct.contains("xml") {
+                whole(out);
+            }
+            xml_values(&doc, out);
+            push(
+                out,
+                Item {
+                    source: Source::Body,
+                    name: Cow::Borrowed("xml"),
+                    kind: Kind::Xml,
+                    value: doc,
+                },
+            );
+        }
+        BodyType::File => {
+            // Only look for serialized-object markers and web shells in binary bodies.
+            push(
+                out,
+                Item {
+                    source: Source::Body,
+                    name: Cow::Borrowed(""),
+                    kind: Kind::File,
+                    value: String::from_utf8_lossy(&body[..body.len().min(MAX_FILE_INSPECT)]),
+                },
+            );
+        }
+        BodyType::Text => whole(out),
     }
-    push(
-        out,
-        Item {
-            source: Source::Body,
-            name: Cow::Borrowed(""),
-            kind: Kind::Value,
-            value: String::from_utf8_lossy(body),
-        },
-    );
 }
 
 /// Text nodes, CDATA and attribute values of an XML/SOAP document (simple, lenient scanner).
-fn xml_values(doc: &str, out: &mut Vec<Item<'_>>) {
+fn xml_values(doc: &str, out: &mut Collected<'_>) {
     let b = doc.as_bytes();
     let mut i = 0;
     let mut current = String::new();
     let mut emitted = 0;
-    let mut emit = |out: &mut Vec<Item<'_>>, name: &str, v: &str| {
+    let mut emit = |out: &mut Collected<'_>, name: &str, v: &str| {
         let v = v.trim();
         if v.is_empty() || emitted >= 256 {
             return;
@@ -553,7 +749,6 @@ fn structured_header(name: &str) -> bool {
                 | "pragma"
                 | "connection"
                 | "keep-alive"
-                | "origin"
                 | "upgrade"
                 | "upgrade-insecure-requests"
                 | "te"
@@ -589,22 +784,75 @@ fn structured_header(name: &str) -> bool {
 fn header_kind(name: &str) -> Option<Kind> {
     Some(match name {
         "user-agent" => Kind::UserAgent,
-        "referer" => Kind::Referer,
-        "x-forwarded-for" | "x-forwarded-host" | "x-real-ip" | "x-client-ip" | "forwarded"
-        | "true-client-ip" | "x-originating-ip" | "x-host" | "x-original-url" | "x-rewrite-url"
-        | "x-forwarded-server" => Kind::Forward,
-        "cookie" | "content-length" | "content-type" | "transfer-encoding" | "host" => return None,
+        "referer" | "origin" => Kind::Referer,
+        "host" => Kind::Host,
+        "x-forwarded-for" | "x-real-ip" | "x-client-ip" | "forwarded" | "true-client-ip"
+        | "x-originating-ip" => Kind::Forward,
+        "x-forwarded-host" | "x-host" | "x-original-host" | "x-original-url" | "x-rewrite-url"
+        | "x-forwarded-server" => Kind::UrlHeader,
+        "cookie" | "content-length" | "content-type" | "transfer-encoding" => return None,
         n if structured_header(n) => Kind::OtherHeader,
+        n if n.ends_with("-url") || n.ends_with("-uri") || n.ends_with("-host") => Kind::UrlHeader,
         _ => Kind::Custom,
     })
 }
 
-pub fn collect<'a>(req: &ReqView<'a>) -> Vec<Item<'a>> {
-    let mut out: Vec<Item<'a>> = Vec::with_capacity(16);
+/// `host=` parameters of an RFC 7239 `Forwarded` header.
+fn forwarded_hosts(v: &str) -> impl Iterator<Item = &str> {
+    v.split([';', ',']).filter_map(|p| {
+        let (k, val) = p.split_once('=')?;
+        k.trim()
+            .eq_ignore_ascii_case("host")
+            .then(|| val.trim().trim_matches('"'))
+            .filter(|h| !h.is_empty())
+    })
+}
+
+/// Start of a URL (`http:`, `gopher:` ...) or an IP host in a path segment: everything from there
+/// to the end of the path is judged as an SSRF target.
+fn path_url_start(seg: &str) -> bool {
+    let d = form_decode(seg);
+    let d = d.trim_start_matches(['/', '\\']);
+    if let Some(c) = d.find(':') {
+        let scheme = &d[..c];
+        let rest = &d[c + 1..];
+        if (2..=16).contains(&scheme.len())
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+            && (rest.is_empty() || rest.starts_with(['/', '\\']))
+        {
+            return true;
+        }
+    }
+    if d.starts_with('[') {
+        return d.contains(']');
+    }
+    // Dotted IPv4 (any radix per part), optional :port.
+    let host = match d.rsplit_once(':') {
+        Some((h, p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => h,
+        _ => d,
+    };
+    let parts: Vec<&str> = host.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && (p.bytes().all(|b| b.is_ascii_digit())
+                    || p.strip_prefix("0x")
+                        .is_some_and(|x| x.bytes().all(|b| b.is_ascii_hexdigit())))
+        })
+}
+
+pub fn collect<'a>(req: &ReqView<'a>, body: &'a [u8], truncated: bool) -> Collected<'a> {
+    let mut out = Collected {
+        items: Vec::with_capacity(16),
+        ..Default::default()
+    };
     if !req.path.is_empty() && req.path != "/" {
         // Without the leading slash: payloads appended to "/" then start at a token boundary.
         let p = req.path.strip_prefix('/').unwrap_or(req.path);
-        out.push(Item {
+        out.items.push(Item {
             source: Source::Path,
             name: Cow::Borrowed(""),
             kind: Kind::Path,
@@ -616,7 +864,7 @@ pub fn collect<'a>(req: &ReqView<'a>) -> Vec<Item<'a>> {
                     !(c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~'))
                 });
                 if special && seg.len() > 1 {
-                    out.push(Item {
+                    out.items.push(Item {
                         source: Source::Path,
                         name: Cow::Borrowed(""),
                         kind: Kind::Segment,
@@ -624,6 +872,20 @@ pub fn collect<'a>(req: &ReqView<'a>) -> Vec<Item<'a>> {
                     });
                 }
             }
+        }
+        // First segment that starts a URL or is an IP host: judge the rest of the path as a target.
+        let mut off = 0;
+        for seg in p.split('/').take(32) {
+            if seg.len() > 1 && path_url_start(seg) {
+                out.items.push(Item {
+                    source: Source::Path,
+                    name: Cow::Borrowed(""),
+                    kind: Kind::PathUrl,
+                    value: Cow::Borrowed(&p[off..]),
+                });
+                break;
+            }
+            off += seg.len() + 1;
         }
     }
     if !req.query.is_empty() {
@@ -673,6 +935,20 @@ pub fn collect<'a>(req: &ReqView<'a>) -> Vec<Item<'a>> {
         if value.is_empty() {
             continue;
         }
+        if n == "forwarded" {
+            let hosts: Vec<String> = forwarded_hosts(&value).map(str::to_string).collect();
+            for h in hosts {
+                push(
+                    &mut out,
+                    Item {
+                        source: Source::Header,
+                        name: Cow::Borrowed(n),
+                        kind: Kind::UrlHeader,
+                        value: Cow::Owned(h),
+                    },
+                );
+            }
+        }
         if !push(
             &mut out,
             Item {
@@ -685,7 +961,7 @@ pub fn collect<'a>(req: &ReqView<'a>) -> Vec<Item<'a>> {
             break;
         }
     }
-    parse_body(req, &mut out);
+    parse_body(req, body, truncated, &mut out);
     out
 }
 
@@ -703,18 +979,100 @@ mod tests {
 
     #[test]
     fn xml_text_nodes() {
-        let mut out = Vec::new();
+        let mut out = Collected::default();
         xml_values(
             "<?xml version=\"1.0\"?><a x=\"1' or '1'='1\"><b>hello</b><![CDATA[<script>]]></a>",
             &mut out,
         );
         let v: Vec<_> = out
+            .items
             .iter()
             .map(|i| (i.name.to_string(), i.value.to_string()))
             .collect();
         assert!(v.contains(&("x".into(), "1' or '1'='1".into())), "{v:?}");
         assert!(v.contains(&("b".into(), "hello".into())));
         assert!(v.iter().any(|(_, x)| x == "<script>"), "{v:?}");
+    }
+
+    fn json(doc: &str, truncated: bool) -> (bool, Vec<(String, String, bool)>, Option<String>) {
+        let mut out = Collected::default();
+        let ok = scan_json(doc.as_bytes(), truncated, &mut out);
+        let v = out
+            .items
+            .iter()
+            .map(|i| (i.name.to_string(), i.value.to_string(), i.kind == Kind::Key))
+            .collect();
+        (ok, v, out.overflow)
+    }
+
+    #[test]
+    fn json_streaming() {
+        let (ok, v, _) = json(
+            r#"{"user":{"name":"Ali","tags":["a","b\u0022c"],"$where":"x"},"n":1.5e3,"t":true,"q":"x","q":"' or 1"}"#,
+            false,
+        );
+        assert!(ok);
+        let pairs: Vec<(&str, &str)> = v.iter().filter(|x| !x.2).map(|x| (&*x.0, &*x.1)).collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("name", "Ali"),
+                ("tags", "a"),
+                ("tags", "b\"c"),
+                ("$where", "x"),
+                ("q", "x"),
+                ("q", "' or 1")
+            ]
+        );
+        assert!(v.iter().any(|x| x.2 && x.1 == "$where"));
+        // Truncated: complete strings plus the cut one, no error.
+        let (ok, v, _) = json(r#"{"a":["one","two","thr"#, true);
+        assert!(ok);
+        assert_eq!(
+            v.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(),
+            ["one", "two", "thr"]
+        );
+        // Malformed (not truncated) is reported, trailing garbage too.
+        assert!(!json(r#"{"a":"b""#, false).0);
+        assert!(!json(r#"{"a":"b"} ' or 1=1--"#, false).0);
+        assert!(!json(r#"{"a":"b"]"#, false).0);
+        assert!(json(r#"["a", 1, null, {"b": [true]}]"#, false).0);
+        assert!(
+            json(&format!("{}{}", "[".repeat(70), "]".repeat(70)), false)
+                .2
+                .is_some()
+        );
+        assert!(
+            json(&format!("{}{}", "[".repeat(60), "]".repeat(60)), false)
+                .2
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn path_urls() {
+        for s in [
+            "http:",
+            "gopher:",
+            "http%3A%2F%2Fx",
+            "169.254.169.254",
+            "127.0.0.1:22",
+            "[::1]",
+            "0x7f.0.0.1",
+        ] {
+            assert!(path_url_start(s), "{s}");
+        }
+        for s in [
+            "api",
+            "v1.2.3.4",
+            "10:30",
+            "c:",
+            "2130706433",
+            "urn:isbn:1",
+            "1.2.3",
+        ] {
+            assert!(!path_url_start(s), "{s}");
+        }
     }
 
     #[test]

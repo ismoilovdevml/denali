@@ -66,15 +66,15 @@ fn printable(bytes: &[u8]) -> Option<String> {
     ok.then(|| text.into_owned())
 }
 
-/// Decode `s` if it is a whole base64 value that decodes to text.
-pub fn decode_text(s: &str) -> Option<String> {
+/// Decode `s` if it is a whole base64 value that decodes to text. `plus_spaces`: the value went
+/// through form decoding, which turns an unencoded '+' into a space.
+pub fn decode_text(s: &str, plus_spaces: bool) -> Option<String> {
     let s = s.trim();
-    // Form decoding turns an unencoded '+' into a space; undo that for base64 candidates.
     if s.contains(' ') {
-        if s.contains("  ") || s.len() > MAX_LEN {
+        if !plus_spaces || s.contains("  ") || s.len() > MAX_LEN {
             return None;
         }
-        return decode_text(&s.replace(' ', "+"));
+        return decode_text(&s.replace(' ', "+"), false);
     }
     if s.len() < MIN_LEN || s.len() > MAX_LEN {
         return None;
@@ -148,19 +148,35 @@ mod tests {
     #[test]
     fn decodes_payloads() {
         assert_eq!(
-            decode_text("PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==").as_deref(),
+            decode_text("PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", true).as_deref(),
             Some("<script>alert(1)</script>")
         );
-        assert_eq!(decode_text("KGFsZXJ0KSgxKQ").as_deref(), Some("(alert)(1)"));
-        assert_eq!(decode_text("DQpRVUlUDQo").as_deref(), Some("\r\nQUIT\r\n"));
-        assert_eq!(decode_text("JyBvciAxPTEtLQ").as_deref(), Some("' or 1=1--"));
         assert_eq!(
-            decode_text("PGltZyBzcmM9eCBvbmVycm9yPWFsZXJ0KGRvY3VtZW50LmRvbWFpbik L2FsbA")
-                .as_deref(),
+            decode_text("KGFsZXJ0KSgxKQ", true).as_deref(),
+            Some("(alert)(1)")
+        );
+        assert_eq!(
+            decode_text("DQpRVUlUDQo", true).as_deref(),
+            Some("\r\nQUIT\r\n")
+        );
+        assert_eq!(
+            decode_text("JyBvciAxPTEtLQ", true).as_deref(),
+            Some("' or 1=1--")
+        );
+        assert_eq!(
+            decode_text(
+                "PGltZyBzcmM9eCBvbmVycm9yPWFsZXJ0KGRvY3VtZW50LmRvbWFpbik L2FsbA",
+                true
+            )
+            .as_deref(),
             Some("<img src=x onerror=alert(document.domain)>/all")
         );
         assert!(
-            decode_text("PDxzY3IAaXB0L3NyYz1odHRwOi8veHNzLmNvbS94c3MuanM+PC9zY3JpcHQ").is_some()
+            decode_text(
+                "PDxzY3IAaXB0L3NyYz1odHRwOi8veHNzLmNvbS94c3MuanM+PC9zY3JpcHQ",
+                true
+            )
+            .is_some()
         );
     }
 
@@ -177,7 +193,7 @@ mod tests {
             "f47ac10b58cc4372a5670e02b2c3d479",
             "Zm9v",
         ] {
-            assert_eq!(decode_text(s), None, "{s}");
+            assert_eq!(decode_text(s, true), None, "{s}");
         }
     }
 

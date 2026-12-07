@@ -1,0 +1,13 @@
+# <path> TAB <query>: web-shell access.
+/uploads/shell.php	cmd=id
+/uploads/shell.php	
+/upload/x.jsp	c=whoami
+/files/cmd.aspx	cmd=dir
+/images/logo.php.jpg	
+/static/s.php;.jpg	
+/media/x.phtml	
+/wp-content/uploads/2026/12/wp.php	c=uname -a
+/blog/index.php	cmd=cat /etc/passwd
+/admin/tools.jsp	exec=ls -la /
+/x.aspx	command=whoami
+/cgi.php	pass=id

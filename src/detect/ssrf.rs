@@ -4,6 +4,7 @@
 
 use super::Hit;
 use super::rules::Rule;
+use std::borrow::Cow;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -160,21 +161,88 @@ pub fn classify_host(host: &str) -> HostClass {
     if h.ends_with(".localhost") || h.ends_with(".localtest.me") || h.ends_with(".lvh.me") {
         return HostClass::Loopback;
     }
-    // Wildcard DNS services that resolve an embedded IP: 127.0.0.1.nip.io, 10-0-0-1.sslip.io
-    for suffix in [".nip.io", ".sslip.io", ".xip.io", ".nip.direct"] {
-        if let Some(prefix) = h.strip_suffix(suffix) {
-            let labels: Vec<&str> = prefix.split('.').collect();
-            let cand = if labels.len() >= 4 {
-                labels[labels.len() - 4..].join(".")
-            } else {
-                labels.last().unwrap_or(&"").replace('-', ".")
-            };
-            if let Some(ip) = parse_ipv4_loose(&cand) {
-                return classify_v4(ip);
-            }
+    // Wildcard DNS services that resolve an embedded IP: 127.0.0.1.nip.io, app-10-0-0-1.sslip.io,
+    // 7f000001.nip.io (hex), --1.sslip.io (IPv6 with dashes).
+    for suffix in [
+        ".nip.io",
+        ".sslip.io",
+        ".xip.io",
+        ".nip.direct",
+        ".traefik.me",
+    ] {
+        if let Some(prefix) = h.strip_suffix(suffix)
+            && let Some(c) = wildcard_dns(prefix)
+        {
+            return c;
         }
     }
     HostClass::Public
+}
+
+fn wildcard_dns(prefix: &str) -> Option<HostClass> {
+    let labels: Vec<&str> = prefix.split('.').collect();
+    if labels.len() >= 4
+        && let Some(ip) = parse_ipv4_loose(&labels[labels.len() - 4..].join("."))
+    {
+        return Some(classify_v4(ip));
+    }
+    let last = *labels.last()?;
+    if last.contains("--") {
+        let v6 = last.replace('-', ":");
+        let v6 = v6.rsplit_once("::").map(|(a, b)| {
+            // Drop a leading name part: "app-" + "--1" -> "::1".
+            let a = a
+                .rsplit(':')
+                .take_while(|x| x.bytes().all(|c| c.is_ascii_hexdigit()))
+                .collect::<Vec<_>>();
+            let a: Vec<&str> = a.into_iter().rev().collect();
+            format!("{}::{b}", a.join(":"))
+        })?;
+        if let Ok(ip) = v6.parse::<Ipv6Addr>() {
+            return Some(classify_v6(ip));
+        }
+    }
+    let parts: Vec<&str> = last.split('-').collect();
+    if parts.len() >= 4
+        && let Some(ip) = parse_ipv4_loose(&parts[parts.len() - 4..].join("."))
+    {
+        return Some(classify_v4(ip));
+    }
+    let tail = parts.last()?;
+    if tail.len() == 8
+        && tail.bytes().all(|c| c.is_ascii_hexdigit())
+        && let Ok(v) = u32::from_str_radix(tail, 16)
+    {
+        return Some(classify_v4(Ipv4Addr::from(v)));
+    }
+    None
+}
+
+/// Schemes WHATWG URL parsers treat as "special": any mix of `/` and `\` (or none) may follow the
+/// colon and the authority still starts there (`http:\\127.0.0.1`, `http:/127.0.0.1`).
+const SPECIAL: &[&str] = &["http", "https", "ws", "wss", "ftp"];
+
+/// Rewrite the scheme separator of a special-scheme URL to `://`.
+fn canon_url(t: &str) -> Cow<'_, str> {
+    let Some(c) = t.find(':') else {
+        return Cow::Borrowed(t);
+    };
+    if !SPECIAL.contains(&&t[..c]) {
+        return Cow::Borrowed(t);
+    }
+    let rest = &t[c + 1..];
+    let n = rest
+        .bytes()
+        .take_while(|&b| b == b'/' || b == b'\\')
+        .count();
+    if &rest[..n] == "//" {
+        return Cow::Borrowed(t);
+    }
+    let after = &rest[n..];
+    if n == 0 && !after.starts_with(|ch: char| ch.is_ascii_alphanumeric() || ch == '[') {
+        return Cow::Borrowed(t);
+    }
+    Cow::Owned(format!("{}://{after}", &t[..c]))
 }
 
 /// Parse `scheme://[userinfo@]host[:port]/...` (or `//host`); returns (scheme, host, end of authority).
@@ -290,19 +358,87 @@ fn service_port(p: u16) -> bool {
     )
 }
 
-fn host_rule(host: &str, auth: &str, obfuscated: bool) -> Option<Rule> {
+/// Endpoints of admin consoles and internal services: a loopback URL that names one is an SSRF
+/// probe even on a dev-looking port.
+const INTERNAL_PATHS: &[&str] = &[
+    "/admin",
+    "/server-status",
+    "/server-info",
+    "/actuator",
+    "/manager/",
+    "/console",
+    "/jolokia",
+    "/debug/",
+    "/_cluster",
+    "/_cat/",
+    "/_nodes",
+    "/containers/",
+    "/phpmyadmin",
+    "/.env",
+    "/env",
+    "/api/v1/namespaces",
+    "/v2/keys",
+    "/computemetadata",
+];
+
+/// How the URL was found: a parameter value (strict) or a routing header such as Referer (dev
+/// hosts and intranet addresses are normal there).
+#[derive(Clone, Copy)]
+struct Ctx {
+    header: bool,
+    obfuscated: bool,
+    /// Bare `host[:port]` without a scheme: `localhost` in a settings field is not a URL fetch.
+    bare: bool,
+}
+
+/// `auth`: text up to the end of the authority; `path`: what follows it.
+fn host_rule(host: &str, auth: &str, path: &str, ctx: Ctx) -> Option<Rule> {
     let c = classify_host(host);
     // `user@host` tricks are evasion, not a pasted dev URL.
     let userinfo = auth.rsplit("//").next().unwrap_or(auth).contains('@');
-    if c == HostClass::Loopback
-        && plain_loopback(host)
-        && !userinfo
-        && !obfuscated
-        && !port_in(auth).is_some_and(service_port)
-    {
-        return Some(Rule::SsrfPlainLoopback);
+    if c == HostClass::Loopback && plain_loopback(host) && !userinfo && !ctx.obfuscated {
+        let port = port_in(auth);
+        if (ctx.header || ctx.bare) && !port.is_some_and(service_port) {
+            return Some(Rule::SsrfPlainLoopback);
+        }
+        // Developers paste `http://localhost:3000/...`; the web server on the box itself (default
+        // port), an internal service port or an admin endpoint is a target.
+        let default_port = port.is_none_or(|p| p == 80 || p == 443);
+        let internal = INTERNAL_PATHS.iter().any(|p| path.starts_with(p));
+        if !default_port && !internal && !port.is_some_and(service_port) {
+            return Some(Rule::SsrfPlainLoopback);
+        }
+        return Some(Rule::SsrfLoopback);
+    }
+    if ctx.header && c == HostClass::Private {
+        return None;
     }
     class_rule(c)
+}
+
+/// `http://127.0.0.1@evil.example/`: an internal address as the userinfo is a parser-confusion
+/// probe (validators and fetchers disagree on which side is the host).
+fn userinfo_rule(auth: &str) -> Option<Rule> {
+    let a = auth.rsplit("//").next().unwrap_or(auth);
+    let (ui, _) = a.rsplit_once('@')?;
+    let user = ui.split(':').next().unwrap_or(ui);
+    let ipish = user.starts_with('[')
+        || user
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'.' || b == b'x')
+        || matches!(
+            user,
+            "localhost" | "metadata.google.internal" | "instance-data"
+        );
+    if !ipish || user.is_empty() {
+        return None;
+    }
+    match classify_host(user) {
+        HostClass::Public => None,
+        HostClass::Metadata => Some(Rule::SsrfMetadata),
+        HostClass::Private => Some(Rule::SsrfPrivate),
+        HostClass::Loopback => Some(Rule::SsrfLoopback),
+    }
 }
 
 fn class_rule(c: HostClass) -> Option<Rule> {
@@ -315,9 +451,19 @@ fn class_rule(c: HostClass) -> Option<Rule> {
 }
 
 /// `obfuscated`: the value contained look-alike characters folded to ASCII (e.g. circled digits).
-pub fn scan(lower: &str, paranoia: u8, obfuscated: bool, out: &mut Vec<Hit>) {
-    let t = lower.trim();
+/// `header`: the value is a routing/URL header (Referer, X-Forwarded-Host ...), where intranet and
+/// dev hosts are legitimate: private and plain-loopback targets are not reported at paranoia 1.
+pub fn scan(lower: &str, paranoia: u8, obfuscated: bool, header: bool, out: &mut Vec<Hit>) {
+    let ctx = Ctx {
+        header: header && paranoia < 2,
+        obfuscated,
+        bare: false,
+    };
+    let trimmed = lower.trim();
     let off = lower.len() - lower.trim_start().len();
+    // Offsets below index the canonical form; they are clamped by the engine.
+    let canon = canon_url(trimmed);
+    let t: &str = &canon;
     for p in METADATA_PATHS {
         if let Some(i) = t.find(p) {
             out.push(Hit {
@@ -345,7 +491,15 @@ pub fn scan(lower: &str, paranoia: u8, obfuscated: bool, out: &mut Vec<Hit>) {
             });
             return;
         }
-        if let Some(r) = host_rule(host, &t[..end], obfuscated) {
+        if let Some(r) = host_rule(host, &t[..end], &t[end..], ctx) {
+            out.push(Hit {
+                rule: r,
+                start: off,
+                end: off + end,
+            });
+            return;
+        }
+        if let Some(r) = userinfo_rule(&t[..end]) {
             out.push(Hit {
                 rule: r,
                 start: off,
@@ -369,7 +523,15 @@ pub fn scan(lower: &str, paranoia: u8, obfuscated: bool, out: &mut Vec<Hit>) {
                 }
                 _ => alt,
             };
-            if let Some(r) = host_rule(alt, &head[at..], obfuscated) {
+            if let Some(r) = host_rule(
+                alt,
+                &head[at..],
+                &t[head.len()..],
+                Ctx {
+                    header: false,
+                    ..ctx
+                },
+            ) {
                 out.push(Hit {
                     rule: r,
                     start: off,
@@ -403,7 +565,7 @@ pub fn scan(lower: &str, paranoia: u8, obfuscated: bool, out: &mut Vec<Hit>) {
                 classify_host(host),
                 HostClass::Metadata | HostClass::Loopback
             )
-            && let Some(rule) = host_rule(host, hp, obfuscated)
+            && let Some(rule) = host_rule(host, hp, &t[host_end..], Ctx { bare: true, ..ctx })
         {
             out.push(Hit {
                 rule,
@@ -462,6 +624,12 @@ mod tests {
         assert_eq!(classify_host("2852039166"), HostClass::Metadata);
         assert_eq!(classify_host("10.0.0.5"), HostClass::Private);
         assert_eq!(classify_host("127.0.0.1.nip.io"), HostClass::Loopback);
+        assert_eq!(classify_host("app-127-0-0-1.nip.io"), HostClass::Loopback);
+        assert_eq!(classify_host("10-0-0-1.sslip.io"), HostClass::Private);
+        assert_eq!(classify_host("7f000001.nip.io"), HostClass::Loopback);
+        assert_eq!(classify_host("a9fea9fe.nip.io"), HostClass::Metadata);
+        assert_eq!(classify_host("--1.sslip.io"), HostClass::Loopback);
+        assert_eq!(classify_host("example.nip.io"), HostClass::Public);
         assert_eq!(classify_host("example.com"), HostClass::Public);
         assert_eq!(classify_host("8.8.8.8"), HostClass::Public);
         assert_eq!(classify_host("1.2"), HostClass::Public);
@@ -469,7 +637,7 @@ mod tests {
 
     fn ids(s: &str) -> Vec<&'static str> {
         let mut out = Vec::new();
-        scan(&s.to_ascii_lowercase(), 1, false, &mut out);
+        scan(&s.to_ascii_lowercase(), 1, false, false, &mut out);
         out.iter().map(|h| h.rule.id()).collect()
     }
 
@@ -486,6 +654,12 @@ mod tests {
         assert_eq!(ids("2130706433"), Vec::<&str>::new());
         assert_eq!(ids("127.0.0.1"), vec!["ssrf-006"]);
         assert_eq!(ids("http://localhost:3000/dashboard"), vec!["ssrf-006"]);
+        assert_eq!(ids("http://localhost/"), vec!["ssrf-002"]);
+        assert_eq!(ids("http://localhost:8080/admin"), vec!["ssrf-002"]);
+        assert_eq!(ids("http://127.0.0.1@evil.example/"), vec!["ssrf-002"]);
+        assert_eq!(ids("http:\\\\127.0.0.1\\x"), vec!["ssrf-002"]);
+        assert_eq!(ids("http:/169.254.169.254/"), vec!["ssrf-001"]);
+        assert_eq!(ids("https://user@example.com/"), Vec::<&str>::new());
         assert_eq!(ids("http://127.0.0.1:6379/"), vec!["ssrf-002"]);
         assert_eq!(ids("http://0x7f000001/"), vec!["ssrf-002"]);
     }

@@ -1,0 +1,13 @@
+photo.jpg
+IMG_2026.JPEG
+scan.png
+report.pdf
+contract.docx
+budget.xlsx
+archive.zip
+backup.tar.gz
+notes.txt
+data.csv
+logo.svg
+font.woff2
+video.mp4

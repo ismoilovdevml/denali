@@ -1,0 +1,15 @@
+# <path> TAB <query>: must stay clean.
+/index.php	c=category&id=12
+/index.php	route=product/category&path=20
+/shop/index.php	cmd=add&product_id=42
+/index.php	c=search&q=running+shoes
+/login.jsp	c=en_US
+/default.aspx	pass=1&page=2
+/uploads/2026/12/photo.jpg	
+/static/js/app.3f9a2c.min.js	
+/media/video.mp4	
+/files/report.pdf	
+/files/cert.cer.pdf	
+/images/products/42.webp	
+/wp-content/uploads/2026/12/banner.png	
+/api/v1/uploads	page=2
