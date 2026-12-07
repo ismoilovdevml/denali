@@ -20,8 +20,7 @@ jobs:
       - name: Tag matches Cargo.toml version
         run: |
           v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          tag=${GITHUB_REF_NAME%%-*}   # v0.1.0-rc.1 -> v0.1.0
-          [ "v$v" = "$tag" ] || { echo "tag ${GITHUB_REF_NAME} != Cargo.toml v$v"; exit 1; }
+          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "tag ${GITHUB_REF_NAME} != Cargo.toml v$v"; exit 1; }
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all-targets
@@ -98,7 +97,7 @@ jobs:
         run: |
           set -eux
           export DENALI_DOWNLOAD_BASE=http://127.0.0.1:8777
-          sudo -E sh install.sh --version ${GITHUB_REF_NAME}
+          sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version ${GITHUB_REF_NAME}
           denali --version
           systemctl is-active denali
           sudo test -s /etc/denali/admin.token
@@ -114,9 +113,9 @@ jobs:
           set -eux
           export DENALI_DOWNLOAD_BASE=http://127.0.0.1:8777
           sudo sh -c 'echo "# operator edit" >> /etc/denali/denali.toml'
-          sudo -E sh install.sh --version ${GITHUB_REF_NAME} | grep 'already installed'
-          sudo -E sh install.sh --version v0.0.0
-          sudo -E sh install.sh --version ${GITHUB_REF_NAME} | grep 'upgraded'
+          sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version ${GITHUB_REF_NAME} | grep 'already installed'
+          sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version v0.0.0
+          sudo DENALI_DOWNLOAD_BASE=$DENALI_DOWNLOAD_BASE sh install.sh --version ${GITHUB_REF_NAME} | grep 'upgraded'
           sudo grep -q 'operator edit' /etc/denali/denali.toml
           systemctl is-active denali
       - name: Tampered checksum is refused
