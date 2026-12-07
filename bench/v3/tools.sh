@@ -7,7 +7,8 @@ set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 TOOLS=${TOOLS:-/data/denali/tools}; OUT=${OUT:?}; mkdir -p "$OUT"
 SYSTEMS=${*:-direct denali safeline coraza modsec}
-JUICE=37300; DVWA=37310
+# Below the ephemeral range (32768+), so a client socket in TIME_WAIT can never block the bind.
+JUICE=${JUICE:-29700}; DVWA=${DVWA:-29710}
 RES="$OUT/results.jsonl"; : > "$RES"
 log() { echo "[$(date +%T)] $*"; }
 rec() { printf '{"system":"%s","tool":"%s","target":"%s","outcome":"%s","detail":"%s","app":"%s"}\n' "$@" >> "$RES"; log "$1 $2 $3 -> $4 ($5) app=$6"; }
@@ -16,6 +17,9 @@ fresh_apps() {
   podman rm -f denali-v3-juice denali-v3-dvwa >/dev/null 2>&1
   podman run -d --name denali-v3-juice -p 127.0.0.1:$JUICE:3000 docker.io/bkimminich/juice-shop:latest >/dev/null
   podman run -d --name denali-v3-dvwa -p 127.0.0.1:$DVWA:80 docker.io/vulnerables/web-dvwa:latest >/dev/null
+  for c in denali-v3-juice denali-v3-dvwa; do
+    [ "$(podman inspect -f '{{.State.Running}}' $c 2>/dev/null)" = true ] || { log "$c did not start"; podman logs --tail 3 $c; return 1; }
+  done
   for _ in $(seq 90); do curl -sf -o /dev/null http://127.0.0.1:$JUICE/rest/admin/application-version && break; sleep 1; done
   COOKIE=$(python3 "$ROOT/bench/v3/dvwa_session.py" http://127.0.0.1:$DVWA) || { log "DVWA init failed"; return 1; }
 }
@@ -26,7 +30,7 @@ dvwa_up() { curl -sf -m 5 -o /dev/null http://127.0.0.1:$DVWA/login.php && echo 
 start_front() {
   case $1 in
     direct) J=$JUICE; D=$DVWA ;;
-    safeline) J=37101; D=37102 ;;   # applications configured in the SafeLine console
+    safeline) J=37101; D=37102 ;;   # SafeLine console applications: :37101 -> $JUICE, :37102 -> $DVWA
     denali|coraza|modsec)
       # Ports below the ephemeral range (32768+), so client sockets in TIME_WAIT cannot collide.
       local base=29120
