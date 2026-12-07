@@ -216,7 +216,7 @@ fn solved_token_is_single_use() {
 
 #[test]
 fn difficulty_defaults_and_adapts() {
-    assert_eq!(BotConfig::default().challenge_difficulty, 18);
+    assert_eq!(BotConfig::default().challenge_difficulty, 20);
     let d = |g: &BotGuard, r: &Req| {
         let resp = g.challenge_response(&r.view(), T0);
         attr(std::str::from_utf8(resp.body()).unwrap(), "data-d")
@@ -224,9 +224,23 @@ fn difficulty_defaults_and_adapts() {
             .unwrap()
     };
     let normal = guard(|_| {});
-    assert_eq!(d(&normal, &Req::browser("203.0.113.61", "/")), 18);
+    assert_eq!(d(&normal, &Req::browser("203.0.113.61", "/")), 20);
     let under_attack = guard(|c| c.challenge_all = true);
-    assert_eq!(d(&under_attack, &Req::browser("203.0.113.61", "/")), 20);
+    assert_eq!(d(&under_attack, &Req::browser("203.0.113.61", "/")), 22);
+    // Never above the maximum, even for a suspicious client under attack.
+    let r = fake_chrome("203.0.113.62", "/page");
+    assert_eq!(
+        under_attack.check(&r.view(), T0).action,
+        Some(Action::Challenge)
+    );
+    assert_eq!(d(&under_attack, &r), 22);
+    // A lower base leaves room for both steps: 16 + 2 (attack) + 2 (suspicion).
+    let low = guard(|c| {
+        c.challenge_all = true;
+        c.challenge_difficulty = 16;
+    });
+    assert_eq!(low.check(&r.view(), T0).action, Some(Action::Challenge));
+    assert_eq!(d(&low, &r), 20);
 }
 
 #[test]
