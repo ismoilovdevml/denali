@@ -12,6 +12,7 @@
 #   --version vX.Y.Z   DENALI_VERSION   release tag to install (default: latest)
 #   --prefix DIR       DENALI_PREFIX    binary directory (default: /usr/local/bin as root, ~/.local/bin otherwise)
 #   --no-service       DENALI_NO_SERVICE=1  do not create the systemd service, user, config or keys
+#   --no-geoip         DENALI_NO_GEOIP=1    skip the free DB-IP Lite country/ASN databases (map, countries)
 #   --uninstall                         remove the binary and service; config and data are left in place
 #   DENALI_DOWNLOAD_BASE   override the download URL prefix (mirrors, tests)
 set -eu
@@ -20,10 +21,14 @@ REPO="ismoilovdevml/denali"
 VERSION="${DENALI_VERSION:-latest}"
 PREFIX="${DENALI_PREFIX:-}"
 NO_SERVICE="${DENALI_NO_SERVICE:-0}"
+NO_GEOIP="${DENALI_NO_GEOIP:-0}"
 ACTION="install"
 CONF_DIR=/etc/denali
 DATA_DIR=/var/lib/denali
 UNIT=/etc/systemd/system/denali.service
+GEO_DIR=/var/lib/denali/geoip
+GEO_BIN=/usr/local/lib/denali/geoip-update
+GEO_UNIT=/etc/systemd/system/denali-geoip
 
 say() { printf '\033[1mdenali:\033[0m %s\n' "$*"; }
 die() { printf '\033[1;31mdenali: error:\033[0m %s\n' "$*" >&2; exit 1; }
@@ -36,6 +41,7 @@ while [ $# -gt 0 ]; do
     --prefix) PREFIX="${2:?--prefix needs a value}"; shift 2 ;;
     --prefix=*) PREFIX="${1#*=}"; shift ;;
     --no-service) NO_SERVICE=1; shift ;;
+    --no-geoip) NO_GEOIP=1; shift ;;
     --uninstall) ACTION="uninstall"; shift ;;
     -h|--help) sed -n '2,20p' "$0" 2>/dev/null || true; exit 0 ;;
     *) die "unknown option: $1" ;;
@@ -52,8 +58,8 @@ HAS_SYSTEMD=0; [ -d /run/systemd/system ] && has systemctl && HAS_SYSTEMD=1
 if [ "$ACTION" = uninstall ]; then
   if [ "$HAS_SYSTEMD" = 1 ] && [ -f "$UNIT" ]; then
     [ "$IS_ROOT" = 1 ] || die "run as root to remove the service"
-    systemctl disable --now denali >/dev/null 2>&1 || true
-    rm -f "$UNIT"; systemctl daemon-reload
+    systemctl disable --now denali denali-geoip.timer >/dev/null 2>&1 || true
+    rm -f "$UNIT" "$GEO_UNIT.service" "$GEO_UNIT.timer" "$GEO_BIN"; systemctl daemon-reload
     say "service removed"
   fi
   rm -f "$BIN" && say "removed $BIN"
@@ -128,6 +134,67 @@ fi
 if [ ! -f "$CONF_DIR/audit.key" ]; then
   (umask 027; rand > "$CONF_DIR/audit.key"); chgrp denali "$CONF_DIR/audit.key"
 fi
+# Free DB-IP Lite country + ASN databases (CC BY 4.0) for the attack map and country rules,
+# refreshed monthly by a systemd timer.
+GEO_OK=0
+if [ "$NO_GEOIP" != 1 ]; then
+  install -d -m 755 "$(dirname "$GEO_BIN")"
+  cat > "$GEO_BIN" <<'GEOEOF'
+#!/bin/sh
+# Refresh the DB-IP Lite databases used by Denali's [geoip] section, then reload Denali.
+set -eu
+DIR=${1:-/var/lib/denali/geoip}
+mkdir -p "$DIR"
+TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT INT TERM
+for kind in country asn; do
+  ok=""
+  for month in "$(date -u +%Y-%m)" "$(date -u -d '1 month ago' +%Y-%m 2>/dev/null || true)"; do
+    [ -n "$month" ] || continue
+    if curl -fsSL --retry 2 -o "$TMP/$kind.gz" "https://download.db-ip.com/free/dbip-$kind-lite-$month.mmdb.gz"; then ok=$month; break; fi
+  done
+  [ -n "$ok" ] || { echo "geoip: could not download dbip-$kind-lite" >&2; exit 1; }
+  gunzip -c "$TMP/$kind.gz" > "$TMP/$kind.mmdb"
+  [ -s "$TMP/$kind.mmdb" ] || { echo "geoip: empty $kind database" >&2; exit 1; }
+  chmod 644 "$TMP/$kind.mmdb"
+  mv -f "$TMP/$kind.mmdb" "$DIR/dbip-$kind-lite.mmdb"
+  echo "geoip: dbip-$kind-lite $ok"
+done
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet denali; then systemctl reload denali; fi
+GEOEOF
+  chmod 755 "$GEO_BIN"
+  if "$GEO_BIN" "$GEO_DIR" >/dev/null 2>&1; then
+    GEO_OK=1; say "GeoIP databases ready in $GEO_DIR (IP geolocation by DB-IP, CC BY 4.0)"
+  else
+    say "warning: could not download the GeoIP databases; the attack map stays empty (re-run $GEO_BIN later)"
+  fi
+  if [ ! -f "$GEO_UNIT.timer" ]; then
+    cat > "$GEO_UNIT.service" <<GEOEOF
+[Unit]
+Description=Refresh Denali GeoIP databases
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$GEO_BIN $GEO_DIR
+GEOEOF
+    cat > "$GEO_UNIT.timer" <<'GEOEOF'
+[Unit]
+Description=Monthly refresh of Denali GeoIP databases
+
+[Timer]
+OnCalendar=*-*-03 04:00:00
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+GEOEOF
+    systemctl daemon-reload
+    systemctl enable --now denali-geoip.timer >/dev/null 2>&1 || true
+  fi
+fi
+
 if [ ! -f "$CONF_DIR/denali.toml" ]; then
   cat > "$CONF_DIR/denali.toml" <<'EOF'
 # Denali configuration. Full reference: https://github.com/ismoilovdevml/denali/blob/main/denali.example.toml
@@ -148,6 +215,14 @@ hmac_key_file = "/etc/denali/audit.key"
 listen = "127.0.0.1:9090"            # dashboard: ssh -L 9090:127.0.0.1:9090 <server>
 token_file = "/etc/denali/admin.token"
 EOF
+  if [ "$GEO_OK" = 1 ]; then
+    cat >> "$CONF_DIR/denali.toml" <<EOF
+
+[geoip]                              # IP geolocation by DB-IP (https://db-ip.com), CC BY 4.0
+country_db = "$GEO_DIR/dbip-country-lite.mmdb"
+asn_db = "$GEO_DIR/dbip-asn-lite.mmdb"
+EOF
+  fi
   chgrp denali "$CONF_DIR/denali.toml"; chmod 640 "$CONF_DIR/denali.toml"
   say "wrote $CONF_DIR/denali.toml (monitor mode, upstream http://127.0.0.1:3000)"
 fi

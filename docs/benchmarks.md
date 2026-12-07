@@ -117,9 +117,9 @@ command line.
 
 ## What the dashboard showed during the campaign
 
-![Dashboard during the nuclei scan](img/dashboard-overview.png)
+![Dashboard during the nuclei scan](img/campaign-dashboard-overview.png)
 
-![Live events with benign SQL-looking searches allowed](img/dashboard-live.png)
+![Live events with benign SQL-looking searches allowed](img/campaign-dashboard-live.png)
 
 ## Limits of this evaluation
 

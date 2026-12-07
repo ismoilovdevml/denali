@@ -5,7 +5,7 @@
 Put it in front of any HTTP app. It stops injection attacks, scanners, credential stuffing and unwanted AI crawlers,
 and shows every decision on a live dashboard. Each decision is also written to a tamper-evident audit log.
 
-![Denali dashboard during an attack campaign](docs/img/dashboard-overview.png)
+![Denali console, Overview in the Denali Sunrise theme](docs/img/console-overview-sunrise.jpg)
 
 - **Fast:** 77k requests/s on 4 cores with full inspection, adding +0.14 ms at p50 at 10k rps. On the same cores,
   nginx with ModSecurity and OWASP CRS served 2.4k requests/s.
@@ -24,8 +24,10 @@ curl -fsSL https://raw.githubusercontent.com/ismoilovdevml/denali/main/install.s
 ```
 
 The installer:
-- downloads the latest release for your OS and CPU and verifies its SHA-256;
+- downloads the latest release for your CPU (Linux x86_64 or arm64) and verifies its SHA-256;
 - creates a `denali` systemd service in **monitor mode** with a random admin token and audit key;
+- fetches the free DB-IP Lite country/ASN databases for the attack map and refreshes them monthly
+  (skip with `--no-geoip`);
 - upgrades in place when you run it again (config and keys are kept);
 - removes the binary and service with `| sudo sh -s -- --uninstall`.
 
@@ -65,6 +67,19 @@ denali inspect "/search?q=1' union select password from users--"     # why would
 DENALI_AUDIT_KEY=$(sudo cat /etc/denali/audit.key) denali verify-audit /var/lib/denali/audit.jsonl
 ```
 
+## The console
+
+Every number on it comes from Denali itself. There is no sample data. Changes you make in the console take effect at
+once and survive restarts: bans, per-crawler AI policy, block-country and challenge-network rules, and under-attack
+mode. Six themes are included.
+
+| | |
+|---|---|
+| ![Threat map](docs/img/console-threatmap-ocean.jpg) | ![AI Bot Shield](docs/img/console-bots-cyber.jpg) |
+| **Threat map:** where attacks come from, with one click to block a country or challenge a network | **AI Bot Shield:** what each AI agent may do, and what every defence caught |
+| ![Rules](docs/img/console-rules-hawaii.jpg) | ![Analytics](docs/img/console-analytics-cosmos.jpg) |
+| **Rules:** a rule builder with a dry run against recent traffic, and a request tester | **Analytics:** trends, a 7×24 heatmap, status codes, latency and targeted paths |
+
 ## What it does
 
 | | |
@@ -73,7 +88,7 @@ DENALI_AUDIT_KEY=$(sudo cat /etc/denali/audit.key) denali verify-audit /var/lib/
 | **AI crawlers and agents** | A per-crawler policy (GPTBot, ClaudeBot, Bytespider, PerplexityBot and others) that can allow, log, challenge or block. A proof-of-work challenge for headless browsers and suspicious clients. JA4 TLS fingerprints. |
 | **Scanners and abuse** | Honeypot trap paths, bans based on scanner behaviour, per-IP and per-path rate limits (429 with `Retry-After`) and LLM prompt-injection checks. |
 | **Audit** | Every blocked or logged request is written to an HMAC-SHA256 hash-chained JSONL file, and admin actions are recorded too. `verify-audit` finds edited, deleted or reordered records. |
-| **Operations** | Live dashboard, admin API, Prometheus `/metrics`, monitor mode, hot reload on SIGHUP, custom rules and IP allow/deny lists. |
+| **Operations** | Live console, admin API, Prometheus `/metrics`, monitor mode, under-attack mode, hot reload on SIGHUP, custom rules (paths, headers, IPs, countries, ASNs, JA4), IP allow/deny lists, CSV/JSON export and a printable report. |
 
 ![GoTestWAF results](docs/img/gotestwaf.png)
 

@@ -104,6 +104,10 @@ jobs:
           systemctl is-active denali
           sudo test -s /etc/denali/admin.token
           sudo test -s /etc/denali/audit.key
+          sudo test -s /var/lib/denali/geoip/dbip-country-lite.mmdb
+          sudo test -s /var/lib/denali/geoip/dbip-asn-lite.mmdb
+          sudo grep -q '^\[geoip\]' /etc/denali/denali.toml
+          systemctl is-enabled denali-geoip.timer
           for i in $(seq 20); do curl -sf http://127.0.0.1:9090/healthz && break; sleep 0.5; done
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/)
           [ "$code" = 502 ]   # no upstream yet: the proxy is up and says so
@@ -133,6 +137,7 @@ jobs:
           set -eux
           sudo sh install.sh --uninstall
           ! systemctl is-active denali
+          ! systemctl is-enabled denali-geoip.timer
           test ! -e /usr/local/bin/denali
           sudo test -f /etc/denali/denali.toml
       - name: Non-root install into ~/.local/bin
