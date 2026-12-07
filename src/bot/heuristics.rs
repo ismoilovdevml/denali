@@ -5,11 +5,9 @@
 //! only reaches notice level; a script that pretends to be Chrome but lacks the headers and
 //! TLS stack of Chrome accumulates enough to be challenged.
 
-use super::agents::{
-    BROWSER_CIPHER_HASHES, Family, TOOL_CIPHER_HASHES, UaClass, browser_claim, ja4_parts,
-};
+use super::agents::{Family, UaClass, browser_claim, ja4_parts};
+use super::ja4db::Ja4Db;
 use crate::core::ReqView;
-use std::collections::HashMap;
 
 #[derive(Debug, Default)]
 pub struct Suspicion {
@@ -34,27 +32,7 @@ pub fn secure_context(req: &ReqView) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("https"))
 }
 
-/// Look up a JA4 in the user's table (full JA4 or JA4_b), then the built-in tool table.
-fn tls_tool(ja4: &str, extra: &HashMap<String, String>) -> Option<String> {
-    if let Some(n) = extra.get(ja4) {
-        return Some(n.clone());
-    }
-    let (_, b, _) = ja4_parts(ja4)?;
-    if let Some(n) = extra.get(b) {
-        return Some(n.clone());
-    }
-    TOOL_CIPHER_HASHES
-        .iter()
-        .find(|(h, _)| *h == b)
-        .map(|(_, n)| (*n).to_string())
-}
-
-pub fn score(
-    req: &ReqView,
-    ua: &str,
-    class: &UaClass,
-    ja4_extra: &HashMap<String, String>,
-) -> Suspicion {
+pub fn score(req: &ReqView, ua: &str, class: &UaClass, ja4db: &Ja4Db) -> Suspicion {
     let mut s = Suspicion::default();
     if ua.trim().is_empty() {
         s.add(3, "empty user-agent");
@@ -125,12 +103,12 @@ pub fn score(
 
     // TLS fingerprint vs the claimed browser.
     if let Some(ja4) = ja4 {
-        if let Some(tool) = tls_tool(ja4, ja4_extra) {
+        if let Some(tool) = ja4db.tool(ja4) {
             s.add(4, "browser UA over a non-browser TLS stack (JA4)");
-            s.tls_tool = Some(tool);
-        } else if let Some((a, b, _)) = ja4_parts(ja4) {
-            if let Some((_, fam)) = BROWSER_CIPHER_HASHES.iter().find(|(h, _)| *h == b)
-                && *fam != family
+            s.tls_tool = Some(tool.to_string());
+        } else if let Some((a, _, _)) = ja4_parts(ja4) {
+            if let Some(fam) = ja4db.browser(ja4)
+                && fam != family
             {
                 s.add(3, "JA4 belongs to a different browser family");
             }
@@ -247,7 +225,7 @@ mod tests {
             tls,
         };
         let ua = req.user_agent();
-        score(&req, ua, &m.classify(ua), &HashMap::new())
+        score(&req, ua, &m.classify(ua), &Ja4Db::builtin())
     }
 
     fn tls(ja4: &str) -> TlsInfo {

@@ -8,6 +8,7 @@ pub mod config;
 pub mod core;
 pub mod detect;
 pub mod geo;
+pub mod persist;
 pub mod proxy;
 pub mod rules;
 pub mod server;

@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 pub struct AppState {
@@ -43,11 +43,12 @@ impl AppState {
         overrides.apply(&mut cfg);
         let detect = detect::Engine::new(&cfg.detect);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
-        let bot = bot::BotGuard::new(&cfg.bot);
+        let state_dir = crate::persist::state_dir(&cfg);
+        let bot = bot::BotGuard::with_state_dir(&cfg.bot, state_dir.as_deref());
         let audit = audit::Auditor::new(&cfg.audit)?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         let mode = cfg.waf.mode;
-        let bans = Bans::default();
+        let bans = Bans::open(&cfg.bot, state_dir.as_deref());
         let now = now_ms();
         for b in &overrides.bans {
             if b.until_ms == 0 || b.until_ms > now {
@@ -107,6 +108,7 @@ impl AppState {
             .store(Arc::new(detect::Engine::new(&cfg.detect)));
         self.rules.store(Arc::new(rules));
         self.bot.reconfigure(&cfg.bot);
+        self.bans.configure(&cfg.bot);
         self.set_mode(cfg.waf.mode);
         self.cfg.store(Arc::new(cfg));
         self.base_cfg.store(Arc::new(base));
@@ -142,73 +144,277 @@ pub struct BanEntry {
     /// 0 = permanent.
     pub until_ms: u64,
     pub reason: String,
+    /// Prefix length the ban covers: 32 for IPv4, `bot.ipv6_prefix` for IPv6.
+    pub prefix_len: u8,
 }
 
 /// Temporary or permanent IP bans (from traps, rate limits or the admin API).
-#[derive(Default)]
+///
+/// * IPv6 addresses are banned per prefix (`bot.ipv6_prefix`, default /64, the same unit the rate
+///   limiter tracks), so hopping inside one subscriber's /64 does not escape a ban. `check`,
+///   `unban` and `ban` all normalize the address; `list` reports the address as banned.
+/// * At most `bot.max_bans` entries; beyond it the bans that expire first are dropped
+///   (permanent bans last). Eviction is O(log n) via an expiry index, never a scan.
+/// * With a state directory every change is appended to `denali-bans.jsonl` by a background
+///   thread (see `crate::persist`) and replayed at start, expired entries dropped.
 pub struct Bans {
-    map: DashMap<IpAddr, BanEntry>,
+    inner: Arc<BansInner>,
+}
+
+struct BansInner {
+    /// Key (IPv4 address or IPv6 prefix) -> (address as banned, entry).
+    map: DashMap<IpAddr, (IpAddr, BanEntry)>,
+    /// (until or u64::MAX for permanent, created, key): the eviction order. Every map mutation
+    /// happens under this lock, so the journal sees changes in the order they were made.
+    index: parking_lot::Mutex<std::collections::BTreeSet<(u64, u64, IpAddr)>>,
+    max: AtomicUsize,
+    v6_prefix: AtomicU8,
+    journal: std::sync::OnceLock<crate::persist::Journal>,
+    evicted: AtomicU64,
+}
+
+impl Default for Bans {
+    fn default() -> Self {
+        Self::new(200_000, 64)
+    }
+}
+
+fn expiry_key(until_ms: u64) -> u64 {
+    if until_ms == 0 { u64::MAX } else { until_ms }
 }
 
 impl Bans {
-    pub fn ban(&self, ip: IpAddr, secs: u64, reason: impl Into<String>) {
-        let now = now_ms();
-        let until = if secs == 0 { 0 } else { now + secs * 1000 };
-        self.map.insert(
-            ip,
-            BanEntry {
-                created_ms: now,
-                until_ms: until,
-                reason: reason.into(),
-            },
-        );
-    }
-
-    /// Re-insert a ban saved by the console (keeps its original times).
-    pub fn restore(&self, b: &SavedBan) {
-        self.map.insert(
-            b.ip,
-            BanEntry {
-                created_ms: b.created_ms,
-                until_ms: b.until_ms,
-                reason: b.reason.clone(),
-            },
-        );
-    }
-
-    pub fn unban(&self, ip: &IpAddr) -> bool {
-        self.map.remove(ip).is_some()
-    }
-
-    pub fn check(&self, ip: &IpAddr, now: u64) -> Option<BanEntry> {
-        let e = self.map.get(ip)?;
-        if e.until_ms != 0 && e.until_ms <= now {
-            drop(e);
-            self.map.remove(ip);
-            return None;
+    /// In-memory ban list.
+    pub fn new(max: usize, v6_prefix: u8) -> Self {
+        Self {
+            inner: Arc::new(BansInner {
+                map: DashMap::new(),
+                index: Default::default(),
+                max: AtomicUsize::new(max.max(1)),
+                v6_prefix: AtomicU8::new(v6_prefix.min(128)),
+                journal: std::sync::OnceLock::new(),
+                evicted: AtomicU64::new(0),
+            }),
         }
-        Some(e.clone())
     }
 
-    pub fn list(&self) -> Vec<(IpAddr, BanEntry)> {
+    /// Ban list for this config: replays and compacts the journal in `dir` (if any) and keeps
+    /// appending to it. A journal that cannot be opened leaves the list in memory only (logged).
+    pub fn open(cfg: &crate::bot::BotConfig, dir: Option<&std::path::Path>) -> Self {
+        let bans = Self::new(cfg.max_bans, cfg.ipv6_prefix);
+        let Some(dir) = dir else { return bans };
+        let path = dir.join(crate::persist::BANS_FILE);
         let now = now_ms();
-        self.map
+        let records =
+            std::fs::create_dir_all(dir).and_then(|_| crate::persist::read_journal(&path));
+        let records = match records {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "ban journal not readable; bans are memory-only");
+                return bans;
+            }
+        };
+        for r in records {
+            match r {
+                crate::persist::BanRecord::Ban {
+                    ip,
+                    created_ms,
+                    until_ms,
+                    reason,
+                } if until_ms == 0 || until_ms > now => {
+                    bans.insert(ip, created_ms, until_ms, reason, false);
+                }
+                crate::persist::BanRecord::Unban { ip } => {
+                    bans.remove(&ip, false);
+                }
+                _ => {}
+            }
+        }
+        let live = bans.snapshot();
+        if let Err(e) = crate::persist::write_snapshot(&path, &live) {
+            tracing::warn!(path = %path.display(), error = %e, "ban journal not writable; bans are memory-only");
+            return bans;
+        }
+        let weak = Arc::downgrade(&bans.inner);
+        match crate::persist::Journal::start(
+            path.clone(),
+            move || weak.upgrade().map(|i| Bans { inner: i }.snapshot()),
+            live.len(),
+        ) {
+            Ok(j) => {
+                let _ = bans.inner.journal.set(j);
+                if !live.is_empty() {
+                    tracing::info!(path = %path.display(), bans = live.len(), "bans restored");
+                }
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "ban journal writer not started")
+            }
+        }
+        bans
+    }
+
+    /// Apply a reloaded config (cap and IPv6 prefix; existing keys keep their prefix).
+    pub fn configure(&self, cfg: &crate::bot::BotConfig) {
+        self.inner.max.store(cfg.max_bans.max(1), Ordering::Relaxed);
+        self.inner
+            .v6_prefix
+            .store(cfg.ipv6_prefix.min(128), Ordering::Relaxed);
+    }
+
+    fn key(&self, ip: IpAddr) -> IpAddr {
+        crate::bot::state::client_key(ip, self.inner.v6_prefix.load(Ordering::Relaxed))
+    }
+
+    fn snapshot(&self) -> Vec<crate::persist::BanRecord> {
+        let now = now_ms();
+        self.inner
+            .map
             .iter()
-            .filter(|e| e.until_ms == 0 || e.until_ms > now)
-            .map(|e| (*e.key(), e.value().clone()))
+            .filter(|e| e.1.until_ms == 0 || e.1.until_ms > now)
+            .map(|e| crate::persist::BanRecord::Ban {
+                ip: e.0,
+                created_ms: e.1.created_ms,
+                until_ms: e.1.until_ms,
+                reason: e.1.reason.clone(),
+            })
             .collect()
     }
 
+    fn insert(&self, ip: IpAddr, created_ms: u64, until_ms: u64, reason: String, journal: bool) {
+        let key = self.key(ip);
+        let prefix_len = match key {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => self.inner.v6_prefix.load(Ordering::Relaxed),
+        };
+        let mut idx = self.inner.index.lock();
+        if let Some(old) = self
+            .inner
+            .map
+            .get(&key)
+            .map(|e| (e.1.until_ms, e.1.created_ms))
+        {
+            idx.remove(&(expiry_key(old.0), old.1, key));
+        } else {
+            let max = self.inner.max.load(Ordering::Relaxed);
+            while self.inner.map.len() >= max {
+                let Some(first) = idx.pop_first() else { break };
+                self.inner.map.remove(&first.2);
+                self.inner.evicted.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        idx.insert((expiry_key(until_ms), created_ms, key));
+        if journal && let Some(j) = self.inner.journal.get() {
+            j.send(crate::persist::BanRecord::Ban {
+                ip,
+                created_ms,
+                until_ms,
+                reason: reason.clone(),
+            });
+        }
+        self.inner.map.insert(
+            key,
+            (
+                ip,
+                BanEntry {
+                    created_ms,
+                    until_ms,
+                    reason,
+                    prefix_len,
+                },
+            ),
+        );
+    }
+
+    fn remove(&self, ip: &IpAddr, journal: bool) -> bool {
+        let key = self.key(*ip);
+        let mut idx = self.inner.index.lock();
+        let Some((_, (_, e))) = self.inner.map.remove(&key) else {
+            return false;
+        };
+        idx.remove(&(expiry_key(e.until_ms), e.created_ms, key));
+        if journal && let Some(j) = self.inner.journal.get() {
+            j.send(crate::persist::BanRecord::Unban { ip: key });
+        }
+        true
+    }
+
+    pub fn ban(&self, ip: IpAddr, secs: u64, reason: impl Into<String>) {
+        let now = now_ms();
+        let until = if secs == 0 { 0 } else { now + secs * 1000 };
+        self.insert(ip, now, until, reason.into(), true);
+    }
+
+    /// Re-insert a ban saved by the console (keeps its original times). Not journaled: the
+    /// console file already holds it.
+    pub fn restore(&self, b: &SavedBan) {
+        self.insert(b.ip, b.created_ms, b.until_ms, b.reason.clone(), false);
+    }
+
+    pub fn unban(&self, ip: &IpAddr) -> bool {
+        self.remove(ip, true)
+    }
+
+    /// The ban covering `ip` (its IPv4 address or IPv6 prefix), if any. Lock-free on a miss.
+    pub fn check(&self, ip: &IpAddr, now: u64) -> Option<BanEntry> {
+        let key = self.key(*ip);
+        let e = self.inner.map.get(&key)?;
+        if e.1.until_ms != 0 && e.1.until_ms <= now {
+            let stale = (expiry_key(e.1.until_ms), e.1.created_ms, key);
+            drop(e);
+            let mut idx = self.inner.index.lock();
+            if self
+                .inner
+                .map
+                .remove_if(&key, |_, v| v.1.until_ms != 0 && v.1.until_ms <= now)
+                .is_some()
+            {
+                idx.remove(&stale);
+            }
+            return None;
+        }
+        Some(e.1.clone())
+    }
+
+    /// Active bans as (address as banned, entry). `prefix_len` tells how much the ban covers.
+    pub fn list(&self) -> Vec<(IpAddr, BanEntry)> {
+        let now = now_ms();
+        self.inner
+            .map
+            .iter()
+            .filter(|e| e.1.until_ms == 0 || e.1.until_ms > now)
+            .map(|e| (e.0, e.1.clone()))
+            .collect()
+    }
+
+    /// Drop expired bans: pops from the front of the expiry index, no full scan.
     pub fn purge(&self) {
         let now = now_ms();
-        self.map.retain(|_, e| e.until_ms == 0 || e.until_ms > now);
+        let mut idx = self.inner.index.lock();
+        while let Some(&(until, _, key)) = idx.first() {
+            if until == u64::MAX || until > now {
+                break;
+            }
+            idx.pop_first();
+            self.inner.map.remove(&key);
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.inner.map.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.inner.map.is_empty()
+    }
+
+    /// Bans dropped because the list was full.
+    pub fn evicted(&self) -> u64 {
+        self.inner.evicted.load(Ordering::Relaxed)
+    }
+
+    /// Wait until every change so far is in the journal (tests, shutdown). False without a journal.
+    pub fn flush(&self) -> bool {
+        self.inner.journal.get().is_some_and(|j| j.flush())
     }
 }
