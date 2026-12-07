@@ -1,9 +1,25 @@
 //! Audit log (hash-chained JSONL), in-memory event ring, live stream and statistics.
-//! STUB: owned by the audit/dashboard workstream; the public API below is the contract.
+//!
+//! Hot path (`Auditor::record`): stats are relaxed atomics, the ring is a lock-free slot array, the
+//! live feed is a tokio broadcast and the disk log is fed through a bounded queue to a dedicated
+//! writer thread. Nothing on that path touches the disk or waits; a full queue counts a drop.
+//!
+//! On-disk format and threat model: see [`chain`].
 
-use crate::core::Event;
+pub mod chain;
+pub mod stats;
+
+use crate::core::{Action, Event, now_ms};
+use arc_swap::ArcSwapOption;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::io::Write as _;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -15,11 +31,62 @@ pub struct AuditConfig {
     pub log_allowed: bool,
     /// Events kept in memory for the dashboard.
     pub ring_size: usize,
+    /// HMAC-SHA256 key for the hash chain (>= 16 bytes). Without a key the chain uses plain SHA-256,
+    /// which only detects partial edits, not a full rewrite by someone with write access.
+    pub hmac_key: Option<String>,
+    /// File holding the HMAC key (trailing whitespace trimmed). Preferred over `hmac_key`.
+    pub hmac_key_file: Option<String>,
+    /// Rotate the active file when it would grow past this size. 0 = never rotate.
+    pub max_file_mb: u64,
+    /// Rotated files kept (`audit.jsonl.1` is the newest).
+    pub max_files: usize,
+    /// fsync after every write batch (durability over throughput).
+    pub fsync: bool,
+    /// Also print every logged record as one JSON line on stdout (Docker / Loki shipping).
+    pub stdout_json: bool,
+    /// Writer queue capacity; records beyond it are dropped and counted.
+    pub queue_size: usize,
+    /// Seconds between chain-head log lines (anchor these externally). 0 = off.
+    pub anchor_interval_secs: u64,
+    /// Max distinct keys tracked per top-N table (IPs, paths, rules, user agents, JA4).
+    pub top_capacity: usize,
 }
 
 impl Default for AuditConfig {
     fn default() -> Self {
-        Self { path: Some("denali-audit.jsonl".into()), log_allowed: false, ring_size: 5000 }
+        Self {
+            path: Some("denali-audit.jsonl".into()),
+            log_allowed: false,
+            ring_size: 5000,
+            hmac_key: None,
+            hmac_key_file: None,
+            max_file_mb: 100,
+            max_files: 10,
+            fsync: false,
+            stdout_json: false,
+            queue_size: 65_536,
+            anchor_interval_secs: 60,
+            top_capacity: 2048,
+        }
+    }
+}
+
+impl AuditConfig {
+    /// Resolve the configured HMAC key.
+    pub fn key(&self) -> anyhow::Result<Option<Vec<u8>>> {
+        let key = if let Some(p) = &self.hmac_key_file {
+            let raw = std::fs::read(p).map_err(|e| anyhow::anyhow!("audit.hmac_key_file {p}: {e}"))?;
+            let s = String::from_utf8_lossy(&raw);
+            Some(s.trim_end().as_bytes().to_vec())
+        } else {
+            self.hmac_key.as_ref().map(|k| k.as_bytes().to_vec())
+        };
+        if let Some(k) = &key
+            && k.len() < 16
+        {
+            anyhow::bail!("audit HMAC key must be at least 16 bytes (got {})", k.len());
+        }
+        Ok(key)
     }
 }
 
@@ -34,40 +101,418 @@ pub struct EventFilter {
     pub limit: Option<usize>,
 }
 
+impl EventFilter {
+    /// True when the event passes every set condition. `action` accepts a comma list and "!allow".
+    pub fn matches(&self, ev: &Event) -> bool {
+        if let Some(a) = self.action.as_deref().filter(|s| !s.is_empty()) {
+            let act = ev.action.as_str();
+            let ok = a.split(',').map(str::trim).any(|x| match x {
+                "!allow" | "non-allow" => ev.action != Action::Allow,
+                "monitored" => ev.monitored,
+                x => x == act,
+            });
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(ip) = self.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let s = ev.client_ip.to_string();
+            let ok = if let Some(p) = ip.strip_suffix('*') { s.starts_with(p) } else { s == ip };
+            if !ok {
+                return false;
+            }
+        }
+        if let Some(c) = self.category.as_deref().filter(|s| !s.is_empty())
+            && !ev.findings.iter().any(|f| f.category.as_str() == c)
+        {
+            return false;
+        }
+        if let Some(q) = self.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let q = q.to_lowercase();
+            let hit = |s: &str| s.to_lowercase().contains(&q);
+            let ok = hit(&ev.path)
+                || hit(&ev.query)
+                || hit(&ev.user_agent)
+                || hit(&ev.host)
+                || hit(&ev.method)
+                || ev.id.contains(&q)
+                || ev.client_ip.to_string().contains(&q)
+                || ev.ja4.as_deref().is_some_and(hit)
+                || ev.findings.iter().any(|f| hit(&f.rule_id) || hit(&f.evidence) || hit(&f.message));
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Ring slot: (global index, event). The index lets readers skip slots overwritten mid-scan.
+type RingSlot = ArcSwapOption<(u64, Arc<Event>)>;
+
+/// Lock-free ring of the most recent events.
+struct Ring {
+    slots: Box<[RingSlot]>,
+    next: AtomicU64,
+}
+
+impl Ring {
+    fn new(n: usize) -> Self {
+        Self { slots: (0..n.max(1)).map(|_| ArcSwapOption::empty()).collect(), next: AtomicU64::new(0) }
+    }
+    fn push(&self, ev: Arc<Event>) {
+        let i = self.next.fetch_add(1, Relaxed);
+        self.slots[(i % self.slots.len() as u64) as usize].store(Some(Arc::new((i, ev))));
+    }
+    /// Newest first; stops after `limit` matches.
+    fn scan(&self, limit: usize, mut keep: impl FnMut(&Event) -> bool) -> Vec<Arc<Event>> {
+        let n = self.slots.len() as u64;
+        let end = self.next.load(Relaxed);
+        let start = end.saturating_sub(n);
+        let mut out = Vec::new();
+        for i in (start..end).rev() {
+            if out.len() >= limit {
+                break;
+            }
+            if let Some(s) = self.slots[(i % n) as usize].load_full()
+                && s.0 == i
+                && keep(&s.1)
+            {
+                out.push(s.1.clone());
+            }
+        }
+        out
+    }
+}
+
+enum Msg {
+    /// Serialized by the writer thread, off the request path.
+    Event(Arc<Event>),
+    Raw(Vec<u8>),
+    Flush(SyncSender<()>),
+}
+
+/// State shared between the auditor and its writer thread.
+struct Shared {
+    head: Mutex<chain::Head>,
+    written: AtomicU64,
+    dropped: AtomicU64,
+    write_errors: AtomicU64,
+    alg: &'static str,
+}
+
 pub struct Auditor {
+    log_allowed: bool,
+    path: Option<String>,
+    stdout_json: bool,
+    queue_size: usize,
     tx: broadcast::Sender<Arc<Event>>,
+    ring: Ring,
+    stats: stats::Stats,
+    queue: Option<SyncSender<Msg>>,
+    shared: Arc<Shared>,
+    admin_log: Mutex<VecDeque<serde_json::Value>>,
 }
 
 impl Auditor {
     /// Must be called inside a tokio runtime (spawns the writer task).
-    pub fn new(_cfg: &AuditConfig) -> anyhow::Result<Self> {
-        let (tx, _) = broadcast::channel(1024);
-        Ok(Self { tx })
+    pub fn new(cfg: &AuditConfig) -> anyhow::Result<Self> {
+        let hasher = chain::Hasher::new(cfg.key()?);
+        let (tx, _) = broadcast::channel(4096);
+        let shared = Arc::new(Shared {
+            head: Mutex::new(chain::Head::default()),
+            written: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            write_errors: AtomicU64::new(0),
+            alg: hasher.alg(),
+        });
+        let mut queue = None;
+        if cfg.path.is_some() || cfg.stdout_json {
+            let sink = match &cfg.path {
+                Some(p) => {
+                    let (sink, head) = chain::FileSink::open(
+                        PathBuf::from(p),
+                        cfg.max_file_mb.saturating_mul(1024 * 1024),
+                        cfg.max_files,
+                        cfg.fsync,
+                    )
+                    .map_err(|e| anyhow::anyhow!("opening audit log {p}: {e}"))?;
+                    tracing::info!(path = %p, seq = head.next_seq, alg = hasher.alg(), "audit log opened");
+                    *shared.head.lock() = head;
+                    Some(sink)
+                }
+                None => None,
+            };
+            if !hasher.has_key() && cfg.path.is_some() {
+                tracing::warn!("audit.hmac_key not set: the hash chain uses plain SHA-256 and cannot resist an attacker who rewrites the whole file");
+            }
+            let (qtx, qrx) = sync_channel::<Msg>(cfg.queue_size.max(16));
+            let w = Writer {
+                sink,
+                stdout: cfg.stdout_json,
+                hasher,
+                shared: shared.clone(),
+                anchor: (cfg.anchor_interval_secs > 0).then(|| Duration::from_secs(cfg.anchor_interval_secs)),
+            };
+            std::thread::Builder::new().name("denali-audit".into()).spawn(move || w.run(qrx))?;
+            queue = Some(qtx);
+        }
+        Ok(Self {
+            log_allowed: cfg.log_allowed,
+            path: cfg.path.clone(),
+            stdout_json: cfg.stdout_json,
+            queue_size: cfg.queue_size,
+            tx,
+            ring: Ring::new(cfg.ring_size),
+            stats: stats::Stats::new(cfg.top_capacity.max(16)),
+            queue,
+            shared,
+            admin_log: Mutex::new(VecDeque::with_capacity(200)),
+        })
     }
 
     /// Hot path: must never block on disk I/O.
     pub fn record(&self, ev: Event) {
-        let _ = self.tx.send(Arc::new(ev));
+        self.stats.observe(&ev);
+        let ev = Arc::new(ev);
+        if let Some(q) = &self.queue
+            && (self.log_allowed || ev.action != Action::Allow || ev.monitored)
+        {
+            self.enqueue(q, Msg::Event(ev.clone()));
+        }
+        self.ring.push(ev.clone());
+        let _ = self.tx.send(ev);
     }
 
-    pub fn recent(&self, _f: &EventFilter) -> Vec<Arc<Event>> {
-        Vec::new()
+    fn enqueue(&self, q: &SyncSender<Msg>, m: Msg) {
+        match q.try_send(m) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.shared.dropped.fetch_add(1, Relaxed);
+            }
+        }
+    }
+
+    /// Append an administrative action (ban, mode change, reload, login) to the chained log.
+    /// Waits for queue space instead of dropping: admin actions are rare and must not be lost.
+    pub async fn record_admin(&self, actor: &str, action: &str, detail: serde_json::Value) {
+        let rec = serde_json::json!({
+            "kind": "admin",
+            "ts_ms": now_ms(),
+            "actor": actor,
+            "action": action,
+            "detail": detail,
+        });
+        tracing::info!(target: "denali::admin", %actor, %action, detail = %rec["detail"], "admin action");
+        {
+            let mut l = self.admin_log.lock();
+            if l.len() >= 200 {
+                l.pop_back();
+            }
+            l.push_front(rec.clone());
+        }
+        if let Some(q) = self.queue.clone() {
+            let buf = serde_json::to_vec(&rec).unwrap_or_default();
+            let _ = tokio::task::spawn_blocking(move || q.send(Msg::Raw(buf))).await;
+        }
+    }
+
+    pub fn admin_actions(&self) -> Vec<serde_json::Value> {
+        self.admin_log.lock().iter().cloned().collect()
+    }
+
+    pub fn recent(&self, f: &EventFilter) -> Vec<Arc<Event>> {
+        let limit = f.limit.unwrap_or(100).clamp(1, self.ring.slots.len());
+        self.ring.scan(limit, |e| f.matches(e))
+    }
+
+    pub fn get(&self, id: &str) -> Option<Arc<Event>> {
+        self.ring.scan(1, |e| e.id == id).into_iter().next()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<Arc<Event>> {
         self.tx.subscribe()
     }
 
+    /// Chain head: (number of records written so far, hash of the last one).
+    pub fn chain_head(&self) -> (u64, String) {
+        let h = self.shared.head.lock();
+        (h.next_seq, h.hash.clone())
+    }
+
+    pub fn dropped(&self) -> u64 {
+        self.shared.dropped.load(Relaxed)
+    }
+
+    pub fn audit_info(&self) -> serde_json::Value {
+        let (next, hash) = self.chain_head();
+        serde_json::json!({
+            "enabled": self.queue.is_some(),
+            "path": self.path,
+            "stdout_json": self.stdout_json,
+            "alg": self.shared.alg,
+            "chain_seq": next.checked_sub(1),
+            "chain_hash": hash,
+            "written": self.shared.written.load(Relaxed),
+            "dropped": self.dropped(),
+            "write_errors": self.shared.write_errors.load(Relaxed),
+            "queue_size": self.queue_size,
+            "log_allowed": self.log_allowed,
+        })
+    }
+
     /// Aggregates for the dashboard (totals, per-action, per-category, top IPs/paths, latency, time series).
     pub fn stats(&self) -> serde_json::Value {
-        serde_json::json!({})
+        let mut v = self.stats.json(now_ms(), 15);
+        v["audit"] = self.audit_info();
+        v
     }
 
     /// Append Prometheus text-format metrics.
-    pub fn prometheus(&self, _out: &mut String) {}
+    pub fn prometheus(&self, out: &mut String) {
+        use std::fmt::Write as _;
+        self.stats.prometheus(out);
+        let (next, _) = self.chain_head();
+        let _ = write!(
+            out,
+            "# HELP denali_audit_dropped_total Audit records dropped because the writer queue was full.\n\
+             # TYPE denali_audit_dropped_total counter\ndenali_audit_dropped_total {}\n\
+             # HELP denali_audit_written_total Audit records written.\n\
+             # TYPE denali_audit_written_total counter\ndenali_audit_written_total {}\n\
+             # HELP denali_audit_write_errors_total Audit write errors.\n\
+             # TYPE denali_audit_write_errors_total counter\ndenali_audit_write_errors_total {}\n\
+             # HELP denali_audit_chain_seq Sequence number of the last chained audit record (-1 when empty).\n\
+             # TYPE denali_audit_chain_seq gauge\ndenali_audit_chain_seq {}\n",
+            self.dropped(),
+            self.shared.written.load(Relaxed),
+            self.shared.write_errors.load(Relaxed),
+            next as i64 - 1,
+        );
+    }
 
     /// Flush pending writes (called on shutdown).
-    pub async fn flush(&self) {}
+    pub async fn flush(&self) {
+        if let Some(q) = self.queue.clone() {
+            let _ = tokio::task::spawn_blocking(move || flush_queue(&q)).await;
+        }
+    }
+
+    /// Blocking variant of [`flush`](Self::flush) for non-async callers and tests.
+    pub fn flush_blocking(&self) {
+        if let Some(q) = &self.queue {
+            flush_queue(q);
+        }
+    }
+}
+
+fn flush_queue(q: &SyncSender<Msg>) {
+    let (atx, arx) = sync_channel(1);
+    if q.send(Msg::Flush(atx)).is_ok() {
+        let _ = arx.recv_timeout(Duration::from_secs(10));
+    }
+}
+
+struct Writer {
+    sink: Option<chain::FileSink>,
+    stdout: bool,
+    hasher: chain::Hasher,
+    shared: Arc<Shared>,
+    anchor: Option<Duration>,
+}
+
+impl Writer {
+    fn run(mut self, rx: Receiver<Msg>) {
+        let mut last_anchor = Instant::now();
+        let mut anchored_seq = u64::MAX;
+        let mut last_err_log: Option<Instant> = None;
+        let mut out = std::io::stdout();
+        loop {
+            let first = match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => {
+                    self.flush();
+                    return;
+                }
+            };
+            let mut acks = Vec::new();
+            let mut batch = 0;
+            let mut next = first;
+            while let Some(m) = next {
+                match m {
+                    Msg::Event(ev) => {
+                        match serde_json::to_vec(&*ev) {
+                            Ok(rec) => self.write(&rec, &mut out, &mut last_err_log),
+                            Err(_) => {
+                                self.shared.dropped.fetch_add(1, Relaxed);
+                            }
+                        }
+                        batch += 1;
+                    }
+                    Msg::Raw(rec) => {
+                        self.write(&rec, &mut out, &mut last_err_log);
+                        batch += 1;
+                    }
+                    Msg::Flush(ack) => acks.push(ack),
+                }
+                next = if batch < 4096 { rx.try_recv().ok() } else { None };
+            }
+            if batch > 0 || !acks.is_empty() {
+                self.flush();
+                if self.stdout {
+                    let _ = out.flush();
+                }
+            }
+            for a in acks {
+                let _ = a.send(());
+            }
+            if let Some(every) = self.anchor
+                && last_anchor.elapsed() >= every
+            {
+                last_anchor = Instant::now();
+                let h = self.shared.head.lock().clone();
+                if h.next_seq != anchored_seq && h.next_seq > 0 {
+                    anchored_seq = h.next_seq;
+                    tracing::info!(target: "denali::audit", seq = h.next_seq - 1, hash = %h.hash, alg = self.hasher.alg(), "audit chain head");
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, rec: &[u8], out: &mut std::io::Stdout, last_err_log: &mut Option<Instant>) {
+        let mut head = self.shared.head.lock().clone();
+        let line = chain::chain_line(&self.hasher, &mut head, rec);
+        if let Some(sink) = self.sink.as_mut()
+            && let Err(e) = sink.write_line(&line)
+        {
+            self.shared.write_errors.fetch_add(1, Relaxed);
+            self.shared.dropped.fetch_add(1, Relaxed);
+            if last_err_log.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
+                *last_err_log = Some(Instant::now());
+                tracing::error!(error = %e, "audit write failed; record dropped");
+            }
+            // The on-disk state is unknown now: reopen and continue from what is really there.
+            match sink.reset() {
+                Ok(h) => *self.shared.head.lock() = h,
+                Err(e) => tracing::error!(error = %e, "audit log reopen failed"),
+            }
+            return;
+        }
+        if self.stdout {
+            let _ = out.write_all(&line);
+        }
+        *self.shared.head.lock() = head;
+        self.shared.written.fetch_add(1, Relaxed);
+    }
+
+    fn flush(&mut self) {
+        if let Some(s) = self.sink.as_mut()
+            && let Err(e) = s.flush()
+        {
+            self.shared.write_errors.fetch_add(1, Relaxed);
+            tracing::error!(error = %e, "audit flush failed");
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -76,9 +521,69 @@ pub struct VerifyReport {
     pub ok: bool,
     pub first_bad_line: Option<u64>,
     pub message: String,
+    /// File containing the first bad line.
+    pub first_bad_file: Option<String>,
+    /// Files checked, oldest first (rotated files are followed automatically).
+    pub files: Vec<String>,
+    pub alg: Option<String>,
+    pub first_seq: Option<u64>,
+    /// Chain head: compare with an externally anchored value to detect tail truncation.
+    pub last_seq: Option<u64>,
+    pub last_hash: Option<String>,
 }
 
-/// Verify the hash chain of an audit file.
-pub fn verify_file(_path: &std::path::Path) -> anyhow::Result<VerifyReport> {
-    anyhow::bail!("not implemented")
+/// Verify the hash chain of an audit file (and its rotated predecessors when `path` is the base name).
+/// HMAC chains need the key in `DENALI_AUDIT_KEY` or a file named by `DENALI_AUDIT_KEY_FILE`.
+pub fn verify_file(path: &std::path::Path) -> anyhow::Result<VerifyReport> {
+    let key = if let Ok(p) = std::env::var("DENALI_AUDIT_KEY_FILE") {
+        let raw = std::fs::read(&p).map_err(|e| anyhow::anyhow!("DENALI_AUDIT_KEY_FILE {p}: {e}"))?;
+        Some(String::from_utf8_lossy(&raw).trim_end().as_bytes().to_vec())
+    } else {
+        std::env::var("DENALI_AUDIT_KEY").ok().map(|k| k.into_bytes())
+    };
+    verify_with_key(path, key.as_deref())
 }
+
+pub fn verify_with_key(path: &std::path::Path, key: Option<&[u8]>) -> anyhow::Result<VerifyReport> {
+    if !path.exists() {
+        anyhow::bail!("{}: no such file", path.display());
+    }
+    let files = chain::chain_files(path);
+    let c = chain::verify_files(&files, key)?;
+    let (ok, message, bad_file, bad_line) = match c.bad {
+        Some((file, line, msg)) => (false, format!("{file}:{line}: {msg}"), Some(file), Some(line)),
+        None => {
+            let mut m = format!("chain intact: {} records", c.records);
+            if let (Some(a), Some(b)) = (c.first_seq, c.last_seq) {
+                m.push_str(&format!(", seq {a}..={b}"));
+            }
+            if c.first_seq.is_some_and(|s| s > 0) {
+                m.push_str("; earlier records are in rotated-out files");
+            }
+            match c.alg.as_deref() {
+                Some(chain::ALG_SHA) => m.push_str(
+                    "; plain SHA-256 mode detects edits, deletions and reordering, but not a full rewrite by an attacker (configure audit.hmac_key)",
+                ),
+                Some(_) => m.push_str("; HMAC verified"),
+                None => {}
+            }
+            m.push_str("; compare last_seq/last_hash with an anchored head to detect tail truncation");
+            (true, m, None, None)
+        }
+    };
+    Ok(VerifyReport {
+        records: c.records,
+        ok,
+        first_bad_line: bad_line,
+        message,
+        first_bad_file: bad_file,
+        files: c.files,
+        alg: c.alg,
+        first_seq: c.first_seq,
+        last_seq: c.last_seq,
+        last_hash: c.last_hash,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

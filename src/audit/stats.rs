@@ -1,0 +1,539 @@
+//! Lock-free request statistics: totals, time series, heavy hitters and latency histograms.
+//!
+//! Everything on the record path is a relaxed atomic add. Time-series slots and the recent latency
+//! window are recycled with a compare-and-swap on their epoch; an increment racing with a recycle
+//! can be lost, which is acceptable for a dashboard (Prometheus counters are exact).
+
+use crate::core::{Action, Event};
+use dashmap::DashMap;
+use serde_json::{Value, json};
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+const MAX_CATEGORIES: usize = 32;
+
+// ---------------------------------------------------------------------------------------------
+// Time series
+
+struct Slot {
+    epoch: AtomicU64,
+    requests: AtomicU64,
+    blocked: AtomicU64,
+    challenged: AtomicU64,
+    logged: AtomicU64,
+}
+
+impl Slot {
+    fn new() -> Self {
+        Self {
+            epoch: AtomicU64::new(u64::MAX),
+            requests: AtomicU64::new(0),
+            blocked: AtomicU64::new(0),
+            challenged: AtomicU64::new(0),
+            logged: AtomicU64::new(0),
+        }
+    }
+}
+
+pub struct Series {
+    step_ms: u64,
+    slots: Box<[Slot]>,
+}
+
+impl Series {
+    pub fn new(step_ms: u64, n: usize) -> Self {
+        Self { step_ms, slots: (0..n).map(|_| Slot::new()).collect() }
+    }
+
+    fn slot(&self, ts_ms: u64) -> &Slot {
+        let epoch = ts_ms / self.step_ms;
+        let s = &self.slots[(epoch % self.slots.len() as u64) as usize];
+        let cur = s.epoch.load(Relaxed);
+        if cur != epoch && (cur == u64::MAX || cur < epoch) && s.epoch.compare_exchange(cur, epoch, Relaxed, Relaxed).is_ok() {
+            s.requests.store(0, Relaxed);
+            s.blocked.store(0, Relaxed);
+            s.challenged.store(0, Relaxed);
+            s.logged.store(0, Relaxed);
+        }
+        s
+    }
+
+    pub fn add(&self, ts_ms: u64, action: Action) {
+        let s = self.slot(ts_ms);
+        if s.epoch.load(Relaxed) != ts_ms / self.step_ms {
+            return; // event older than the window
+        }
+        s.requests.fetch_add(1, Relaxed);
+        match action {
+            Action::Block => s.blocked.fetch_add(1, Relaxed),
+            Action::Challenge => s.challenged.fetch_add(1, Relaxed),
+            Action::Log => s.logged.fetch_add(1, Relaxed),
+            Action::Allow => 0,
+        };
+    }
+
+    /// Oldest-first arrays ending at the slot containing `now_ms`.
+    pub fn snapshot(&self, now_ms: u64) -> Value {
+        let n = self.slots.len() as u64;
+        let last = now_ms / self.step_ms;
+        let first = last + 1 - n.min(last + 1);
+        let len = (last - first + 1) as usize;
+        let (mut req, mut blk, mut chl, mut lg) =
+            (Vec::with_capacity(len), Vec::with_capacity(len), Vec::with_capacity(len), Vec::with_capacity(len));
+        for e in first..=last {
+            let s = &self.slots[(e % n) as usize];
+            if s.epoch.load(Relaxed) == e {
+                req.push(s.requests.load(Relaxed));
+                blk.push(s.blocked.load(Relaxed));
+                chl.push(s.challenged.load(Relaxed));
+                lg.push(s.logged.load(Relaxed));
+            } else {
+                req.push(0);
+                blk.push(0);
+                chl.push(0);
+                lg.push(0);
+            }
+        }
+        json!({
+            "step_ms": self.step_ms,
+            "start_ms": first * self.step_ms,
+            "requests": req, "blocked": blk, "challenged": chl, "logged": lg,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Latency histograms
+
+/// Log-linear histogram: 16 linear sub-buckets per power of two (about 6% relative error).
+const SUB: u64 = 16;
+const FINE_BUCKETS: usize = 16 + 40 * 16;
+
+fn fine_index(v: u64) -> usize {
+    if v < SUB {
+        return v as usize;
+    }
+    let e = 63 - v.leading_zeros() as u64; // >= 4
+    let m = (v >> (e - 4)) & (SUB - 1);
+    ((16 + (e - 4) * SUB + m) as usize).min(FINE_BUCKETS - 1)
+}
+
+fn fine_bounds(i: usize) -> (f64, f64) {
+    if (i as u64) < SUB {
+        return (i as f64, i as f64 + 1.0);
+    }
+    let j = i as u64 - 16;
+    let e = j / SUB + 4;
+    let m = j % SUB;
+    let lo = ((SUB + m) << (e - 4)) as f64;
+    let hi = ((SUB + m + 1) << (e - 4)) as f64;
+    (lo, hi)
+}
+
+struct Fine {
+    epoch: AtomicU64,
+    buckets: Box<[AtomicU64]>,
+}
+
+impl Fine {
+    fn new() -> Self {
+        Self { epoch: AtomicU64::new(0), buckets: (0..FINE_BUCKETS).map(|_| AtomicU64::new(0)).collect() }
+    }
+}
+
+/// Recent window: two 5-minute generations, so percentiles cover the last 5-10 minutes.
+const WINDOW_MS: u64 = 5 * 60 * 1000;
+
+pub struct Histogram {
+    /// Prometheus `le` bounds in the exported unit.
+    bounds: &'static [f64],
+    /// Internal value = exported value * scale (e.g. ms -> µs).
+    scale: f64,
+    coarse: Box<[AtomicU64]>,
+    count: AtomicU64,
+    /// Sum in internal units.
+    sum: AtomicU64,
+    max: AtomicU64,
+    life: Fine,
+    window: [Fine; 2],
+}
+
+pub struct Quantiles {
+    pub count: u64,
+    pub p50: f64,
+    pub p95: f64,
+    pub p99: f64,
+}
+
+impl Histogram {
+    pub fn new(bounds: &'static [f64], scale: f64) -> Self {
+        Self {
+            bounds,
+            scale,
+            coarse: (0..=bounds.len()).map(|_| AtomicU64::new(0)).collect(),
+            count: AtomicU64::new(0),
+            sum: AtomicU64::new(0),
+            max: AtomicU64::new(0),
+            life: Fine::new(),
+            window: [Fine::new(), Fine::new()],
+        }
+    }
+
+    /// `v` in the exported unit.
+    pub fn observe(&self, v: f64, now_ms: u64) {
+        let v = if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let internal = (v * self.scale).round() as u64;
+        let ci = self.bounds.iter().position(|b| v <= *b).unwrap_or(self.bounds.len());
+        self.coarse[ci].fetch_add(1, Relaxed);
+        self.count.fetch_add(1, Relaxed);
+        self.sum.fetch_add(internal, Relaxed);
+        self.max.fetch_max(internal, Relaxed);
+        let fi = fine_index(internal);
+        self.life.buckets[fi].fetch_add(1, Relaxed);
+        let gen_ = now_ms / WINDOW_MS + 1; // +1 so epoch 0 means "never used"
+        let w = &self.window[(gen_ % 2) as usize];
+        let cur = w.epoch.load(Relaxed);
+        if cur != gen_ && cur < gen_ && w.epoch.compare_exchange(cur, gen_, Relaxed, Relaxed).is_ok() {
+            for b in w.buckets.iter() {
+                b.store(0, Relaxed);
+            }
+        }
+        w.buckets[fi].fetch_add(1, Relaxed);
+    }
+
+    fn quantiles_of(&self, counts: &[u64]) -> Quantiles {
+        let total: u64 = counts.iter().sum();
+        let q = |p: f64| -> f64 {
+            if total == 0 {
+                return 0.0;
+            }
+            let rank = (p * total as f64).ceil().max(1.0);
+            let mut cum = 0u64;
+            for (i, &c) in counts.iter().enumerate() {
+                if c == 0 {
+                    continue;
+                }
+                if (cum + c) as f64 >= rank {
+                    let (lo, hi) = fine_bounds(i);
+                    let frac = (rank - cum as f64) / c as f64;
+                    return (lo + (hi - lo) * frac) / self.scale;
+                }
+                cum += c;
+            }
+            0.0
+        };
+        Quantiles { count: total, p50: q(0.50), p95: q(0.95), p99: q(0.99) }
+    }
+
+    pub fn lifetime(&self) -> Quantiles {
+        let c: Vec<u64> = self.life.buckets.iter().map(|b| b.load(Relaxed)).collect();
+        self.quantiles_of(&c)
+    }
+
+    pub fn recent(&self, now_ms: u64) -> Quantiles {
+        let g = now_ms / WINDOW_MS + 1;
+        let mut c = vec![0u64; FINE_BUCKETS];
+        for w in &self.window {
+            let e = w.epoch.load(Relaxed);
+            if e == g || e + 1 == g {
+                for (i, b) in w.buckets.iter().enumerate() {
+                    c[i] += b.load(Relaxed);
+                }
+            }
+        }
+        self.quantiles_of(&c)
+    }
+
+    pub fn json(&self, now_ms: u64) -> Value {
+        let l = self.lifetime();
+        let r = self.recent(now_ms);
+        let count = self.count.load(Relaxed);
+        let sum = self.sum.load(Relaxed) as f64 / self.scale;
+        json!({
+            "count": count,
+            "sum": round3(sum),
+            "mean": if count > 0 { round3(sum / count as f64) } else { 0.0 },
+            "max": round3(self.max.load(Relaxed) as f64 / self.scale),
+            "p50": round3(l.p50), "p95": round3(l.p95), "p99": round3(l.p99),
+            "recent": { "window_s": WINDOW_MS / 1000 * 2, "count": r.count,
+                        "p50": round3(r.p50), "p95": round3(r.p95), "p99": round3(r.p99) },
+        })
+    }
+
+    pub fn prometheus(&self, out: &mut String, name: &str, help: &str) {
+        let _ = writeln!(out, "# HELP {name} {help}");
+        let _ = writeln!(out, "# TYPE {name} histogram");
+        let mut cum = 0u64;
+        for (i, b) in self.bounds.iter().enumerate() {
+            cum += self.coarse[i].load(Relaxed);
+            let _ = writeln!(out, "{name}_bucket{{le=\"{}\"}} {cum}", fmt_f(*b));
+        }
+        cum += self.coarse[self.bounds.len()].load(Relaxed);
+        let _ = writeln!(out, "{name}_bucket{{le=\"+Inf\"}} {cum}");
+        let _ = writeln!(out, "{name}_sum {}", fmt_f(self.sum.load(Relaxed) as f64 / self.scale));
+        let _ = writeln!(out, "{name}_count {cum}");
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+pub fn fmt_f(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 { format!("{}", v as i64) } else { format!("{v}") }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Heavy hitters
+
+struct Hit {
+    count: AtomicU64,
+    last_ms: AtomicU64,
+}
+
+/// Bounded counter map. When it grows past `cap`, all counts are halved and zeros dropped
+/// (exponential decay), which keeps persistent offenders and forgets one-off noise.
+pub struct TopK {
+    cap: usize,
+    map: DashMap<String, Hit>,
+    decaying: AtomicBool,
+}
+
+impl TopK {
+    pub fn new(cap: usize) -> Self {
+        Self { cap, map: DashMap::new(), decaying: AtomicBool::new(false) }
+    }
+
+    pub fn add(&self, key: &str, now_ms: u64) {
+        if key.is_empty() {
+            return;
+        }
+        if let Some(h) = self.map.get(key) {
+            h.count.fetch_add(1, Relaxed);
+            h.last_ms.store(now_ms, Relaxed);
+            return;
+        }
+        self.map
+            .entry(crate::core::truncate(key, 300))
+            .or_insert_with(|| Hit { count: AtomicU64::new(0), last_ms: AtomicU64::new(0) })
+            .count
+            .fetch_add(1, Relaxed);
+        if let Some(h) = self.map.get(key) {
+            h.last_ms.store(now_ms, Relaxed);
+        }
+        if self.map.len() > self.cap && !self.decaying.swap(true, Relaxed) {
+            for _ in 0..16 {
+                if self.map.len() <= self.cap * 3 / 4 {
+                    break;
+                }
+                self.map.retain(|_, h| {
+                    let c = h.count.load(Relaxed) / 2;
+                    h.count.store(c, Relaxed);
+                    c > 0
+                });
+            }
+            self.decaying.store(false, Relaxed);
+        }
+    }
+
+    pub fn top(&self, n: usize) -> Vec<(String, u64, u64)> {
+        let mut v: Vec<(String, u64, u64)> = self
+            .map
+            .iter()
+            .map(|e| (e.key().clone(), e.count.load(Relaxed), e.last_ms.load(Relaxed)))
+            .filter(|e| e.1 > 0)
+            .collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+        v.truncate(n);
+        v
+    }
+
+    pub fn json(&self, n: usize) -> Value {
+        Value::Array(
+            self.top(n)
+                .into_iter()
+                .map(|(k, c, l)| json!({"key": k, "count": c, "last_ms": l}))
+                .collect(),
+        )
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Aggregate
+
+pub const WAF_BOUNDS: &[f64] = &[10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 50000.0];
+pub const UPSTREAM_BOUNDS: &[f64] =
+    &[1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0];
+
+pub struct Stats {
+    started_ms: u64,
+    actions: [AtomicU64; 4],
+    monitored: AtomicU64,
+    findings: AtomicU64,
+    categories: [AtomicU64; MAX_CATEGORIES],
+    category_names: [OnceLock<&'static str>; MAX_CATEGORIES],
+    status: [AtomicU64; 6],
+    bytes_in: AtomicU64,
+    pub s10: Series,
+    pub m1: Series,
+    pub ips: TopK,
+    pub paths: TopK,
+    pub rules: TopK,
+    pub uas: TopK,
+    pub ja4: TopK,
+    pub hosts: TopK,
+    pub waf: Histogram,
+    pub upstream: Histogram,
+}
+
+impl Stats {
+    pub fn new(top_cap: usize) -> Self {
+        Self {
+            started_ms: crate::core::now_ms(),
+            actions: Default::default(),
+            monitored: AtomicU64::new(0),
+            findings: AtomicU64::new(0),
+            categories: std::array::from_fn(|_| AtomicU64::new(0)),
+            category_names: std::array::from_fn(|_| OnceLock::new()),
+            status: Default::default(),
+            bytes_in: AtomicU64::new(0),
+            s10: Series::new(10_000, 360),
+            m1: Series::new(60_000, 1440),
+            ips: TopK::new(top_cap),
+            paths: TopK::new(top_cap),
+            rules: TopK::new(top_cap),
+            uas: TopK::new(top_cap),
+            ja4: TopK::new(top_cap),
+            hosts: TopK::new(top_cap),
+            waf: Histogram::new(WAF_BOUNDS, 1.0),
+            upstream: Histogram::new(UPSTREAM_BOUNDS, 1000.0),
+        }
+    }
+
+    pub fn observe(&self, ev: &Event) {
+        let now = ev.ts_ms;
+        self.actions[ev.action as usize].fetch_add(1, Relaxed);
+        if ev.monitored {
+            self.monitored.fetch_add(1, Relaxed);
+        }
+        self.status[(ev.status as usize / 100).min(5)].fetch_add(1, Relaxed);
+        self.bytes_in.fetch_add(ev.bytes_in, Relaxed);
+        self.s10.add(now, ev.action);
+        self.m1.add(now, ev.action);
+        self.waf.observe(ev.waf_us as f64, now);
+        if let Some(ms) = ev.upstream_ms {
+            self.upstream.observe(ms, now);
+        }
+        if !ev.findings.is_empty() {
+            self.findings.fetch_add(ev.findings.len() as u64, Relaxed);
+            for f in &ev.findings {
+                let i = f.category as usize;
+                if let Some(c) = self.categories.get(i) {
+                    c.fetch_add(1, Relaxed);
+                    self.category_names[i].get_or_init(|| f.category.as_str());
+                }
+                self.rules.add(&f.rule_id, now);
+            }
+        }
+        if ev.action != Action::Allow || ev.monitored {
+            self.ips.add(&ev.client_ip.to_string(), now);
+            self.paths.add(&ev.path, now);
+            self.uas.add(&ev.user_agent, now);
+            self.hosts.add(&ev.host, now);
+            if let Some(j) = &ev.ja4 {
+                self.ja4.add(j, now);
+            }
+        }
+    }
+
+    pub fn total(&self) -> u64 {
+        self.actions.iter().map(|a| a.load(Relaxed)).sum()
+    }
+
+    pub fn action(&self, a: Action) -> u64 {
+        self.actions[a as usize].load(Relaxed)
+    }
+
+    pub fn categories(&self) -> Vec<(&'static str, u64)> {
+        let mut v: Vec<(&'static str, u64)> = self
+            .categories
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| self.category_names[i].get().map(|n| (*n, c.load(Relaxed))))
+            .collect();
+        v.sort_unstable_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        v
+    }
+
+    pub fn json(&self, now_ms: u64, top_n: usize) -> Value {
+        let total = self.total();
+        let blocked = self.action(Action::Block);
+        let challenged = self.action(Action::Challenge);
+        let status: serde_json::Map<String, Value> = ["other", "1xx", "2xx", "3xx", "4xx", "5xx"]
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.to_string(), json!(self.status[i].load(Relaxed))))
+            .collect();
+        let cats: serde_json::Map<String, Value> =
+            self.categories().into_iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+        json!({
+            "now_ms": now_ms,
+            "since_ms": self.started_ms,
+            "totals": {
+                "requests": total,
+                "allow": self.action(Action::Allow),
+                "log": self.action(Action::Log),
+                "challenge": challenged,
+                "block": blocked,
+                "monitored": self.monitored.load(Relaxed),
+                "findings": self.findings.load(Relaxed),
+                "bytes_in": self.bytes_in.load(Relaxed),
+                "block_rate": if total > 0 { blocked as f64 / total as f64 } else { 0.0 },
+            },
+            "categories": cats,
+            "status": status,
+            "series": { "10s": self.s10.snapshot(now_ms), "1m": self.m1.snapshot(now_ms) },
+            "top": {
+                "ips": self.ips.json(top_n),
+                "paths": self.paths.json(top_n),
+                "rules": self.rules.json(top_n),
+                "user_agents": self.uas.json(top_n),
+                "ja4": self.ja4.json(top_n),
+                "hosts": self.hosts.json(top_n),
+            },
+            "latency": { "waf_us": self.waf.json(now_ms), "upstream_ms": self.upstream.json(now_ms) },
+        })
+    }
+
+    pub fn prometheus(&self, out: &mut String) {
+        out.push_str("# HELP denali_requests_total Requests inspected, by final action.\n");
+        out.push_str("# TYPE denali_requests_total counter\n");
+        for a in [Action::Allow, Action::Log, Action::Challenge, Action::Block] {
+            let _ = writeln!(out, "denali_requests_total{{action=\"{}\"}} {}", a.as_str(), self.action(a));
+        }
+        out.push_str("# HELP denali_monitored_total Requests that would have been blocked or challenged but monitor mode let through.\n");
+        out.push_str("# TYPE denali_monitored_total counter\n");
+        let _ = writeln!(out, "denali_monitored_total {}", self.monitored.load(Relaxed));
+        out.push_str("# HELP denali_findings_total Detection findings, by category.\n");
+        out.push_str("# TYPE denali_findings_total counter\n");
+        for (k, v) in self.categories() {
+            let _ = writeln!(out, "denali_findings_total{{category=\"{k}\"}} {v}");
+        }
+        out.push_str("# HELP denali_responses_total Responses by HTTP status class.\n");
+        out.push_str("# TYPE denali_responses_total counter\n");
+        for (i, k) in ["other", "1xx", "2xx", "3xx", "4xx", "5xx"].iter().enumerate() {
+            let _ = writeln!(out, "denali_responses_total{{class=\"{k}\"}} {}", self.status[i].load(Relaxed));
+        }
+        self.waf.prometheus(out, "denali_waf_latency_microseconds", "Time spent inside the WAF per request.");
+        self.upstream.prometheus(out, "denali_upstream_latency_milliseconds", "Upstream round trip per forwarded request.");
+    }
+}
