@@ -287,6 +287,10 @@ impl Histogram {
             "p50": round3(l.p50), "p95": round3(l.p95), "p99": round3(l.p99),
             "recent": { "window_s": WINDOW_MS / 1000 * 2, "count": r.count,
                         "p50": round3(r.p50), "p95": round3(r.p95), "p99": round3(r.p99) },
+            "buckets": self.bounds.iter().map(|b| json!(b)).chain(std::iter::once(Value::Null))
+                .zip(self.coarse.iter())
+                .map(|(le, c)| json!({ "le": le, "count": c.load(Relaxed) }))
+                .collect::<Vec<_>>(),
         })
     }
 
@@ -381,6 +385,14 @@ impl TopK {
         }
     }
 
+    /// Current (decayed) count for one key.
+    pub fn count(&self, key: &str) -> u64 {
+        self.map
+            .get(key)
+            .map(|h| h.count.load(Relaxed))
+            .unwrap_or(0)
+    }
+
     pub fn top(&self, n: usize) -> Vec<(String, u64, u64)> {
         let mut v: Vec<(String, u64, u64)> = self
             .map
@@ -438,12 +450,18 @@ pub struct Stats {
     bytes_in: AtomicU64,
     pub s10: Series,
     pub m1: Series,
+    /// Hourly buckets for 7 days (week heatmap, 7-day range).
+    pub h1: Series,
     pub ips: TopK,
     pub paths: TopK,
     pub rules: TopK,
     pub uas: TopK,
     pub ja4: TopK,
     pub hosts: TopK,
+    pub countries: TopK,
+    /// Keyed by AS number; names are kept in `geo`.
+    pub asns: TopK,
+    pub geo: super::geo_stats::GeoStats,
     pub waf: Histogram,
     pub upstream: Histogram,
 }
@@ -461,12 +479,16 @@ impl Stats {
             bytes_in: AtomicU64::new(0),
             s10: Series::new(10_000, 360),
             m1: Series::new(60_000, 1440),
+            h1: Series::new(3_600_000, 168),
             ips: TopK::new(top_cap),
             paths: TopK::new(top_cap),
             rules: TopK::new(top_cap),
             uas: TopK::new(top_cap),
             ja4: TopK::new(top_cap),
             hosts: TopK::new(top_cap),
+            countries: TopK::new(top_cap.min(512)),
+            asns: TopK::new(top_cap),
+            geo: Default::default(),
             waf: Histogram::new(WAF_BOUNDS, 1.0),
             upstream: Histogram::new(UPSTREAM_BOUNDS, 1000.0),
         }
@@ -482,6 +504,7 @@ impl Stats {
         self.bytes_in.fetch_add(ev.bytes_in, Relaxed);
         self.s10.add(now, ev.action);
         self.m1.add(now, ev.action);
+        self.h1.add(now, ev.action);
         self.waf.observe(ev.waf_us as f64, now);
         if let Some(ms) = ev.upstream_ms {
             self.upstream.observe(ms, now);
@@ -505,7 +528,27 @@ impl Stats {
             if let Some(j) = &ev.ja4 {
                 self.ja4.add(j, now);
             }
+            if let Some(cc) = &ev.country {
+                self.countries.add(cc, now);
+            }
+            if let Some(asn) = ev.asn {
+                self.asns.add(&asn.to_string(), now);
+            }
+            self.geo.observe(ev);
         }
+    }
+
+    pub fn asns_json(&self, n: usize) -> Value {
+        Value::Array(
+            self.asns
+                .top(n)
+                .into_iter()
+                .map(|(k, c, l)| {
+                    let asn: u32 = k.parse().unwrap_or(0);
+                    json!({"key": k, "asn": asn, "org": self.geo.asn_name(asn), "count": c, "last_ms": l})
+                })
+                .collect(),
+        )
     }
 
     pub fn total(&self) -> u64 {
@@ -557,7 +600,11 @@ impl Stats {
             },
             "categories": cats,
             "status": status,
-            "series": { "10s": self.s10.snapshot(now_ms), "1m": self.m1.snapshot(now_ms) },
+            "series": {
+                "10s": self.s10.snapshot(now_ms),
+                "1m": self.m1.snapshot(now_ms),
+                "1h": self.h1.snapshot(now_ms),
+            },
             "top": {
                 "ips": self.ips.json(top_n),
                 "paths": self.paths.json(top_n),
@@ -565,6 +612,8 @@ impl Stats {
                 "user_agents": self.uas.json(top_n),
                 "ja4": self.ja4.json(top_n),
                 "hosts": self.hosts.json(top_n),
+                "countries": self.countries.json(top_n),
+                "asns": self.asns_json(top_n),
             },
             "latency": { "waf_us": self.waf.json(now_ms), "upstream_ms": self.upstream.json(now_ms) },
         })

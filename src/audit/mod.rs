@@ -7,6 +7,8 @@
 //! On-disk format and threat model: see [`chain`].
 
 pub mod chain;
+pub mod export;
+pub mod geo_stats;
 pub mod stats;
 
 use crate::core::{Action, Event, now_ms};
@@ -100,6 +102,8 @@ pub struct EventFilter {
     pub category: Option<String>,
     pub q: Option<String>,
     pub limit: Option<usize>,
+    /// ISO country code (needs GeoIP).
+    pub country: Option<String>,
 }
 
 impl EventFilter {
@@ -129,6 +133,18 @@ impl EventFilter {
         }
         if let Some(c) = self.category.as_deref().filter(|s| !s.is_empty())
             && !ev.findings.iter().any(|f| f.category.as_str() == c)
+        {
+            return false;
+        }
+        if let Some(cc) = self
+            .country
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !ev
+                .country
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(cc))
         {
             return false;
         }
@@ -340,6 +356,38 @@ impl Auditor {
     pub fn recent(&self, f: &EventFilter) -> Vec<Arc<Event>> {
         let limit = f.limit.unwrap_or(100).clamp(1, self.ring.slots.len());
         self.ring.scan(limit, |e| f.matches(e))
+    }
+
+    /// Every event currently held in memory, newest first.
+    pub fn ring_events(&self) -> Vec<Arc<Event>> {
+        self.ring.scan(self.ring.slots.len(), |_| true)
+    }
+
+    pub fn ring_capacity(&self) -> usize {
+        self.ring.slots.len()
+    }
+
+    /// Hostile traffic by country / ASN plus 30-minute country buckets for the last 24 h.
+    pub fn geo(&self, limit: usize) -> serde_json::Value {
+        let now = now_ms();
+        serde_json::json!({
+            "now_ms": now,
+            "countries": self.stats.geo.countries_json(limit),
+            "asns": self.stats.asns_json(limit),
+            "country_count": self.stats.geo.country_count(),
+            "asn_count": self.stats.asns.len(),
+            "ip_count": self.stats.ips.len(),
+            "timeline": self.stats.geo.buckets_json(now),
+        })
+    }
+
+    /// Findings recorded for a rule id since start (decayed when the table is full).
+    pub fn rule_hits(&self, id: &str) -> u64 {
+        self.stats.rules.count(id)
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
     }
 
     pub fn get(&self, id: &str) -> Option<Arc<Event>> {

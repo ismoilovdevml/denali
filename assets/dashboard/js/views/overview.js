@@ -1,0 +1,316 @@
+// Overview: KPIs, traffic, posture, live map, event stream and top lists. Every figure is real.
+import { h, s, mount, icon, api, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, badge, barRow, radioGroup, POLICY_LABEL, userBusy } from '../lib.js';
+import { areaChart, sparkline, ring, downsample } from '../charts.js';
+import { centroid, proj, arcPath } from '../geo.js';
+
+const RANGES = { '1h': { label: 'Last hour', key: '10s', points: 360 }, '24h': { label: 'Last 24 hours', key: '1m', points: 1440 }, '7d': { label: 'Last 7 days', key: '1h', points: 168 } };
+let range = '24h';
+
+function greeting() {
+  const hr = new Date().getHours();
+  return hr < 5 ? 'Good night' : hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening';
+}
+
+const sum = (a) => a.reduce((x, y) => x + y, 0);
+
+/** Totals for the selected range and, when the process has been up long enough, the previous one. */
+function rangeTotals(st) {
+  const ser = st.series[RANGES[range].key];
+  const req = sum(ser.requests), blk = sum(ser.blocked), chl = sum(ser.challenged);
+  let prev = null;
+  const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3 }[range];
+  const covered = st.now_ms - st.since_ms >= 2 * span;
+  if (covered && range === '1h') {
+    const m = st.series['1m'];
+    const n = m.requests.length;
+    prev = { req: sum(m.requests.slice(n - 120, n - 60)), blk: sum(m.blocked.slice(n - 120, n - 60)) };
+  } else if (covered && range === '24h') {
+    const m = st.series['1h'];
+    const n = m.requests.length;
+    prev = { req: sum(m.requests.slice(n - 48, n - 24)), blk: sum(m.blocked.slice(n - 48, n - 24)) };
+  }
+  return { ser, req, blk, chl, prev };
+}
+
+function delta(cur, prev) {
+  if (prev == null || prev === 0) return null;
+  const d = (cur - prev) / prev;
+  const txt = (d >= 0 ? '+' : '−') + Math.abs(d * 100).toFixed(1) + '%';
+  return h('span', { class: 'chip ' + (Math.abs(d) < 0.005 ? 'flat' : d > 0 ? 'down' : 'up'), title: 'Compared with the previous period', text: txt });
+}
+
+export function render(root, ctx) {
+  ctx.setHeader(`${greeting()}, Admin`, 'Loading…');
+  const parts = {};
+  let bot = null;
+  let disposeChart = () => {};
+
+  // ---------------------------------------------------------------- toolbar
+  const rangeSeg = radioGroup(Object.entries(RANGES).map(([k, v]) => [k, k]), range, (k) => { range = k; if (ctx.stats) update(ctx.stats); },
+    { cls: 'seg glass-dark', label: 'Time range' });
+  for (const b of rangeSeg.querySelectorAll('button')) b.title = RANGES[b.dataset.v].label;
+  const uam = h('button', { class: 'uam glass-dark', type: 'button', role: 'switch', 'aria-checked': 'false' }, icon('bolt', 16), 'Under-attack mode', h('span', { class: 'switch', 'aria-hidden': 'true' }));
+  uam.addEventListener('click', async () => {
+    const next = uam.getAttribute('aria-checked') !== 'true';
+    const ok = await confirmBox(next ? 'Turn on under-attack mode?' : 'Turn off under-attack mode?',
+      next ? 'Every browser request without a pass gets a proof-of-work challenge page first. APIs and exempt paths are not challenged. Use it while you are being flooded.'
+        : 'Visitors will only be challenged when the bot rules ask for it.', next ? 'Turn on' : 'Turn off', next);
+    if (!ok) return;
+    try {
+      await api('/api/bot/policy', { method: 'PUT', json: { challenge_all: next } });
+      toast(next ? 'Under-attack mode is on' : 'Under-attack mode is off');
+      ctx.refreshStats();
+    } catch (e) { toast(e.message, true); }
+  });
+  const toolbar = h('div', { class: 'toolbar' }, rangeSeg,
+    h('div', { class: 'tools' }, uam, h('a', { class: 'btn light', href: '#reports' }, icon('download', 16), 'Export snapshot')));
+
+  // ---------------------------------------------------------------- KPIs
+  const kpi = (label) => {
+    const val = h('div', { class: 'val', text: '—' });
+    const chip = h('span');
+    const spark = h('div');
+    const note = h('span', { class: 'note' });
+    const el = h('div', { class: 'kpi glass card-in' }, h('div', { class: 'row between' }, h('span', { class: 'lbl', text: label }), chip), val, spark, note);
+    return { el, val, chip, spark, note };
+  };
+  parts.k = [kpi('Requests inspected'), kpi('Threats blocked'), kpi('Challenged · AI bots'), kpi('Added latency · p95')];
+
+  // ---------------------------------------------------------------- traffic + posture
+  parts.chart = h('div', { class: 'chart-box' });
+  parts.chartSub = h('p', { class: 'card-sub' });
+  const traffic = h('section', { class: 'glass card card-in wide' },
+    h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Traffic & mitigations' }), parts.chartSub),
+      h('div', { class: 'legend' }, h('span', null, h('i', { class: 'sw c-pri' }), 'Allowed'), h('span', null, h('i', { class: 'sw c-acc' }), 'Blocked'), h('span', null, h('i', { class: 'sw c-acc2' }), 'Challenged'))),
+    parts.chart, parts.axis = h('div', { class: 'axis-x' }));
+  parts.posture = h('div', { class: 'col gap12' });
+  const posture = h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Protection posture' }), h('p', { class: 'card-sub', text: 'What is switched on right now' })), parts.posture);
+
+  // ---------------------------------------------------------------- map + feed
+  parts.map = h('div');
+  parts.mapSub = h('p', { class: 'card-sub' });
+  const mapCard = h('section', { class: 'glass card card-in wide' },
+    h('div', { class: 'row wrap between' }, h('div', null, h('h2', { class: 'row' }, 'Live attack map', h('span', { class: 'live' }, h('span', { class: 'dot blink' }), 'LIVE')), parts.mapSub),
+      h('a', { href: '#threatmap', text: 'Open full map →' })), parts.map);
+  parts.feed = h('div', { class: 'feed', 'aria-live': 'off' });
+  parts.eps = h('span', { class: 'mono small muted' });
+  const feedCard = h('section', { class: 'glass card card-in' },
+    h('div', { class: 'row between' }, h('h2', { text: 'Event stream' }), parts.eps), parts.feed,
+    h('a', { href: '#reports', class: 'small', text: 'All events →' }));
+
+  // ---------------------------------------------------------------- bottom row
+  parts.types = h('div', { class: 'col gap12' });
+  parts.bots = h('div', { class: 'col gap4' });
+  parts.geo = h('div', { class: 'col gap12' });
+  parts.geoTab = 'countries';
+  const geoTabs = radioGroup([['countries', 'Countries'], ['asns', 'Networks']], 'countries', (v) => { parts.geoTab = v; if (ctx.stats) renderGeo(ctx.stats); }, { label: 'Source grouping' });
+  parts.top = h('div', { class: 'table-wrap' });
+  parts.topTab = 'ips';
+  const topTabs = radioGroup([['ips', 'IPs'], ['paths', 'Paths']], 'ips', (v) => { parts.topTab = v; if (ctx.stats) renderTop(ctx.stats); }, { label: 'Top list' });
+
+  mount(root, toolbar,
+    h('section', { class: 'grid g-kpi', 'aria-label': 'Key metrics' }, parts.k.map((k) => k.el)),
+    h('div', { class: 'grid g-2-1' }, traffic, posture),
+    h('div', { class: 'grid g-2-1' }, mapCard, feedCard),
+    h('div', { class: 'grid g-3' },
+      h('section', { class: 'glass card card-in' }, h('h2', { text: 'Top attack types' }), parts.types),
+      h('section', { class: 'glass card card-in' }, h('div', { class: 'row between' }, h('h2', { text: 'AI agents right now' }), h('a', { href: '#bots', class: 'small', text: 'Bot Shield →' })), parts.bots),
+      h('section', { class: 'glass card card-in' }, h('div', { class: 'row wrap between' }, h('h2', { text: 'Top sources' }), geoTabs), parts.geo)),
+    h('section', { class: 'glass card card-in' },
+      h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Top offenders' }), h('p', { class: 'card-sub', text: 'Blocked, challenged or logged requests since start. One click bans an IP for an hour.' })), topTabs),
+      parts.top));
+
+  // ---------------------------------------------------------------- render functions
+  function update(st) {
+    const sys = st.system || {};
+    const t = rangeTotals(st);
+    const R = RANGES[range];
+    ctx.setHeader(`${greeting()}, Admin`,
+      [st.mode === 'monitor' ? 'Monitor mode: nothing is blocked' : 'Blocking mode', sys.under_attack ? 'under-attack mode on' : null,
+        `${fmtInt(sys.custom_rules || 0)} custom rule${sys.custom_rules === 1 ? '' : 's'}`, sys.geoip ? 'GeoIP on' : 'GeoIP off',
+        `up ${fmtDur(st.uptime_secs)}`].filter(Boolean).join(' · '));
+    uam.setAttribute('aria-checked', String(!!sys.under_attack));
+    uam.title = sys.challenge_enabled === false ? 'The proof-of-work challenge is switched off in AI Bot Shield, so under-attack mode has no effect.' : '';
+
+    const [k1, k2, k3, k4] = parts.k;
+    const ds = (v) => downsample(v, 60).values;
+    k1.val.textContent = fmtInt(t.req);
+    mount(k1.chip, t.prev ? delta(t.req, t.prev.req) : null);
+    mount(k1.spark, sparkline(ds(t.ser.requests), 'var(--pri)'));
+    k1.note.textContent = `${R.label} · ${fmtNum(st.totals.requests)} since start`;
+    k2.val.textContent = fmtInt(t.blk);
+    mount(k2.chip, t.prev ? delta(t.blk, t.prev.blk) : null);
+    mount(k2.spark, sparkline(ds(t.ser.blocked), 'var(--acc)'));
+    k2.note.textContent = t.req ? `${fmtPct(t.blk / t.req)} of traffic in range` : 'No traffic in range';
+    k3.val.textContent = fmtInt(t.chl);
+    mount(k3.spark, sparkline(ds(t.ser.challenged), 'var(--c-ai)'));
+    const aiHits = Object.values((st.bot && st.bot.ai_crawlers) || {}).reduce((a, b) => a + b, 0);
+    k3.note.textContent = `${fmtNum(aiHits)} AI-crawler requests since start`;
+    const w = st.latency.waf_us;
+    k4.val.textContent = w.recent.count ? fmtUs(w.recent.p95) : w.count ? fmtUs(w.p95) : '—';
+    mount(k4.spark, null);
+    k4.note.textContent = `p50 ${fmtUs(w.recent.count ? w.recent.p50 : w.p50)} · last 10 min${sys.rss_bytes ? ' · ' + fmtBytes(sys.rss_bytes) + ' RAM' : ''}`;
+
+    // traffic chart
+    const factor = range === '24h' ? 5 : 1;
+    const dsF = (v) => (factor > 1 ? downsample(v, Math.ceil(v.length / factor)).values : v);
+    const reqs = dsF(t.ser.requests), blk = dsF(t.ser.blocked), chl = dsF(t.ser.challenged);
+    const allowed = reqs.map((v, i) => Math.max(0, v - blk[i] - chl[i]));
+    const step = t.ser.step_ms * factor;
+    parts.chartSub.textContent = `${R.label} · requests per ${step >= 3600e3 ? 'hour' : step >= 60e3 ? step / 60e3 + ' min' : step / 1e3 + ' s'}${st.since_ms > t.ser.start_ms ? ' · data since start ' + fmtAgo(st.since_ms) : ''}`;
+    disposeChart();
+    disposeChart = areaChart(parts.chart, {
+      series: [
+        { label: 'Allowed', values: allowed, color: 'var(--pri)', area: true },
+        { label: 'Blocked', values: blk, color: 'var(--acc)', area: true },
+        { label: 'Challenged', values: chl, color: 'var(--acc2)', dashed: true },
+      ],
+      startMs: t.ser.start_ms, stepMs: step, height: 240,
+    });
+    const labels = [];
+    for (let i = 0; i <= 6; i++) {
+      const ms = t.ser.start_ms + ((t.ser.requests.length * t.ser.step_ms) * i) / 6;
+      const d = new Date(ms);
+      labels.push(i === 6 ? 'now' : range === '7d' ? d.toLocaleDateString('en-GB', { weekday: 'short' }) : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
+    }
+    mount(parts.axis, labels.map((l) => h('span', { text: l })));
+
+    renderPosture(st);
+    renderTypes(st);
+    renderBots(st);
+    renderGeo(st);
+    renderTop(st);
+    renderMap(st);
+    const s10 = st.series['10s'].requests;
+    parts.eps.textContent = `${(s10.length > 1 ? s10[s10.length - 2] / 10 : 0).toFixed(1)} req/s`;
+  }
+
+  function renderPosture(st) {
+    const sys = st.system || {};
+    const p = sys.posture || { score: 0, items: [] };
+    const items = [...p.items].sort((a, b) => Number(a.ok) - Number(b.ok));
+    const check = (it) => h('div', { class: 'check', title: it.hint || '' },
+      s('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', class: it.ok ? 'ok' : 'no' },
+        s('path', { d: it.ok ? 'M5 12l5 5 9-10' : 'M6 6l12 12M18 6L6 18' })),
+      h('span', null, h('span', { class: 'sr-only', text: it.ok ? 'On: ' : 'Off: ' }), it.label, !it.ok && it.hint ? h('small', { text: it.hint }) : null));
+    const shown = items.slice(0, 6);
+    mount(parts.posture,
+      h('div', { class: 'row top gap16 wrap' }, ring(p.score), h('div', { class: 'col grow' }, shown.map(check),
+        items.length > shown.length ? h('span', { class: 'small muted', text: `+ ${items.length - shown.length} more switched on` }) : null)),
+      h('div', { class: 'facts divider' },
+        h('div', null, h('span', { text: 'Mode' }), h('span', { text: sys.under_attack ? 'Under attack' : st.mode === 'monitor' ? 'Monitor' : 'Block' })),
+        h('div', null, h('span', { text: 'Added latency (p95)' }), h('span', { text: st.latency.waf_us.count ? fmtUs(st.latency.waf_us.recent.count ? st.latency.waf_us.recent.p95 : st.latency.waf_us.p95) : '—' })),
+        h('div', null, h('span', { text: 'Engine memory' }), h('span', { text: sys.rss_bytes ? fmtBytes(sys.rss_bytes) : 'not reported on this OS' })),
+        h('div', null, h('span', { text: 'Version · uptime' }), h('span', { text: `${sys.version} · ${fmtDur(sys.uptime_secs || 0)}` })),
+        h('a', { href: '#settings', class: 'small', text: 'Review settings →' })));
+  }
+
+  function renderTypes(st) {
+    const cats = Object.entries(st.categories || {}).filter(([, v]) => v > 0).slice(0, 6);
+    const max = Math.max(1, ...cats.map(([, v]) => v));
+    mount(parts.types, cats.length ? cats.map(([k, v]) => barRow(catLabel(k), v, max, { cls: 'fill hot' }))
+      : h('p', { class: 'empty', text: 'No attacks detected since start.' }));
+  }
+
+  function renderBots(st) {
+    const ai = Object.entries((st.bot && st.bot.ai_crawlers) || {}).sort((a, b) => b[1] - a[1]).slice(0, 5);
+    if (!ai.length) { mount(parts.bots, h('p', { class: 'empty', text: 'No AI crawlers or agents seen since start.' })); return; }
+    const policyOf = (name) => {
+      const a = bot && bot.agents && bot.agents.find((x) => x.name.toLowerCase() === name.toLowerCase());
+      return a ? a.policy : bot ? bot.ai_default_action : null;
+    };
+    mount(parts.bots, ai.map(([name, n]) => {
+      const pol = policyOf(name);
+      return h('div', { class: 'list-row row-h' },
+        h('span', { class: 'bot-ico' }, icon('bot', 17)),
+        h('div', { class: 'col gap4 grow' }, h('b', { class: 'ell', text: name }), h('span', { class: 'small muted', text: `${fmtInt(n)} requests since start` })),
+        pol ? badge(pol, POLICY_LABEL[pol]) : null);
+    }));
+  }
+
+  function renderGeo(st) {
+    const sys = st.system || {};
+    if (!sys.geoip) { mount(parts.geo, h('p', { class: 'empty-box', text: 'Add [geoip] country_db and asn_db to denali.toml to see where attacks come from.' })); return; }
+    const list = parts.geoTab === 'countries' ? (st.top.countries || []) : (st.top.asns || []);
+    const rows = list.slice(0, 6);
+    if (!rows.length) { mount(parts.geo, h('p', { class: 'empty', text: 'No hostile traffic with a known origin yet.' })); return; }
+    const total = rows.reduce((a, r) => a + r.count, 0) || 1;
+    const max = rows[0].count || 1;
+    mount(parts.geo, rows.map((r) => h('div', { class: 'cc-row' },
+      h('span', { class: 'cc mono', text: parts.geoTab === 'countries' ? r.key : 'AS' }),
+      h('div', { class: 'col gap4' }, h('span', { class: 'ell', text: parts.geoTab === 'countries' ? countryName(r.key) : `AS${r.asn}${r.org ? ' · ' + r.org : ''}` }),
+        h('div', { class: 'track thin' }, h('div', { class: 'fill', style: { width: (r.count / max * 100).toFixed(1) + '%' } }))),
+      h('span', { class: 'mono right ink2', text: fmtPct(r.count / total, 0) }))));
+  }
+
+  function renderTop(st) {
+    const rows = (st.top[parts.topTab] || []).slice(0, 8);
+    if (!rows.length) { mount(parts.top, h('p', { class: 'empty', text: 'Nothing yet: only blocked, challenged or logged requests are counted.' })); return; }
+    const isIp = parts.topTab === 'ips';
+    mount(parts.top, h('table', null,
+      h('thead', null, h('tr', null, h('th', { text: isIp ? 'Client IP' : 'Path' }), h('th', { class: 'right', text: 'Requests' }), h('th', { text: 'Last seen' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
+      h('tbody', null, rows.map((r) => h('tr', null,
+        h('td', { class: 'path' }, h('span', { class: 'mono', text: r.key, title: r.key })),
+        h('td', { class: 'right num', text: fmtInt(r.count) }),
+        h('td', { class: 'muted nowrap', text: fmtAgo(r.last_ms) }),
+        h('td', { class: 'right nowrap' },
+          h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events for ${r.key}`, onclick: () => ctx.navigate('reports', isIp ? { ip: r.key } : { q: r.key }) }), ' ',
+          isIp ? h('button', { class: 'btn sm danger', type: 'button', text: 'Ban', 'aria-label': `Ban ${r.key}`, onclick: () => ctx.banIp(r.key, 'top offender') }) : null))))));
+  }
+
+  function renderMap(st) {
+    const sys = st.system || {};
+    if (!sys.geoip) {
+      parts.mapSub.textContent = 'Needs GeoIP';
+      mount(parts.map, h('p', { class: 'empty-box', text: 'Add [geoip] to denali.toml (country_db, asn_db) to see where attacks come from. The DB-IP Lite databases are free.' }));
+      return;
+    }
+    const countries = (st.top.countries || []).slice(0, 12);
+    const edge = sys.edge;
+    parts.mapSub.textContent = edge ? `Hostile sources hitting ${edge.name}` : 'Hostile sources by country · set [admin] edge_lat / edge_lon to draw arcs to your edge';
+    const max = Math.max(1, ...countries.map((c) => c.count));
+    const svg = s('svg', { viewBox: '0 0 1000 400', role: 'img', 'aria-label': `Attack sources: ${countries.map((c) => countryName(c.key)).join(', ') || 'none yet'}` });
+    const target = edge ? proj(edge.lon, edge.lat) : null;
+    countries.forEach((c, i) => {
+      const p = centroid(c.key);
+      if (!p) return;
+      const col = 'var(--acc)';
+      const w = 1 + (c.count / max) * 3;
+      if (target) svg.appendChild(s('path', { class: 'arc flow', d: arcPath(p, target), 'stroke-width': w.toFixed(1), style: { stroke: col } }));
+      svg.appendChild(s('circle', { class: 'ping', cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: 4, style: { fill: col, 'animation-delay': (i * 0.27).toFixed(2) + 's' } }));
+      svg.appendChild(s('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: (3 + (c.count / max) * 4).toFixed(1), style: { fill: col } }, s('title', null, `${countryName(c.key)}: ${fmtInt(c.count)}`)));
+    });
+    if (target) {
+      svg.appendChild(s('circle', { class: 'ping edge-ping', cx: target.x.toFixed(1), cy: target.y.toFixed(1), r: 7 }));
+      svg.appendChild(s('circle', { class: 'edge', cx: target.x.toFixed(1), cy: target.y.toFixed(1), r: 7 }, s('title', null, edge.name)));
+    }
+    mount(parts.map, h('div', { class: 'map' }, h('img', { src: '/assets/img/worldmap.svg', alt: '' }), svg,
+      h('div', { class: 'map-legend' }, h('span', null, h('i', { class: 'c-acc' }), 'Hostile source (size = requests)'), target ? h('span', null, h('i', { class: 'c-deep' }), 'Your edge') : null),
+      !countries.length ? h('p', { class: 'empty-box', style: { position: 'absolute', top: '12px', left: '12px' }, text: 'No hostile traffic with a known country yet.' }) : null));
+  }
+
+  // ---------------------------------------------------------------- event stream
+  const feed = [];
+  const drawFeed = (fresh) => {
+    if (!fresh && userBusy(parts.feed)) return;
+    mount(parts.feed, feed.length ? feed.map((e, i) => h('button', { class: 'feed-row row-h' + (fresh && i === 0 ? ' new' : ''), type: 'button', onclick: () => ctx.openEvent(e), 'aria-label': `${eventTitle(e)} from ${e.client_ip}, details` },
+      badge(e.action, (e.monitored ? 'Would block' : null) || undefined),
+      h('div', { class: 'col gap4 grow' }, h('span', { class: 't ell', text: eventTitle(e) }), h('span', { class: 'd mono ell', text: `${e.client_ip}${e.country ? ' · ' + e.country : ''} · ${e.method} ${e.path}` })),
+      h('span', { class: 'age mono', text: fmtAgo(e.ts_ms) })))
+      : h('p', { class: 'empty', text: 'No blocked, challenged or logged requests yet. They appear here the moment they happen.' }));
+  };
+  api('/api/events?action=!allow&limit=7').then((r) => { feed.splice(0, feed.length, ...r.events); drawFeed(false); }).catch(() => {});
+  const closeFeed = ctx.liveEvents({ action: '!allow' }, (ev) => { feed.unshift(ev); feed.length = Math.min(feed.length, 7); drawFeed(true); });
+  const ageTimer = setInterval(() => drawFeed(false), 15000);
+
+  const loadBot = () => api('/api/bot').then((b) => { bot = b; if (ctx.stats) renderBots(ctx.stats); }).catch(() => {});
+  loadBot();
+  const botTimer = setInterval(loadBot, 30000);
+  let first = true;
+  const off = ctx.onStats((st) => {
+    if (!first && userBusy(root)) return;
+    update(st);
+    if (first) { first = false; setTimeout(() => root.classList.add('settled'), 2600); }
+  });
+  return () => { off(); closeFeed(); clearInterval(ageTimer); clearInterval(botTimer); disposeChart(); };
+}

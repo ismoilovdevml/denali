@@ -127,13 +127,16 @@ async fn auth_required_and_bearer_works() {
     // Dashboard shell is public (it holds no data).
     let r = call(&c, "GET", &format!("{base}/"), &[], None).await;
     assert_eq!(r.status, 200);
-    assert!(r.body.contains("<script src=\"/app.js\""));
+    assert!(
+        r.body
+            .contains("<script type=\"module\" src=\"/assets/js/app.js\">")
+    );
 }
 
 #[tokio::test]
 async fn security_headers_everywhere() {
     let (_s, base, c) = start(Some(TOKEN), |_| {}).await;
-    for path in ["/", "/app.js", "/api/stats", "/healthz", "/nope"] {
+    for path in ["/", "/assets/js/app.js", "/api/stats", "/healthz", "/nope"] {
         let r = call(&c, "GET", &format!("{base}{path}"), &[], None).await;
         let h = &r.headers;
         let csp = h.get("content-security-policy").unwrap().to_str().unwrap();
@@ -555,4 +558,548 @@ fn host_check() {
         h.insert(header::HOST, host.parse().unwrap());
         assert_eq!(host_is_loopback(&h), ok, "{host}");
     }
+}
+
+// ------------------------------------------------------------------ console endpoints
+
+fn geo_event(action: Action, cc: &str, asn: u32, path: &str) -> Event {
+    let mut e = sample_event(action);
+    e.country = Some(cc.into());
+    e.asn = Some(asn);
+    e.as_org = Some(format!("Org {asn}"));
+    e.path = path.into();
+    e.query = String::new();
+    e
+}
+
+#[tokio::test]
+async fn embedded_assets_are_served_with_types() {
+    let (_s, base, c) = start(Some(TOKEN), |_| {}).await;
+    for (path, ct) in [
+        ("/assets/css/app.css", "text/css"),
+        ("/assets/js/views/overview.js", "text/javascript"),
+        ("/assets/img/worldmap.svg", "image/svg+xml"),
+        ("/assets/fonts/PlusJakartaSans-Variable.woff2", "font/woff2"),
+        ("/favicon.svg", "image/svg+xml"),
+    ] {
+        let r = call(&c, "GET", &format!("{base}{path}"), &[], None).await;
+        assert_eq!(r.status, 200, "{path}");
+        assert!(
+            r.headers
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(ct),
+            "{path}"
+        );
+    }
+    assert_eq!(
+        call(
+            &c,
+            "GET",
+            &format!("{base}/assets/../Cargo.toml"),
+            &[],
+            None
+        )
+        .await
+        .status,
+        404
+    );
+    assert_eq!(
+        call(&c, "GET", &format!("{base}/assets/js/nope.js"), &[], None)
+            .await
+            .status,
+        404
+    );
+    assert!(
+        assets::total_bytes() < 1_000_000,
+        "embedded console is {} bytes",
+        assets::total_bytes()
+    );
+}
+
+#[tokio::test]
+async fn new_endpoints_require_auth_and_csrf() {
+    let (_s, base, c) = start(Some(TOKEN), |_| {}).await;
+    for p in [
+        "/api/geo",
+        "/api/system",
+        "/api/bot",
+        "/api/rules",
+        "/api/overrides",
+        "/api/export",
+    ] {
+        assert_eq!(
+            call(&c, "GET", &format!("{base}{p}"), &[], None)
+                .await
+                .status,
+            401,
+            "{p}"
+        );
+    }
+    let form = [("content-type", "application/x-www-form-urlencoded")];
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/login"),
+        &form,
+        Some(&format!("token={TOKEN}")),
+    )
+    .await;
+    let cookie = r
+        .headers
+        .get("set-cookie")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    let csrf = r.json()["csrf"].as_str().unwrap().to_string();
+    let jh = ("content-type", "application/json");
+    let rule = r#"{"rule":{"id":"t1","action":"block","paths":["/x*"]}}"#;
+    for (m, p, b) in [
+        ("PUT", "/api/bot/policy", r#"{"challenge_all":true}"#),
+        ("POST", "/api/rules", rule),
+        ("POST", "/api/rules/dry-run", rule),
+        ("POST", "/api/inspect", r#"{"url":"/"}"#),
+        ("DELETE", "/api/overrides", ""),
+    ] {
+        let r = call(
+            &c,
+            m,
+            &format!("{base}{p}"),
+            &[("cookie", &cookie), jh],
+            Some(b),
+        )
+        .await;
+        assert_eq!(r.status, 403, "{m} {p} without CSRF");
+    }
+    let r = call(
+        &c,
+        "PUT",
+        &format!("{base}/api/bot/policy"),
+        &[("cookie", &cookie), jh, ("x-denali-csrf", &csrf)],
+        Some(r#"{"challenge_all":true}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["challenge_all"], true);
+}
+
+#[tokio::test]
+async fn console_changes_persist_and_survive_reload() {
+    let dir = std::env::temp_dir().join(format!(
+        "denali-console-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_file = dir.join("console.json");
+    let cfg_path = dir.join("denali.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "[server]\nupstream = \"http://127.0.0.1:1\"\n[audit]\n[admin]\ntoken = \"{TOKEN}\"\nstate_file = \"{}\"\n[[rule]]\nid = \"from-file\"\naction = \"log\"\npaths = [\"/f\"]\n",
+            state_file.display()
+        ),
+    )
+    .unwrap();
+    let mut cfg = Config::load(&cfg_path).unwrap();
+    cfg.audit.path = None;
+    let state = AppState::new(cfg.clone(), Some(cfg_path.clone())).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(serve_on(l, state.clone()));
+    let c: C = Client::builder(TokioExecutor::new()).build_http();
+    let (k, v) = bearer();
+    let a = [(k, v.as_str()), ("content-type", "application/json")];
+    let ok = |r: R| {
+        assert_eq!(r.status, 200, "{}", r.body);
+        r
+    };
+    ok(call(
+        &c,
+        "POST",
+        &format!("{base}/api/rules"),
+        &a,
+        Some(r#"{"rule":{"id":"block-xx","action":"block","countries":["xx"]}}"#),
+    )
+    .await);
+    ok(call(&c, "PUT", &format!("{base}/api/bot/policy"), &a, Some(r#"{"ai_default_action":"block","agent":{"name":"gptbot","action":"allow"},"layer":{"key":"trap_enabled","on":false}}"#)).await);
+    ok(call(
+        &c,
+        "PUT",
+        &format!("{base}/api/mode"),
+        &a,
+        Some(r#"{"mode":"monitor"}"#),
+    )
+    .await);
+    ok(call(
+        &c,
+        "POST",
+        &format!("{base}/api/bans"),
+        &a,
+        Some(r#"{"ip":"198.51.100.9","secs":0,"reason":"persist me"}"#),
+    )
+    .await);
+    // Duplicate id and an unconditional rule are refused.
+    assert_eq!(
+        call(
+            &c,
+            "POST",
+            &format!("{base}/api/rules"),
+            &a,
+            Some(r#"{"rule":{"id":"from-file","action":"block","paths":["/y"]}}"#)
+        )
+        .await
+        .status,
+        409
+    );
+    assert_eq!(
+        call(
+            &c,
+            "POST",
+            &format!("{base}/api/rules"),
+            &a,
+            Some(r#"{"rule":{"id":"all","action":"block"}}"#)
+        )
+        .await
+        .status,
+        400
+    );
+    assert_eq!(
+        call(
+            &c,
+            "PUT",
+            &format!("{base}/api/bot/policy"),
+            &a,
+            Some(r#"{"agent":{"name":"NotARealBot","action":"block"}}"#)
+        )
+        .await
+        .status,
+        400
+    );
+
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    assert_eq!(saved["rules"][0]["id"], "block-xx");
+    assert_eq!(saved["rules"][0]["countries"][0], "XX");
+    assert_eq!(
+        saved["bot"]["ai_crawlers"]["GPTBot"], "allow",
+        "agent names are canonicalised"
+    );
+    assert_eq!(saved["mode"], "monitor");
+
+    // Reload from the file keeps the console layer on top.
+    state.reload().unwrap();
+    let eff = state.cfg.load();
+    assert_eq!(state.mode(), Mode::Monitor);
+    assert!(
+        eff.rules.iter().any(|r| r.id == "block-xx")
+            && eff.rules.iter().any(|r| r.id == "from-file")
+    );
+    assert!(!eff.bot.trap_enabled);
+    assert_eq!(eff.bot.ai_default_action, Action::Block);
+
+    // A fresh process (new AppState from the same files) restores everything, bans included.
+    let again = AppState::new(cfg, Some(cfg_path)).unwrap();
+    assert_eq!(again.mode(), Mode::Monitor);
+    assert!(again.cfg.load().rules.iter().any(|r| r.id == "block-xx"));
+    assert!(
+        again
+            .bans
+            .check(&"198.51.100.9".parse().unwrap(), now_ms())
+            .is_some()
+    );
+
+    // Unban removes it from the file; discarding the rest restores the file config.
+    ok(call(
+        &c,
+        "DELETE",
+        &format!("{base}/api/bans/198.51.100.9"),
+        &a,
+        None,
+    )
+    .await);
+    ok(call(
+        &c,
+        "DELETE",
+        &format!("{base}/api/rules/block-xx"),
+        &a,
+        None,
+    )
+    .await);
+    assert_eq!(
+        call(
+            &c,
+            "DELETE",
+            &format!("{base}/api/rules/from-file"),
+            &a,
+            None
+        )
+        .await
+        .status,
+        404
+    );
+    let r = ok(call(
+        &c,
+        "DELETE",
+        &format!("{base}/api/overrides?section=all"),
+        &a,
+        None,
+    )
+    .await);
+    assert_eq!(r.json()["empty"], true);
+    assert_eq!(state.mode(), Mode::Block);
+    assert!(state.cfg.load().bot.trap_enabled);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    assert!(saved["bans"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn dry_run_counts_matches_and_previously_allowed() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    state
+        .audit
+        .record(geo_event(Action::Allow, "DE", 64496, "/admin/a"));
+    state
+        .audit
+        .record(geo_event(Action::Block, "DE", 64496, "/admin/b"));
+    state
+        .audit
+        .record(geo_event(Action::Allow, "NL", 64497, "/admin/c"));
+    state
+        .audit
+        .record(geo_event(Action::Allow, "DE", 64496, "/shop"));
+    let (k, v) = bearer();
+    let a = [(k, v.as_str()), ("content-type", "application/json")];
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/rules/dry-run"),
+        &a,
+        Some(r#"{"rule":{"action":"block","paths":["/admin*"],"countries":["de"]}}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["scanned"], 4);
+    assert_eq!(j["matched"], 2);
+    assert_eq!(j["previously_allowed"], 1);
+    assert_eq!(j["samples"].as_array().unwrap().len(), 2);
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/rules/dry-run"),
+        &a,
+        Some(r#"{"rule":{"action":"block","asns":[64497]}}"#),
+    )
+    .await;
+    assert_eq!(r.json()["matched"], 1);
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/rules/dry-run"),
+        &a,
+        Some(r#"{"rule":{"action":"block","query_regex":"("}}"#),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/rules/toml"),
+        &a,
+        Some(r#"{"rule":{"id":"x","action":"block","paths":["/a"]}}"#),
+    )
+    .await;
+    assert_eq!(
+        r.json()["toml"],
+        "[[rule]]\nid = \"x\"\naction = \"block\"\npaths = [\"/a\"]\n"
+    );
+}
+
+#[tokio::test]
+async fn inspect_runs_the_real_engine() {
+    let (_s, base, c) = start(Some(TOKEN), |cfg| {
+        cfg.rules.push(crate::rules::RuleConfig {
+            id: "no-admin".into(),
+            action: Some(Action::Block),
+            paths: vec!["/admin*".into()],
+            ..Default::default()
+        });
+    })
+    .await;
+    let (k, v) = bearer();
+    let a = [(k, v.as_str()), ("content-type", "application/json")];
+    let r = call(&c, "POST", &format!("{base}/api/inspect"), &a, Some(r#"{"method":"GET","url":"/search?q=1%27%20UNION%20SELECT%20password%20FROM%20users--"}"#)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["action"], "block", "{j}");
+    assert!(
+        j["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["category"] == "sqli")
+    );
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/inspect"),
+        &a,
+        Some(r#"{"url":"/index.html","headers":"User-Agent: Mozilla/5.0"}"#),
+    )
+    .await;
+    assert_eq!(r.json()["action"], "allow");
+    assert_eq!(r.json()["score"], 0);
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/inspect"),
+        &a,
+        Some(r#"{"url":"/admin/users"}"#),
+    )
+    .await;
+    assert_eq!(r.json()["action"], "block");
+    assert_eq!(r.json()["findings"][0]["rule_id"], "no-admin");
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/inspect"),
+        &a,
+        Some(r#"{"url":"/x","headers":"no colon here"}"#),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+}
+
+#[tokio::test]
+async fn export_streams_csv_and_json_with_filters() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    let mut e = geo_event(Action::Block, "DE", 64496, "/a");
+    e.user_agent = "=cmd|' /C calc'!A0".into();
+    state.audit.record(e);
+    state
+        .audit
+        .record(geo_event(Action::Allow, "NL", 64497, "/b"));
+    let (k, v) = bearer();
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/export?format=csv&action=block"),
+        &[(k, &v)],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert!(
+        r.headers
+            .get("content-disposition")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains(".csv")
+    );
+    let lines: Vec<&str> = r.body.lines().collect();
+    assert_eq!(lines.len(), 2, "{}", r.body);
+    assert!(lines[0].starts_with("time_utc,ts_ms,event_id"));
+    assert!(lines[1].contains(",DE,64496,"));
+    assert!(
+        lines[1].contains("\"'=cmd|"),
+        "formula neutralised: {}",
+        lines[1]
+    );
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/export?format=json&country=nl"),
+        &[(k, &v)],
+        None,
+    )
+    .await;
+    let j: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(j.as_array().unwrap().len(), 1);
+    assert_eq!(j[0]["country"], "NL");
+    assert_eq!(
+        call(
+            &c,
+            "GET",
+            &format!("{base}/api/export?source=audit"),
+            &[(k, &v)],
+            None
+        )
+        .await
+        .status,
+        400,
+        "audit disabled in tests"
+    );
+    assert_eq!(
+        call(
+            &c,
+            "GET",
+            &format!("{base}/api/export?format=xml"),
+            &[(k, &v)],
+            None
+        )
+        .await
+        .status,
+        400
+    );
+}
+
+#[tokio::test]
+async fn geo_and_system_report_real_state() {
+    let (state, base, c) = start(Some(TOKEN), |cfg| {
+        cfg.admin.edge_lat = Some(50.1);
+        cfg.admin.edge_lon = Some(8.7);
+        cfg.admin.edge_name = Some("fra".into());
+    })
+    .await;
+    state
+        .audit
+        .record(geo_event(Action::Block, "DE", 64496, "/a"));
+    state
+        .audit
+        .record(geo_event(Action::Block, "DE", 64497, "/b"));
+    state
+        .audit
+        .record(geo_event(Action::Allow, "US", 64498, "/c"));
+    let (k, v) = bearer();
+    let g = call(&c, "GET", &format!("{base}/api/geo"), &[(k, &v)], None)
+        .await
+        .json();
+    assert_eq!(
+        g["country_count"], 1,
+        "allowed traffic is not counted as hostile"
+    );
+    assert_eq!(g["countries"][0]["cc"], "DE");
+    assert_eq!(g["countries"][0]["hits"], 2);
+    assert_eq!(g["countries"][0]["asn_count"], 2);
+    assert_eq!(g["timeline"]["buckets"].as_array().unwrap().len(), 48);
+    let sys = call(&c, "GET", &format!("{base}/api/system"), &[(k, &v)], None)
+        .await
+        .json();
+    assert_eq!(sys["edge"]["name"], "fra");
+    assert_eq!(sys["geoip"], false);
+    let items = sys["posture"]["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["key"] == "geoip" && i["ok"] == false)
+    );
+    let score = sys["posture"]["score"].as_u64().unwrap();
+    assert!(score > 0 && score < 100, "{score}");
+    let st = call(&c, "GET", &format!("{base}/api/stats"), &[(k, &v)], None)
+        .await
+        .json();
+    assert_eq!(st["top"]["countries"][0]["key"], "DE");
+    assert_eq!(
+        st["series"]["1h"]["requests"].as_array().unwrap().len(),
+        168
+    );
 }

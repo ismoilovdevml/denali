@@ -8,7 +8,11 @@
 //!   (blocks DNS rebinding) and state changes still need the per-process CSRF header (blocks
 //!   cross-site form posts from a browser on the same machine).
 
+pub mod assets;
+mod console;
+mod export;
 mod http_util;
+pub mod overrides;
 #[cfg(test)]
 mod tests;
 
@@ -46,6 +50,14 @@ pub struct AdminConfig {
     pub session_ttl_secs: u64,
     /// Concurrent live-event (SSE) streams.
     pub max_sse_clients: usize,
+    /// JSON file for changes made in the console (bans, AI policy, rules, under-attack mode).
+    /// Default: `denali-console.json` next to the audit log (or the config file).
+    pub state_file: Option<String>,
+    /// Location of this edge, for the arcs on the attack map (decimal degrees).
+    pub edge_lat: Option<f64>,
+    pub edge_lon: Option<f64>,
+    /// Label for the edge marker, e.g. "fra-edge-01".
+    pub edge_name: Option<String>,
 }
 
 impl Default for AdminConfig {
@@ -58,6 +70,10 @@ impl Default for AdminConfig {
             metrics_public: false,
             session_ttl_secs: 12 * 3600,
             max_sse_clients: 32,
+            state_file: None,
+            edge_lat: None,
+            edge_lon: None,
+            edge_name: None,
         }
     }
 }
@@ -76,11 +92,6 @@ impl AdminConfig {
         Ok(t.filter(|t| !t.is_empty()))
     }
 }
-
-const INDEX_HTML: &str = include_str!("../../assets/dashboard/index.html");
-const APP_JS: &str = include_str!("../../assets/dashboard/app.js");
-const APP_CSS: &str = include_str!("../../assets/dashboard/app.css");
-const FAVICON: &str = include_str!("../../assets/dashboard/favicon.svg");
 
 const COOKIE: &str = "denali_session";
 const MAX_SESSIONS: usize = 1000;
@@ -219,11 +230,15 @@ impl Admin {
         match (&method, path) {
             (&Method::GET, "/healthz") => return text(StatusCode::OK, "ok"),
             (&Method::GET, "/" | "/index.html") => {
-                return asset(INDEX_HTML, "text/html; charset=utf-8");
+                return asset(assets::INDEX_HTML, "text/html; charset=utf-8");
             }
-            (&Method::GET, "/app.js") => return asset(APP_JS, "text/javascript; charset=utf-8"),
-            (&Method::GET, "/app.css") => return asset(APP_CSS, "text/css; charset=utf-8"),
-            (&Method::GET, "/favicon.svg") => return asset(FAVICON, "image/svg+xml"),
+            (&Method::GET, "/favicon.svg") => return asset(assets::FAVICON, "image/svg+xml"),
+            (&Method::GET, p) if p.starts_with("/assets/") => {
+                return match assets::get(&p["/assets/".len()..]) {
+                    Some((body, ctype)) => asset(body, ctype),
+                    None => err(StatusCode::NOT_FOUND, "not found"),
+                };
+            }
             _ => {}
         }
         if self.token.is_none() && !host_is_loopback(req.headers()) {
@@ -287,12 +302,41 @@ impl Admin {
             }
             (&Method::GET, "/api/bans") => self.list_bans(),
             (&Method::POST, "/api/bans") => self.add_ban(req, &actor).await,
+            (&Method::GET, "/api/geo") => json_ok(&st.audit.geo(60)),
+            (&Method::GET, "/api/system") => json_ok(&console::system(st)),
+            (&Method::GET, "/api/bot") => json_ok(&console::bot(st)),
+            (&Method::PUT, "/api/bot/policy") => console::bot_policy(st, req, &actor).await,
+            (&Method::GET, "/api/rules") => json_ok(&console::rules(st)),
+            (&Method::POST, "/api/rules") => console::create_rule(st, req, &actor).await,
+            (&Method::POST, "/api/rules/dry-run") => console::dry_run(st, req).await,
+            (&Method::POST, "/api/rules/toml") => console::toml_preview(req).await,
+            (&Method::DELETE, p) if p.starts_with("/api/rules/") => {
+                let id = percent_decode(&p["/api/rules/".len()..]);
+                console::delete_rule(st, &id, &actor).await
+            }
+            (&Method::POST, "/api/inspect") => console::inspect(st, req).await,
+            (&Method::GET, "/api/export") => export::export(st, &query),
+            (&Method::GET, "/api/overrides") => json_ok(&console::overrides_json(st)),
+            (&Method::DELETE, "/api/overrides") => {
+                let section = parse_query(&query)
+                    .into_iter()
+                    .find(|(k, _)| k == "section")
+                    .map(|(_, v)| v)
+                    .unwrap_or_else(|| "all".into());
+                console::clear_overrides(st, &section, &actor).await
+            }
             (&Method::DELETE, p) if p.starts_with("/api/bans/") => {
                 let raw = percent_decode(&p["/api/bans/".len()..]);
                 let Ok(ip) = raw.parse::<IpAddr>() else {
                     return err(StatusCode::BAD_REQUEST, "invalid IP address");
                 };
                 let had_bot_state = st.bot.forget(ip);
+                if let Err(e) = console::forget_ban(st, ip) {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("could not save: {e}"),
+                    );
+                }
                 if st.bans.unban(&ip) || had_bot_state {
                     st.audit
                         .record_admin(&actor, "unban", json!({ "ip": ip }))
@@ -313,7 +357,12 @@ impl Admin {
                     Err(r) => return r,
                 };
                 let old = st.mode();
-                st.set_mode(m.mode);
+                if let Err(e) = st.update_overrides(|o| o.mode = Some(m.mode)) {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("could not save: {e}"),
+                    );
+                }
                 st.audit
                     .record_admin(&actor, "mode", json!({ "from": old, "to": m.mode }))
                     .await;
@@ -345,12 +394,6 @@ impl Admin {
                     Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
                 }
             }
-            (&Method::GET, "/api/rules") => json_ok(&json!({
-                "detect": st.detect.load().catalog(),
-                "custom": st.rules.load().summaries(),
-                "detect_config": st.cfg.load().detect,
-            })),
-            (&Method::GET, "/api/bot") => json_ok(&st.bot.stats()),
             (&Method::GET, "/api/config") => {
                 let cfg = st.cfg.load();
                 let mut v = serde_json::to_value(&**cfg).unwrap_or(Value::Null);
@@ -504,6 +547,11 @@ impl Admin {
         v["bans_active"] = json!(st.bans.list().len());
         v["uptime_secs"] = json!(st.started.elapsed().as_secs());
         v["version"] = json!(env!("CARGO_PKG_VERSION"));
+        v["system"] = console::system(st);
+        v["bot"] = json!({
+            "ai_crawlers": st.bot.stats()["ai_crawlers"],
+            "challenge_all": st.cfg.load().bot.challenge_all,
+        });
         json_ok(&v)
     }
 
@@ -576,6 +624,12 @@ impl Admin {
         } else {
             crate::core::truncate(b.reason.trim(), 200)
         };
+        if let Err(e) = console::persist_ban(&self.state, ip, b.secs, &reason) {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("could not save: {e}"),
+            );
+        }
         self.state.bans.ban(ip, b.secs, reason.clone());
         self.state
             .audit
@@ -678,7 +732,7 @@ impl Drop for SseGuard {
     }
 }
 
-fn filter_from_query(q: &str) -> EventFilter {
+pub(super) fn filter_from_query(q: &str) -> EventFilter {
     let mut f = EventFilter::default();
     for (k, v) in parse_query(q) {
         let v = (!v.is_empty()).then_some(v);
@@ -687,6 +741,7 @@ fn filter_from_query(q: &str) -> EventFilter {
             "ip" => f.ip = v,
             "category" => f.category = v,
             "q" => f.q = v,
+            "country" => f.country = v,
             "limit" => f.limit = v.and_then(|x| x.parse().ok()),
             _ => {}
         }

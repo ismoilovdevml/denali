@@ -361,6 +361,8 @@ struct Stats {
     suspicion_low: AtomicU64,
     suspicion_challenge: AtomicU64,
     suspicion_block: AtomicU64,
+    /// Requests whose JA4 matched a known non-browser TLS stack.
+    tls_tool_hits: AtomicU64,
     ai_hits: DashMap<String, AtomicU64>,
 }
 
@@ -600,6 +602,9 @@ impl BotGuard {
             let mut s = heuristics::score(req, ua, &class, &cfg.ja4_tools);
             if passed {
                 s.points = s.points.saturating_sub(4);
+            }
+            if s.tls_tool.is_some() {
+                inc(&self.stats.tls_tool_hits);
             }
             if s.points > 0 {
                 let mut msg = format!(
@@ -868,6 +873,7 @@ impl BotGuard {
             "trap_hits": g(&s.trap_hits),
             "scanner_bans": g(&s.scanner_bans),
             "scanner_agents": g(&s.scanner_agents),
+            "ja4_tool_matches": g(&s.tls_tool_hits),
             "ai_crawlers": ai_map,
             "suspicion": {
                 "low": g(&s.suspicion_low),
