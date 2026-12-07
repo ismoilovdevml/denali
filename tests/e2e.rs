@@ -31,9 +31,44 @@ async fn spawn_upstream() -> SocketAddr {
                         .and_then(|v| v.to_str().ok())
                         .unwrap_or("-")
                         .to_string();
-                    let line = format!("{} {} xff={} host={}", req.method(), req.uri(), xff, host);
+                    let hv = |n: &str| {
+                        req.headers()
+                            .get_all(n)
+                            .iter()
+                            .filter_map(|v| v.to_str().ok())
+                            .collect::<Vec<_>>()
+                            .join("|")
+                    };
+                    let line = format!(
+                        "{} {} xff={} host={} xrealip={} fwd={} te={}",
+                        req.method(),
+                        req.uri(),
+                        xff,
+                        host,
+                        hv("x-real-ip"),
+                        hv("forwarded"),
+                        hv("te")
+                    );
+                    if req.uri().path() == "/first" {
+                        // Answer after the first body frame: proves the proxy streams the body.
+                        let mut b = req.into_body();
+                        let n = match b.frame().await {
+                            Some(Ok(f)) => f.data_ref().map(|d| d.len()).unwrap_or(0),
+                            _ => 0,
+                        };
+                        return Ok(hyper::Response::new(Full::new(Bytes::from(format!(
+                            "first={n}"
+                        )))));
+                    }
+                    if req.uri().path() == "/slow" {
+                        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    }
                     let body = req.into_body().collect().await.unwrap().to_bytes();
-                    let out = format!("{line} body={}", String::from_utf8_lossy(&body));
+                    let out = format!(
+                        "{line} len={} body={}",
+                        body.len(),
+                        String::from_utf8_lossy(&body)
+                    );
                     Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(Bytes::from(
                         out,
                     ))))
@@ -48,12 +83,18 @@ async fn spawn_upstream() -> SocketAddr {
 }
 
 async fn spawn_denali(extra: &str) -> (SocketAddr, Arc<AppState>) {
+    spawn_denali_with("", extra).await
+}
+
+/// `server_extra` goes inside `[server]`, `extra` after the other sections.
+async fn spawn_denali_with(server_extra: &str, extra: &str) -> (SocketAddr, Arc<AppState>) {
     let up = spawn_upstream().await;
     let text = format!(
         r#"
 [server]
 upstream = "http://{up}"
 max_body_bytes = 1024
+{server_extra}
 [audit]
 path = ""
 [admin]
@@ -222,4 +263,859 @@ async fn rate_limit_returns_429_with_retry_after() {
     }
     assert_eq!(&codes[..3], &[200, 200, 200], "{codes:?}");
     assert!(codes[3..].iter().all(|c| *c == 429), "{codes:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hardening (w2/proxy).
+
+use std::time::{Duration, Instant};
+
+/// Read until EOF or `limit`; returns (status, full text). Status 0 = closed without a response.
+async fn read_resp(s: &mut TcpStream, limit: Duration) -> (u16, String) {
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(limit, s.read_to_end(&mut buf)).await;
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let status = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (status, text)
+}
+
+#[tokio::test]
+async fn banned_client_with_slow_body_is_answered_without_reading_it() {
+    let (addr, state) = spawn_denali("").await;
+    state.bans.ban("127.0.0.1".parse().unwrap(), 60, "test");
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    // Announce 1000 bytes, send 3, then stall forever.
+    s.write_all(b"POST /upload HTTP/1.1\r\nHost: app.test\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\n\r\nabc")
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let (st, text) = read_resp(&mut s, Duration::from_secs(3)).await;
+    assert_eq!(st, 403, "{text}");
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn rate_limited_client_is_answered_without_reading_body() {
+    let (addr, _) = spawn_denali("[bot]\nrate_rps = 0.001\nrate_burst = 1.0\n").await;
+    let (st, _) = send(addr, &get("/")).await;
+    assert_eq!(st, 200);
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"POST /upload HTTP/1.1\r\nHost: app.test\r\nContent-Length: 1000\r\n\r\nabc")
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let (st, text) = read_resp(&mut s, Duration::from_secs(3)).await;
+    assert_eq!(st, 429, "{text}");
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+}
+
+/// Sends `chunk` every `every` until the connection is answered or closed.
+async fn trickle(addr: SocketAddr, chunk: &'static [u8], every: Duration) -> (u16, Duration) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"POST /upload HTTP/1.1\r\nHost: app.test\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\n\r\n")
+        .await
+        .unwrap();
+    let t = Instant::now();
+    let (mut rd, mut wr) = s.into_split();
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            if wr.write_all(chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(8), rd.read_to_end(&mut buf)).await;
+    writer.abort();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let st = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (st, t.elapsed())
+}
+
+#[tokio::test]
+async fn slowloris_body_total_deadline_gives_408() {
+    let (addr, _) = spawn_denali_with("body_timeout_secs = 2\nmin_body_rate_bytes = 0", "").await;
+    let (st, took) = trickle(addr, b"a", Duration::from_millis(200)).await;
+    assert_eq!(st, 408);
+    assert!(
+        took >= Duration::from_millis(1900) && took < Duration::from_secs(4),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn slowloris_body_min_rate_gives_408() {
+    let (addr, _) = spawn_denali_with(
+        "body_timeout_secs = 30\nmin_body_rate_bytes = 1024\nmin_body_rate_grace_secs = 1",
+        "",
+    )
+    .await;
+    let (st, took) = trickle(addr, b"aaaa", Duration::from_millis(100)).await;
+    assert_eq!(st, 408);
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
+#[tokio::test]
+async fn global_connection_cap() {
+    let (addr, _) = spawn_denali_with("max_connections = 2", "").await;
+    let a = TcpStream::connect(addr).await.unwrap();
+    let _b = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut c = TcpStream::connect(addr).await.unwrap();
+    let _ = c.write_all(get("/").as_bytes()).await;
+    let (st, _) = read_resp(&mut c, Duration::from_secs(2)).await;
+    assert_eq!(
+        st, 0,
+        "over-limit connection must be closed without a response"
+    );
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (st, _) = send(addr, &get("/")).await;
+    assert_eq!(st, 200, "a freed slot is reusable");
+}
+
+#[tokio::test]
+async fn per_ip_connection_cap() {
+    let (addr, _) = spawn_denali_with("max_connections_per_ip = 1", "").await;
+    let a = TcpStream::connect(addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut c = TcpStream::connect(addr).await.unwrap();
+    let _ = c.write_all(get("/").as_bytes()).await;
+    let (st, _) = read_resp(&mut c, Duration::from_secs(2)).await;
+    assert_eq!(st, 0);
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (st, _) = send(addr, &get("/")).await;
+    assert_eq!(st, 200);
+}
+
+fn get_with(path: &str, extra_headers: &str) -> String {
+    format!(
+        "GET {path} HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nAccept-Language: en\r\n{extra_headers}Connection: close\r\n\r\n"
+    )
+}
+
+#[tokio::test]
+async fn untrusted_peer_cannot_spoof_forwarding_headers() {
+    let (addr, _) = spawn_denali("").await;
+    let (st, body) = send(
+        addr,
+        &get_with(
+            "/",
+            "X-Forwarded-For: 6.6.6.6\r\nX-Forwarded-For: 7.7.7.7\r\nX-Real-IP: 6.6.6.6\r\nForwarded: for=6.6.6.6\r\n",
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("xff=127.0.0.1 "), "{body}");
+    assert!(body.contains("xrealip=127.0.0.1 "), "{body}");
+    assert!(
+        !body.contains("6.6.6.6") && !body.contains("7.7.7.7"),
+        "{body}"
+    );
+}
+
+#[tokio::test]
+async fn trusted_proxy_xff_uses_every_header_line() {
+    let (addr, state) = spawn_denali_with("trusted_proxies = [\"127.0.0.0/8\"]", "").await;
+    // Two header lines: the right-most untrusted hop (2.2.2.2) is the client.
+    state.bans.ban("2.2.2.2".parse().unwrap(), 60, "test");
+    let (st, _) = send(
+        addr,
+        &get_with(
+            "/",
+            "X-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\n",
+        ),
+    )
+    .await;
+    assert_eq!(st, 403);
+    state.bans.unban(&"2.2.2.2".parse().unwrap());
+    let (st, body) = send(
+        addr,
+        &get_with(
+            "/",
+            "X-Forwarded-For: 1.1.1.1\r\nX-Forwarded-For: 2.2.2.2\r\n",
+        ),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(body.contains("xff=1.1.1.1, 2.2.2.2, 127.0.0.1 "), "{body}");
+    assert!(body.contains("xrealip=2.2.2.2 "), "{body}");
+}
+
+#[tokio::test]
+async fn path_normalization_bypasses_are_blocked() {
+    let (addr, _) =
+        spawn_denali("[[rule]]\nid = \"no-admin\"\naction = \"block\"\npaths = [\"/admin*\"]\n")
+            .await;
+    for p in [
+        "/admin",
+        "//admin",
+        "/./admin",
+        "/x/../admin",
+        "/%2e/admin",
+        "/x%2f..%2fadmin",
+        "/x%5c..%5cadmin",
+        "/%61dmin",
+        "///admin/./panel",
+    ] {
+        let (st, _) = send(addr, &get(p)).await;
+        assert_eq!(st, 403, "{p} bypassed the rule");
+    }
+    // Default is case-sensitive.
+    let (st, _) = send(addr, &get("/ADMIN")).await;
+    assert_eq!(st, 200);
+}
+
+#[tokio::test]
+async fn case_insensitive_rule_option() {
+    let (addr, _) = spawn_denali(
+        "[[rule]]\nid = \"no-admin\"\naction = \"block\"\npaths = [\"/admin*\"]\ncase_insensitive = true\n",
+    )
+    .await;
+    for p in ["/ADMIN", "/Admin/x", "//AdMiN"] {
+        let (st, _) = send(addr, &get(p)).await;
+        assert_eq!(st, 403, "{p}");
+    }
+}
+
+#[tokio::test]
+async fn trap_path_normalization() {
+    for p in ["//.env", "/./.env", "/x/../.env", "/%2eenv", "/X/..%5c.ENV"] {
+        let (addr, _) = spawn_denali("").await;
+        let (st, _) = send(addr, &get(p)).await;
+        assert_eq!(st, 403, "{p}");
+    }
+}
+
+#[tokio::test]
+async fn low_signal_bot_notice_is_allow_not_log() {
+    let (addr, state) = spawn_denali("[waf]\nlog_threshold = 4\n").await;
+    let raw = "GET /api HTTP/1.1\r\nHost: app.test\r\nUser-Agent: okhttp/4.12.0\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+    let (st, _) = send(addr, raw).await;
+    assert_eq!(st, 200);
+    let ev = state.audit.ring_events().into_iter().last().unwrap();
+    assert!(
+        ev.findings.iter().any(|f| f.rule_id == "bot-suspicion"),
+        "{:?}",
+        ev.findings
+    );
+    assert_eq!(ev.action, denali::core::Action::Allow, "{:?}", ev.findings);
+}
+
+fn post(path: &str, ctype: &str, body: &str) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nAccept-Language: en\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[tokio::test]
+async fn uninspected_json_tail_is_blocked_but_multipart_passes() {
+    let (addr, state) = spawn_denali_with("inspect_body_bytes = 32", "").await;
+    let json = format!("{{\"a\":\"{}\"}}", "x".repeat(200));
+    let (st, _) = send(addr, &post("/api", "application/json", &json)).await;
+    assert_eq!(st, 403);
+    let ev = state.audit.ring_events().into_iter().last().unwrap();
+    assert!(ev.findings.iter().any(|f| f.rule_id == "body-uninspected"));
+    let mp = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.bin\"\r\n\r\n{}\r\n--b--\r\n",
+        "y".repeat(300)
+    );
+    let (st, body) = send(
+        addr,
+        &post("/upload", "multipart/form-data; boundary=b", &mp),
+    )
+    .await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains(&format!("len={}", mp.len())), "{body}");
+}
+
+#[tokio::test]
+async fn uninspected_body_log_policy() {
+    let (addr, _) =
+        spawn_denali_with("inspect_body_bytes = 32\nuninspected_body = \"log\"", "").await;
+    let json = format!("{{\"a\":\"{}\"}}", "x".repeat(200));
+    let (st, _) = send(addr, &post("/api", "application/json", &json)).await;
+    assert_eq!(st, 200);
+}
+
+#[tokio::test]
+async fn large_body_tail_is_streamed_to_upstream() {
+    let (addr, _) = spawn_denali_with("inspect_body_bytes = 64", "").await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"POST /first HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nAccept-Language: en\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    s.write_all(&[b'z'; 200]).await.unwrap();
+    // The other 800 bytes never come: the upstream answers after the first frame it receives,
+    // which only happens if the proxy forwards before the whole body has arrived.
+    let (st, text) = read_resp(&mut s, Duration::from_secs(3)).await;
+    assert_eq!(st, 200, "{text}");
+    assert!(text.contains("first="), "{text}");
+}
+
+// ---- graceful shutdown, upstream pools, gRPC, TLS ------------------------------------------
+
+use denali::server::Server;
+
+/// Denali from a full config text, served by a `Server` the test controls.
+async fn spawn_server(
+    text: &str,
+) -> (
+    SocketAddr,
+    Arc<AppState>,
+    Arc<Server>,
+    tokio::task::JoinHandle<anyhow::Result<()>>,
+) {
+    let mut cfg = Config::parse(text).unwrap();
+    cfg.audit.path = None;
+    cfg.admin.enabled = false;
+    let state = AppState::new(cfg, None).unwrap();
+    let px = Proxy::new(state.clone()).unwrap();
+    let srv = Server::new(px);
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let h = tokio::spawn(srv.clone().serve_http(l));
+    (addr, state, srv, h)
+}
+
+#[tokio::test]
+async fn graceful_shutdown_finishes_in_flight_request() {
+    let up = spawn_upstream().await;
+    let (addr, _, srv, serving) = spawn_server(&format!(
+        "[server]\nupstream = \"http://{up}\"\nshutdown_grace_secs = 5\n"
+    ))
+    .await;
+    // /slow takes 1.5 s upstream.
+    let inflight = tokio::spawn(async move { send(addr, &get("/slow")).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let t = Instant::now();
+    srv.shutdown_token().cancel();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        TcpStream::connect(addr).await.is_err(),
+        "listener must be closed once shutdown starts"
+    );
+    let (st, body) = inflight.await.unwrap();
+    assert_eq!(st, 200, "in-flight request cut: {body}");
+    assert!(body.contains("GET /slow"), "{body}");
+    serving.await.unwrap().unwrap();
+    let took = t.elapsed();
+    assert!(
+        took >= Duration::from_millis(1000) && took < Duration::from_secs(4),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn graceful_shutdown_respects_grace_deadline() {
+    let up = spawn_upstream().await;
+    let (addr, _, srv, serving) = spawn_server(&format!(
+        "[server]\nupstream = \"http://{up}\"\nshutdown_grace_secs = 0\n"
+    ))
+    .await;
+    let _inflight = tokio::spawn(async move { send(addr, &get("/slow")).await });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let t = Instant::now();
+    srv.shutdown_token().cancel();
+    serving.await.unwrap().unwrap();
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn upstream_failover_skips_dead_target() {
+    let up = spawn_upstream().await;
+    // 127.0.0.1:1 refuses connections.
+    let (addr, _, srv, _) = spawn_server(&format!(
+        "[server]\nupstream = [\"http://127.0.0.1:1\", \"http://{up}\"]\nupstream_eject_secs = 30\n"
+    ))
+    .await;
+    for i in 0..6 {
+        let (st, body) = send(addr, &get(&format!("/r{i}"))).await;
+        assert_eq!(st, 200, "request {i}: {body}");
+    }
+    let stats = srv.proxy().stats();
+    assert_eq!(stats["upstream_failovers"], 1, "{stats}");
+    let targets = stats["upstreams"]["default"].as_array().unwrap();
+    assert_eq!(targets[0]["healthy"], false, "{stats}");
+    assert_eq!(targets[1]["healthy"], true, "{stats}");
+}
+
+#[tokio::test]
+async fn all_upstreams_dead_gives_502() {
+    let (addr, _, _, _) =
+        spawn_server("[server]\nupstream = [\"http://127.0.0.1:1\", \"http://127.0.0.1:2\"]\n")
+            .await;
+    let (st, _) = send(addr, &get("/")).await;
+    assert_eq!(st, 502);
+}
+
+/// Upstream answering 500 on /healthz and "sick" elsewhere.
+async fn spawn_sick_upstream() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let svc = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                    let mut r = hyper::Response::new(Full::new(Bytes::from_static(b"sick")));
+                    if req.uri().path() == "/healthz" {
+                        *r.status_mut() = hyper::StatusCode::INTERNAL_SERVER_ERROR;
+                    }
+                    Ok::<_, std::convert::Infallible>(r)
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn active_health_check_ejects_failing_target() {
+    let good = spawn_upstream().await;
+    let sick = spawn_sick_upstream().await;
+    let (addr, _, _, _) = spawn_server(&format!(
+        "[server]\nupstream = [\"http://{sick}\", \"http://{good}\"]\nhealth_path = \"/healthz\"\nhealth_interval_secs = 1\n"
+    ))
+    .await;
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    for _ in 0..6 {
+        let (st, body) = send(addr, &get("/")).await;
+        assert_eq!(st, 200);
+        assert!(!body.contains("sick"), "sick target still in rotation");
+    }
+}
+
+/// HTTP/2-only upstream answering like a gRPC server: data, then trailers.
+async fn spawn_grpc_upstream() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let svc = service_fn(|req: hyper::Request<hyper::body::Incoming>| async move {
+                    let te = req
+                        .headers()
+                        .get("te")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("-")
+                        .to_string();
+                    let version = format!("{:?}", req.version());
+                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                    let mut trailers = hyper::HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().unwrap());
+                    trailers.insert("grpc-message", "ok".parse().unwrap());
+                    let out = Full::new(Bytes::from(format!("echo:{}", body.len())))
+                        .with_trailers(async move { Some(Ok(trailers)) });
+                    let r = hyper::Response::builder()
+                        .header("content-type", "application/grpc")
+                        .header("x-saw-te", te)
+                        .header("x-saw-version", version)
+                        .body(out)
+                        .unwrap();
+                    Ok::<_, std::convert::Infallible>(r)
+                });
+                let _ =
+                    hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                        .serve_connection(TokioIo::new(s), svc)
+                        .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn grpc_trailers_pass_through_h2c() {
+    let up = spawn_grpc_upstream().await;
+    let (addr, _, _, _) = spawn_server(&format!("[server]\nupstream = \"h2c://{up}\"\n")).await;
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (mut sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+    // One gRPC message: 0 = uncompressed, 4-byte length, payload.
+    let msg = Bytes::from_static(b"\x00\x00\x00\x00\x03abc");
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}/pkg.Echo/Say"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("user-agent", "grpc-go/1.60.0")
+        .body(Full::new(msg))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["x-saw-te"], "trailers");
+    assert_eq!(resp.headers()["x-saw-version"], "HTTP/2.0");
+    let collected = resp.into_body().collect().await.unwrap();
+    let trailers = collected
+        .trailers()
+        .cloned()
+        .expect("trailers must pass through");
+    assert_eq!(trailers["grpc-status"], "0");
+    assert_eq!(trailers["grpc-message"], "ok");
+    assert_eq!(collected.to_bytes(), Bytes::from_static(b"echo:8"));
+}
+
+// ---- TLS --------------------------------------------------------------------------------------
+
+use denali::net::tls::TlsReloader;
+
+struct Pem {
+    cert: String,
+    key: String,
+    der: Vec<u8>,
+}
+
+fn self_signed(name: &str) -> Pem {
+    let ck = rcgen::generate_simple_self_signed(vec![name.to_string()]).unwrap();
+    Pem {
+        cert: ck.cert.pem(),
+        key: ck.signing_key.serialize_pem(),
+        der: ck.cert.der().to_vec(),
+    }
+}
+
+fn tmpdir(tag: &str) -> std::path::PathBuf {
+    let d = std::env::temp_dir().join(format!(
+        "denali-e2e-{tag}-{}-{}",
+        std::process::id(),
+        rand_suffix()
+    ));
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+fn rand_suffix() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+fn write_pem(dir: &std::path::Path, name: &str, p: &Pem) -> (String, String) {
+    let c = dir.join(format!("{name}.pem"));
+    let k = dir.join(format!("{name}.key"));
+    std::fs::write(&c, &p.cert).unwrap();
+    std::fs::write(&k, &p.key).unwrap();
+    (c.display().to_string(), k.display().to_string())
+}
+
+#[derive(Debug)]
+struct AcceptAny;
+impl rustls::client::danger::ServerCertVerifier for AcceptAny {
+    fn verify_server_cert(
+        &self,
+        _: &rustls::pki_types::CertificateDer<'_>,
+        _: &[rustls::pki_types::CertificateDer<'_>],
+        _: &rustls::pki_types::ServerName<'_>,
+        _: &[u8],
+        _: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+    fn verify_tls12_signature(
+        &self,
+        m: &[u8],
+        c: &rustls::pki_types::CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            m,
+            c,
+            d,
+            &provider().signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        m: &[u8],
+        c: &rustls::pki_types::CertificateDer<'_>,
+        d: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            m,
+            c,
+            d,
+            &provider().signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+#[allow(deprecated)]
+fn provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+fn tls_client() -> tokio_rustls::TlsConnector {
+    let cc = rustls::ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAny))
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(cc))
+}
+
+/// TLS handshake with `sni`; returns the leaf certificate the server presented.
+async fn presented_cert(addr: SocketAddr, sni: &str) -> Vec<u8> {
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let s = tls_client()
+        .connect(sni.to_string().try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    s.get_ref().1.peer_certificates().unwrap()[0].to_vec()
+}
+
+async fn spawn_tls(
+    tls_toml: &str,
+) -> (
+    SocketAddr,
+    Arc<AppState>,
+    Arc<TlsReloader>,
+    denali::config::TlsConfig,
+) {
+    let up = spawn_upstream().await;
+    let mut cfg = Config::parse(&format!(
+        "[server]\nupstream = \"http://{up}\"\n[tls]\nlisten = \"127.0.0.1:0\"\n{tls_toml}"
+    ))
+    .unwrap();
+    cfg.audit.path = None;
+    cfg.admin.enabled = false;
+    let tls_cfg = cfg.tls.clone().unwrap();
+    let state = AppState::new(cfg, None).unwrap();
+    let px = Proxy::new(state.clone()).unwrap();
+    let reloader = TlsReloader::new(&tls_cfg).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(Server::new(px).serve_tls(l, reloader.clone()));
+    (addr, state, reloader, tls_cfg)
+}
+
+#[tokio::test]
+async fn sni_selects_certificate() {
+    let dir = tmpdir("sni");
+    let (a, b, w, d) = (
+        self_signed("a.test"),
+        self_signed("b.test"),
+        self_signed("x.w.test"),
+        self_signed("default.test"),
+    );
+    let (ac, ak) = write_pem(&dir, "a", &a);
+    let (bc, bk) = write_pem(&dir, "b", &b);
+    let (wc, wk) = write_pem(&dir, "w", &w);
+    let (dc, dk) = write_pem(&dir, "d", &d);
+    let (addr, _, _, _) = spawn_tls(&format!(
+        "[[tls.cert]]\nhosts = [\"a.test\"]\ncert = \"{ac}\"\nkey = \"{ak}\"\n\
+         [[tls.cert]]\nhosts = [\"B.test\", \"*.w.test\"]\ncert = \"{bc}\"\nkey = \"{bk}\"\n\
+         [[tls.cert]]\nhosts = [\"x.w.test\"]\ncert = \"{wc}\"\nkey = \"{wk}\"\n\
+         [[tls.cert]]\ncert = \"{dc}\"\nkey = \"{dk}\"\n"
+    ))
+    .await;
+    assert_eq!(presented_cert(addr, "a.test").await, a.der);
+    assert_eq!(presented_cert(addr, "b.test").await, b.der);
+    assert_eq!(
+        presented_cert(addr, "x.w.test").await,
+        w.der,
+        "exact beats wildcard"
+    );
+    assert_eq!(presented_cert(addr, "y.w.test").await, b.der, "wildcard");
+    assert_eq!(presented_cert(addr, "other.test").await, d.der, "default");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn tls_reload_swaps_cert_and_keeps_old_on_error() {
+    let dir = tmpdir("reload");
+    let (one, two) = (self_signed("a.test"), self_signed("a.test"));
+    let (c, k) = write_pem(&dir, "live", &one);
+    let (addr, _, reloader, tls_cfg) = spawn_tls(&format!("cert = \"{c}\"\nkey = \"{k}\"\n")).await;
+    assert_eq!(presented_cert(addr, "a.test").await, one.der);
+    write_pem(&dir, "live", &two);
+    reloader.reload(&tls_cfg).unwrap();
+    assert_eq!(
+        presented_cert(addr, "a.test").await,
+        two.der,
+        "new cert after reload"
+    );
+    std::fs::write(&c, "not a certificate").unwrap();
+    assert!(
+        reloader.reload(&tls_cfg).is_err(),
+        "bad cert must be reported"
+    );
+    assert_eq!(
+        presented_cert(addr, "a.test").await,
+        two.der,
+        "a failed reload keeps serving the previous cert"
+    );
+    // Mismatched key is rejected too.
+    std::fs::write(&c, &one.cert).unwrap();
+    assert!(
+        reloader.reload(&tls_cfg).is_err(),
+        "key does not match cert"
+    );
+    assert_eq!(presented_cert(addr, "a.test").await, two.der);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn split_client_hello_keeps_ja4_without_added_latency() {
+    let dir = tmpdir("split");
+    let (c, k) = write_pem(&dir, "a", &self_signed("a.test"));
+    let (addr, state, _, _) = spawn_tls(&format!("cert = \"{c}\"\nkey = \"{k}\"\n")).await;
+    // Relay that delivers the ClientHello in two TCP segments 300 ms apart.
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raddr = relay.local_addr().unwrap();
+    let second_sent = Arc::new(std::sync::Mutex::new(None::<Instant>));
+    let mark = second_sent.clone();
+    tokio::spawn(async move {
+        let (mut cl, _) = relay.accept().await.unwrap();
+        let mut d = TcpStream::connect(addr).await.unwrap();
+        d.set_nodelay(true).unwrap();
+        let mut buf = vec![0u8; 16384];
+        let n = cl.read(&mut buf).await.unwrap();
+        d.write_all(&buf[..50]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        d.write_all(&buf[50..n]).await.unwrap();
+        *mark.lock().unwrap() = Some(Instant::now());
+        let _ = tokio::io::copy_bidirectional(&mut cl, &mut d).await;
+    });
+    let tcp = TcpStream::connect(raddr).await.unwrap();
+    let mut s = tls_client()
+        .connect("a.test".to_string().try_into().unwrap(), tcp)
+        .await
+        .unwrap();
+    let done = Instant::now();
+    let after_second = done.duration_since(second_sent.lock().unwrap().unwrap());
+    // The rest of the handshake is local: anything near the old 5 ms poll step would show up.
+    assert!(after_second < Duration::from_millis(50), "{after_second:?}");
+    s.write_all(b"GET / HTTP/1.1\r\nHost: a.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nAccept-Language: en\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut out = Vec::new();
+    let _ = s.read_to_end(&mut out).await;
+    assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
+    let ev = state.audit.ring_events().into_iter().last().unwrap();
+    let ja4 = ev
+        .ja4
+        .clone()
+        .expect("JA4 must survive a split ClientHello");
+    assert!(ja4.starts_with("t13d"), "{ja4}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+async fn echo(s: &mut TcpStream) -> [u8; 4] {
+    let fut = async {
+        s.write_all(b"ping").await?;
+        let mut b = [0u8; 4];
+        s.read_exact(&mut b).await?;
+        Ok::<_, std::io::Error>(b)
+    };
+    tokio::time::timeout(Duration::from_millis(500), fut)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+/// Upstream that accepts a WebSocket-style upgrade and echoes bytes.
+async fn spawn_upgrade_upstream() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let svc = service_fn(
+                    |mut req: hyper::Request<hyper::body::Incoming>| async move {
+                        let on = hyper::upgrade::on(&mut req);
+                        tokio::spawn(async move {
+                            if let Ok(up) = on.await {
+                                let mut io = TokioIo::new(up);
+                                let mut buf = [0u8; 64];
+                                while let Ok(n) = io.read(&mut buf).await {
+                                    if n == 0 || io.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        });
+                        Ok::<_, std::convert::Infallible>(
+                            hyper::Response::builder()
+                                .status(101)
+                                .header("connection", "upgrade")
+                                .header("upgrade", "websocket")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    },
+                );
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(s), svc)
+                    .with_upgrades()
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn websocket_survives_until_shutdown_deadline() {
+    let up = spawn_upgrade_upstream().await;
+    let (addr, _, srv, serving) = spawn_server(&format!(
+        "[server]\nupstream = \"http://{up}\"\nshutdown_grace_secs = 1\n"
+    ))
+    .await;
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(b"GET /ws HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nAccept-Language: en\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n")
+        .await
+        .unwrap();
+    let mut head = vec![0u8; 1024];
+    let n = s.read(&mut head).await.unwrap();
+    assert!(String::from_utf8_lossy(&head[..n]).starts_with("HTTP/1.1 101"));
+    assert_eq!(&echo(&mut s).await, b"ping");
+    // Same sequence as main(): stop listeners, then drain upgrades until the deadline.
+    let deadline = tokio::time::Instant::now() + srv.grace();
+    srv.shutdown_token().cancel();
+    serving.await.unwrap().unwrap();
+    let px = srv.proxy().clone();
+    let drain = tokio::spawn(async move { px.drain_upgrades(deadline).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(&echo(&mut s).await, b"ping", "alive during grace");
+    drain.await.unwrap();
+    let t = Instant::now();
+    let mut b = [0u8; 4];
+    let r = tokio::time::timeout(Duration::from_secs(2), s.read(&mut b)).await;
+    assert!(
+        matches!(r, Ok(Ok(0)) | Ok(Err(_))),
+        "closed after the deadline: {r:?}"
+    );
+    assert!(t.elapsed() < Duration::from_millis(500));
 }

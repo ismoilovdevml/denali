@@ -1,142 +1,202 @@
-//! Listeners: plain HTTP and TLS. The TLS path peeks the ClientHello first so the
-//! JA4 fingerprint is available to the bot guard before the handshake completes.
+//! Listeners: plain HTTP and TLS, with connection caps, TCP keepalive and graceful shutdown.
+//! The TLS path reads the ClientHello once (no polling) so the JA4 fingerprint is available to
+//! the bot guard, then replays those bytes into the handshake.
 
-use crate::bot::ja4;
-use crate::config::TlsConfig;
 use crate::core::TlsInfo;
+use crate::net::conn::{Refused, tune_socket};
+use crate::net::tls::{PrefixedStream, TlsReloader, read_client_hello};
 use crate::proxy::Proxy;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
+use hyper_util::server::graceful::{GracefulShutdown, Watcher};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
+use tokio::net::TcpListener;
+use tokio_util::sync::CancellationToken;
 
-fn builder() -> auto::Builder<TokioExecutor> {
-    let mut b = auto::Builder::new(TokioExecutor::new());
-    b.http1()
-        .timer(TokioTimer::new())
-        .header_read_timeout(Duration::from_secs(15))
-        .keep_alive(true)
-        .max_buf_size(256 * 1024);
-    b.http2()
-        .timer(TokioTimer::new())
-        .max_concurrent_streams(256)
-        .keep_alive_interval(Some(Duration::from_secs(30)));
-    b
+/// How long a client may take to send its ClientHello.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the whole TLS handshake may take.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub struct Server {
+    proxy: Arc<Proxy>,
+    builder: auto::Builder<TokioExecutor>,
+    shutdown: CancellationToken,
+    grace: Duration,
+    keepalive: Option<Duration>,
 }
 
-async fn serve_conn<I>(proxy: Arc<Proxy>, io: I, peer: SocketAddr, tls: Option<Arc<TlsInfo>>)
-where
-    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let svc = service_fn(move |req| {
-        let p = proxy.clone();
-        let t = tls.clone();
-        p.handle(req, peer, t)
-    });
-    if let Err(e) = builder()
-        .serve_connection_with_upgrades(TokioIo::new(io), svc)
-        .await
-    {
-        tracing::debug!(error = %e, %peer, "connection closed with error");
+impl Server {
+    /// Listener settings come from the config at start; changing them needs a restart.
+    pub fn new(proxy: Arc<Proxy>) -> Arc<Self> {
+        let cfg = proxy.state.cfg.load();
+        let s = &cfg.server;
+        let mut b = auto::Builder::new(TokioExecutor::new());
+        b.http1()
+            .timer(TokioTimer::new())
+            .header_read_timeout(Duration::from_secs(s.header_timeout_secs.max(1)))
+            .keep_alive(true)
+            .max_buf_size(256 * 1024);
+        b.http2()
+            .timer(TokioTimer::new())
+            .max_concurrent_streams(s.h2_max_concurrent_streams.max(1))
+            .max_frame_size(16 * 1024)
+            .max_header_list_size(s.h2_max_header_list_bytes.max(4096))
+            .max_send_buf_size(256 * 1024)
+            // Rapid-reset (CVE-2023-44487) and error-reset floods.
+            .max_pending_accept_reset_streams(64)
+            .max_local_error_reset_streams(256)
+            .keep_alive_interval(Some(Duration::from_secs(30)))
+            .keep_alive_timeout(Duration::from_secs(s.h2_keepalive_timeout_secs.max(1)));
+        Arc::new(Self {
+            builder: b,
+            shutdown: CancellationToken::new(),
+            grace: Duration::from_secs(s.shutdown_grace_secs),
+            keepalive: (s.tcp_keepalive_secs > 0)
+                .then(|| Duration::from_secs(s.tcp_keepalive_secs)),
+            proxy: proxy.clone(),
+        })
     }
-}
 
-pub async fn run_http(proxy: Arc<Proxy>, addr: String) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(&addr).await?;
-    tracing::info!(%addr, "HTTP listener up");
-    serve_http(proxy, listener).await
-}
-
-/// Accept loop on an already-bound listener (used by tests with port 0).
-pub async fn serve_http(proxy: Arc<Proxy>, listener: TcpListener) -> anyhow::Result<()> {
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(x) => x,
-            Err(e) => {
-                tracing::warn!(error = %e, "accept failed");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-        let _ = stream.set_nodelay(true);
-        tokio::spawn(serve_conn(proxy.clone(), stream, peer, None));
+    /// Cancel to stop accepting and drain: in-flight requests get `shutdown_grace_secs`.
+    pub fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown.clone()
     }
-}
 
-pub fn load_tls(cfg: &TlsConfig) -> anyhow::Result<TlsAcceptor> {
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut std::io::BufReader::new(
-        std::fs::File::open(&cfg.cert)?,
-    ))
-    .collect::<Result<_, _>>()?;
-    let key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(&cfg.key)?))?
-            .ok_or_else(|| anyhow::anyhow!("no private key in {}", cfg.key))?;
-    let mut sc = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(certs, key)?;
-    sc.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    Ok(TlsAcceptor::from(Arc::new(sc)))
-}
-
-/// Peek (without consuming) until the first TLS record is complete, then parse it.
-async fn peek_client_hello(stream: &TcpStream) -> Option<TlsInfo> {
-    let mut buf = vec![0u8; 16 * 1024];
-    for _ in 0..40 {
-        let n = stream.peek(&mut buf).await.ok()?;
-        if n == 0 {
-            return None;
-        }
-        match ja4::record_len(&buf[..n]) {
-            Some(need) if n >= need || n == buf.len() => return ja4::parse_client_hello(&buf[..n]),
-            Some(_) => tokio::time::sleep(Duration::from_millis(5)).await,
-            None if n >= 5 => return None,
-            None => tokio::time::sleep(Duration::from_millis(5)).await,
-        }
+    pub fn grace(&self) -> Duration {
+        self.grace
     }
-    None
-}
 
-pub async fn run_tls(proxy: Arc<Proxy>, cfg: TlsConfig) -> anyhow::Result<()> {
-    let acceptor = load_tls(&cfg)?;
-    let listener = TcpListener::bind(&cfg.listen).await?;
-    tracing::info!(addr = %cfg.listen, "TLS listener up");
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(x) => x,
-            Err(e) => {
-                tracing::warn!(error = %e, "accept failed");
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-        };
-        let _ = stream.set_nodelay(true);
-        let acceptor = acceptor.clone();
-        let proxy = proxy.clone();
-        tokio::spawn(async move {
-            let hello = tokio::time::timeout(Duration::from_secs(5), peek_client_hello(&stream))
-                .await
-                .ok()
-                .flatten();
-            let tls = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
-                .await
-            {
-                Ok(Ok(s)) => s,
-                _ => return,
+    pub fn proxy(&self) -> &Arc<Proxy> {
+        &self.proxy
+    }
+
+    /// Accepts until shutdown, then waits for open connections (up to the grace period).
+    pub async fn serve_http(self: Arc<Self>, listener: TcpListener) -> anyhow::Result<()> {
+        self.accept_loop(listener, None).await
+    }
+
+    pub async fn serve_tls(
+        self: Arc<Self>,
+        listener: TcpListener,
+        tls: Arc<TlsReloader>,
+    ) -> anyhow::Result<()> {
+        self.accept_loop(listener, Some(tls)).await
+    }
+
+    async fn accept_loop(
+        self: Arc<Self>,
+        listener: TcpListener,
+        tls: Option<Arc<TlsReloader>>,
+    ) -> anyhow::Result<()> {
+        let graceful = GracefulShutdown::new();
+        loop {
+            let (stream, peer) = tokio::select! {
+                biased;
+                _ = self.shutdown.cancelled() => break,
+                r = listener.accept() => match r {
+                    Ok(x) => x,
+                    Err(e) => {
+                        // EMFILE and friends: back off instead of spinning.
+                        tracing::warn!(error = %e, "accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
             };
-            let mut info = hello.unwrap_or_default();
-            if info.alpn.is_none() {
-                info.alpn = tls
-                    .get_ref()
-                    .1
-                    .alpn_protocol()
-                    .map(|a| String::from_utf8_lossy(a).into_owned());
+            let exempt = self.proxy.is_trusted_proxy(peer.ip());
+            let guard = match self.proxy.limiter.try_acquire(peer.ip(), exempt) {
+                Ok(g) => g,
+                Err(why) => {
+                    tracing::debug!(%peer, cap = match why { Refused::Global => "global", Refused::PerIp => "per-ip" }, "connection refused: over limit");
+                    drop(stream);
+                    continue;
+                }
+            };
+            tune_socket(&stream, self.keepalive);
+            let watcher = graceful.watcher();
+            let me = self.clone();
+            match &tls {
+                None => {
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        me.serve_conn(stream, peer, None, watcher).await;
+                    });
+                }
+                Some(t) => {
+                    let acceptor = t.acceptor();
+                    tokio::spawn(async move {
+                        let _guard = guard;
+                        let mut stream = stream;
+                        let (prefix, hello) = read_client_hello(&mut stream, HELLO_TIMEOUT).await;
+                        let io = PrefixedStream::new(prefix, stream);
+                        let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(io))
+                            .await
+                        {
+                            Ok(Ok(s)) => s,
+                            _ => return,
+                        };
+                        let mut info = hello.unwrap_or_default();
+                        if info.alpn.is_none() {
+                            info.alpn = tls
+                                .get_ref()
+                                .1
+                                .alpn_protocol()
+                                .map(|a| String::from_utf8_lossy(a).into_owned());
+                        }
+                        me.serve_conn(tls, peer, Some(Arc::new(info)), watcher)
+                            .await;
+                    });
+                }
             }
-            serve_conn(proxy, tls, peer, Some(Arc::new(info))).await;
-        });
+        }
+        drop(listener);
+        let open = graceful.count();
+        if open > 0 {
+            tracing::info!(
+                open,
+                grace_secs = self.grace.as_secs(),
+                "draining connections"
+            );
+        }
+        if tokio::time::timeout(self.grace, graceful.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("shutdown grace period over with requests still in flight");
+        }
+        Ok(())
     }
+
+    async fn serve_conn<I>(
+        self: Arc<Self>,
+        io: I,
+        peer: SocketAddr,
+        tls: Option<Arc<TlsInfo>>,
+        watcher: Watcher,
+    ) where
+        I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let proxy = self.proxy.clone();
+        let svc = service_fn(move |req| {
+            let p = proxy.clone();
+            let t = tls.clone();
+            p.handle(req, peer, t)
+        });
+        let conn = self
+            .builder
+            .serve_connection_with_upgrades(TokioIo::new(io), svc);
+        if let Err(e) = watcher.watch(conn).await {
+            tracing::debug!(error = %e, %peer, "connection closed with error");
+        }
+    }
+}
+
+/// Accept loop on an already-bound listener with a default [`Server`] (tests use port 0).
+/// Runs until the process exits; use [`Server`] directly for graceful shutdown.
+pub async fn serve_http(proxy: Arc<Proxy>, listener: TcpListener) -> anyhow::Result<()> {
+    Server::new(proxy).serve_http(listener).await
 }

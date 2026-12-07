@@ -10,8 +10,11 @@
 //! action = "block"            # allow | log | challenge | block
 //! paths = ["/admin*"]
 //! not_ips = ["10.0.0.0/8"]
+//! case_insensitive = true     # paths / path_regex ignore case (IIS, Windows upstreams)
 //! ```
 //! Every condition present in a rule must match (AND). Lists inside one condition are OR.
+//! `paths` and `path_regex` see the normalised path ([`crate::net::path::normalize_path`]):
+//! decoded, `//`, `/./`, `/x/../` and backslashes resolved, so spelling variants cannot bypass.
 
 use crate::core::{Action, Category, Finding, Location, ReqView, truncate};
 use crate::geo::GeoInfo;
@@ -39,8 +42,10 @@ pub struct RuleConfig {
     pub enabled: Option<bool>,
     pub methods: Vec<String>,
     pub hosts: Vec<String>,
-    /// Glob patterns on the decoded path; `*` matches any run of characters.
+    /// Glob patterns on the normalised path; `*` matches any run of characters.
     pub paths: Vec<String>,
+    /// Match `paths` and `path_regex` ignoring ASCII case.
+    pub case_insensitive: bool,
     pub path_regex: Option<String>,
     pub query_regex: Option<String>,
     pub user_agent_regex: Option<String>,
@@ -113,8 +118,8 @@ pub fn parse_nets(list: &[String]) -> anyhow::Result<Vec<IpNet>> {
         .collect()
 }
 
-fn glob_to_regex(glob: &str) -> anyhow::Result<Regex> {
-    let mut re = String::from("^");
+fn glob_to_regex(glob: &str, case_insensitive: bool) -> anyhow::Result<Regex> {
+    let mut re = String::from(if case_insensitive { "(?i)^" } else { "^" });
     for part in glob.split('*').enumerate() {
         if part.0 > 0 {
             re.push_str(".*");
@@ -126,8 +131,22 @@ fn glob_to_regex(glob: &str) -> anyhow::Result<Regex> {
 }
 
 fn opt_re(s: &Option<String>, id: &str, field: &str) -> anyhow::Result<Option<Regex>> {
+    opt_re_ci(s, id, field, false)
+}
+
+fn opt_re_ci(
+    s: &Option<String>,
+    id: &str,
+    field: &str,
+    case_insensitive: bool,
+) -> anyhow::Result<Option<Regex>> {
     s.as_deref()
-        .map(|p| Regex::new(p).map_err(|e| anyhow::anyhow!("rule {id}: {field}: {e}")))
+        .map(|p| {
+            regex::RegexBuilder::new(p)
+                .case_insensitive(case_insensitive)
+                .build()
+                .map_err(|e| anyhow::anyhow!("rule {id}: {field}: {e}"))
+        })
         .transpose()
 }
 
@@ -155,13 +174,17 @@ impl RuleSet {
                 action: r.action,
                 score: r.score,
                 methods: r.methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
-                hosts: r.hosts.iter().map(|h| h.to_ascii_lowercase()).collect(),
+                hosts: r
+                    .hosts
+                    .iter()
+                    .map(|h| crate::net::host::normalized_host(h))
+                    .collect(),
                 paths: r
                     .paths
                     .iter()
-                    .map(|g| glob_to_regex(g))
+                    .map(|g| glob_to_regex(g, r.case_insensitive))
                     .collect::<anyhow::Result<_>>()?,
-                path_regex: opt_re(&r.path_regex, &id, "path_regex")?,
+                path_regex: opt_re_ci(&r.path_regex, &id, "path_regex", r.case_insensitive)?,
                 query_regex: opt_re(&r.query_regex, &id, "query_regex")?,
                 ua_regex: opt_re(&r.user_agent_regex, &id, "user_agent_regex")?,
                 headers: r
@@ -196,6 +219,9 @@ impl RuleSet {
             .collect()
     }
 
+    /// `path` must be the normalised path ([`crate::net::path::normalize_path`] of `req.path`).
+    /// Uses only the request line, headers, IP and geo: callable before the body is read
+    /// (with an empty `req.body`).
     pub fn evaluate(&self, req: &ReqView, decoded_path: &str, geo: &GeoInfo) -> RuleOutcome {
         let mut out = RuleOutcome::default();
         let ip = req.client_ip;
@@ -251,12 +277,7 @@ impl Rule {
             return false;
         }
         if !self.hosts.is_empty() {
-            let host = req
-                .host()
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
+            let host = crate::net::host::normalized_host(req.host());
             if !self.hosts.contains(&host) {
                 return false;
             }
@@ -406,6 +427,58 @@ mod tests {
             rs.evaluate(&view("8.8.8.8", &m, &u, &h), "/", &GeoInfo::default())
                 .action,
             None
+        );
+    }
+
+    fn compile(toml_rules: &str) -> RuleSet {
+        let cfg: Vec<RuleConfig> = toml::from_str::<toml::Table>(toml_rules).unwrap()["rule"]
+            .clone()
+            .try_into()
+            .unwrap();
+        RuleSet::compile(&cfg, &AccessConfig::default()).unwrap()
+    }
+
+    fn hit(rs: &RuleSet, raw_path: &str) -> bool {
+        let m = http::Method::GET;
+        let u: http::Uri = "/".parse().unwrap();
+        let h = http::HeaderMap::new();
+        let norm = crate::net::path::normalize_path(raw_path);
+        rs.evaluate(&view("8.8.8.8", &m, &u, &h), &norm, &GeoInfo::default())
+            .action
+            .is_some()
+    }
+
+    #[test]
+    fn normalised_paths_cannot_bypass() {
+        let rs = compile("[[rule]]\nid = \"a\"\naction = \"block\"\npaths = [\"/admin*\"]\n");
+        for p in [
+            "//admin",
+            "/./admin",
+            "/x/../admin",
+            "/%61dmin",
+            "/x%5c..%5cadmin",
+        ] {
+            assert!(hit(&rs, p), "{p}");
+        }
+        assert!(!hit(&rs, "/ADMIN"), "case-sensitive by default");
+        let rs = compile(
+            "[[rule]]\nid = \"a\"\naction = \"block\"\npaths = [\"/admin*\"]\ncase_insensitive = true\n[[rule]]\nid = \"b\"\naction = \"block\"\npath_regex = \"^/secret$\"\ncase_insensitive = true\n",
+        );
+        assert!(hit(&rs, "/ADMIN/x"));
+        assert!(hit(&rs, "/SeCrEt"));
+    }
+
+    #[test]
+    fn ipv6_host_condition() {
+        let rs = compile("[[rule]]\nid = \"h\"\naction = \"block\"\nhosts = [\"::1\"]\n");
+        let m = http::Method::GET;
+        let u: http::Uri = "/".parse().unwrap();
+        let mut h = http::HeaderMap::new();
+        h.insert("host", "[::1]:8080".parse().unwrap());
+        assert_eq!(
+            rs.evaluate(&view("8.8.8.8", &m, &u, &h), "/", &GeoInfo::default())
+                .action,
+            Some(Action::Block)
         );
     }
 

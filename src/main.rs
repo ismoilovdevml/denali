@@ -90,16 +90,34 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run(path: PathBuf) -> anyhow::Result<()> {
+    use tokio::net::TcpListener;
     let cfg = Config::load(&path)?;
     let state = AppState::new(cfg.clone(), Some(path))?;
     let px = proxy::Proxy::new(state.clone())?;
-    let mut tasks = tokio::task::JoinSet::new();
+    let srv = server::Server::new(px.clone());
+    let shutdown = srv.shutdown_token();
+    // Listeners: bound up front so a busy port fails the start, not a background task.
+    let mut listeners = tokio::task::JoinSet::new();
     if let Some(addr) = cfg.server.listen.clone() {
-        tasks.spawn(server::run_http(px.clone(), addr));
+        let l = TcpListener::bind(&addr)
+            .await
+            .map_err(|e| anyhow::anyhow!("binding {addr}: {e}"))?;
+        tracing::info!(%addr, "HTTP listener up");
+        listeners.spawn(srv.clone().serve_http(l));
     }
-    if let Some(tls) = cfg.tls.clone() {
-        tasks.spawn(server::run_tls(px.clone(), tls));
-    }
+    let tls = match cfg.tls.clone() {
+        Some(t) => {
+            let reloader = denali::net::tls::TlsReloader::new(&t)?;
+            let l = TcpListener::bind(&t.listen)
+                .await
+                .map_err(|e| anyhow::anyhow!("binding {}: {e}", t.listen))?;
+            tracing::info!(addr = %t.listen, "TLS listener up");
+            listeners.spawn(srv.clone().serve_tls(l, reloader.clone()));
+            Some(reloader)
+        }
+        None => None,
+    };
+    let mut tasks = tokio::task::JoinSet::new();
     if cfg.admin.enabled {
         tasks.spawn(denali::admin::serve(state.clone()));
     }
@@ -115,16 +133,34 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         let st = state.clone();
+        let tls = tls.clone();
         tokio::spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
             let Ok(mut hup) = signal(SignalKind::hangup()) else {
                 return;
             };
             while hup.recv().await.is_some() {
+                // trusted_proxies and upstream lists follow the live config automatically.
                 match st.reload() {
                     Ok(()) => tracing::info!("config reloaded"),
                     Err(e) => {
                         tracing::error!(error = %e, "config reload failed; keeping old config")
+                    }
+                }
+                // Certificates are re-read even when the config itself did not change
+                // (certbot renewals rewrite the files in place).
+                if let Some(r) = &tls {
+                    match st.cfg.load().tls.as_ref() {
+                        Some(t) => match r.reload(t) {
+                            Ok(()) => tracing::info!("TLS certificates reloaded"),
+                            Err(e) => tracing::error!(
+                                error = %e,
+                                "TLS reload failed; keeping the old certificates"
+                            ),
+                        },
+                        None => tracing::warn!(
+                            "[tls] removed from the config: restart to stop the TLS listener"
+                        ),
                     }
                 }
             }
@@ -132,25 +168,46 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
     }
     tracing::info!(mode = ?state.mode(), "denali started");
     // A task that returns Ok (e.g. a disabled component) is not a reason to exit; an error is.
-    let failure = async {
-        while let Some(r) = tasks.join_next().await {
+    async fn first_error(
+        a: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+        b: &mut tokio::task::JoinSet<anyhow::Result<()>>,
+    ) -> anyhow::Error {
+        loop {
+            let r = tokio::select! {
+                Some(r) = a.join_next() => r,
+                Some(r) = b.join_next() => r,
+                else => std::future::pending().await,
+            };
             match r {
-                Ok(Err(e)) => return Some(e),
-                Err(e) => return Some(anyhow::anyhow!("task panicked: {e}")),
+                Ok(Err(e)) => return e,
+                Err(e) => return anyhow::anyhow!("task panicked: {e}"),
                 Ok(Ok(())) => {}
             }
         }
-        std::future::pending::<Option<anyhow::Error>>().await
-    };
+    }
     tokio::select! {
-        Some(e) = failure => {
+        e = first_error(&mut listeners, &mut tasks) => {
             tracing::error!(error = %e, "fatal error");
             state.audit.flush().await;
             return Err(e);
         }
-        _ = shutdown_signal() => tracing::info!("shutting down"),
+        _ = shutdown_signal() => {}
     }
+    // Graceful shutdown: stop accepting, let in-flight requests and WebSockets finish within
+    // the grace period, then flush the audit log.
+    let deadline = tokio::time::Instant::now() + srv.grace();
+    tracing::info!(
+        grace_secs = srv.grace().as_secs(),
+        "shutting down: no new connections, draining"
+    );
+    shutdown.cancel();
+    let _ = tokio::time::timeout_at(deadline + std::time::Duration::from_secs(1), async {
+        while listeners.join_next().await.is_some() {}
+    })
+    .await;
+    px.drain_upgrades(deadline).await;
     state.audit.flush().await;
+    tracing::info!("stopped");
     Ok(())
 }
 

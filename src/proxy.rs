@@ -1,88 +1,307 @@
 //! Reverse proxy and the per-request decision pipeline.
 //!
-//! Order: ban list -> internal endpoints -> access lists + custom rules -> bot guard ->
-//! detection engine -> anomaly scoring -> mode -> respond (block / challenge / forward).
+//! Order (cheap checks first, so a denied client never makes the WAF read its body):
+//! ban list -> internal endpoints -> access lists + custom rules -> bot guard
+//! -> (denied? answer now, body unread) -> read the body (deadline, min rate, size cap)
+//! -> detection (large bodies on the blocking pool) -> anomaly scoring -> mode
+//! -> respond (block / challenge / forward the inspected prefix + the streamed rest).
 
+use crate::config::{Config, OverloadPolicy, UninspectedPolicy, WafConfig};
 use crate::core::{
     Action, Category, Event, Finding, Location, Mode, ReqView, TlsInfo, new_event_id, now_ms,
     truncate,
 };
+use crate::net::body::{BodyError, BodyLimits, DeadlineBody, GuardedBody, PrefixBody, read_prefix};
+use crate::net::conn::ConnLimiter;
+use crate::net::inspect::InspectPool;
+use crate::net::upstream::{EjectPolicy, Pool, TargetHealth};
 use crate::rules::parse_nets;
 use crate::state::AppState;
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use http::{Request, Response, StatusCode, Uri};
-use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
-use hyper::body::Incoming;
+use http_body_util::{BodyExt, Empty, Full, combinators::BoxBody};
+use hyper::body::{Body, Incoming};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use ipnet::IpNet;
+use std::collections::HashMap;
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 pub type RespBody = BoxBody<Bytes, BoxError>;
-type HttpsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+type UpBody = BoxBody<Bytes, BoxError>;
+type UpClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, UpBody>;
+
+/// Everything derived from one config generation. Rebuilt lazily when the config pointer changes
+/// (SIGHUP reload or a console change), so `trusted_proxies` and upstream lists hot-reload.
+struct Derived {
+    cfg: Arc<Config>,
+    trusted: Vec<IpNet>,
+    default_pool: Option<Arc<Pool>>,
+    route_pools: Vec<Arc<Pool>>,
+}
+
+impl Derived {
+    fn build(cfg: Arc<Config>, old: Option<&Derived>) -> anyhow::Result<Self> {
+        let mut health: HashMap<String, Arc<TargetHealth>> = HashMap::new();
+        if let Some(o) = old {
+            for p in o.pools() {
+                health.extend(p.health_entries());
+            }
+        }
+        let s = &cfg.server;
+        let trusted = parse_nets(&s.trusted_proxies)?;
+        let default_pool = if s.upstream.is_empty() {
+            None
+        } else {
+            let urls: Vec<String> = s.upstream.iter().cloned().collect();
+            Some(Arc::new(Pool::build(&urls, s.upstream_http2, &health)?))
+        };
+        let route_pools = cfg
+            .routes
+            .iter()
+            .map(|r| {
+                let urls: Vec<String> = r.upstream.iter().cloned().collect();
+                Pool::build(&urls, r.upstream_http2.unwrap_or(s.upstream_http2), &health)
+                    .map(Arc::new)
+            })
+            .collect::<anyhow::Result<_>>()?;
+        Ok(Self {
+            cfg,
+            trusted,
+            default_pool,
+            route_pools,
+        })
+    }
+
+    fn pools(&self) -> impl Iterator<Item = &Arc<Pool>> {
+        self.default_pool.iter().chain(self.route_pools.iter())
+    }
+
+    fn is_trusted(&self, ip: IpAddr) -> bool {
+        self.trusted.iter().any(|n| n.contains(&ip))
+    }
+
+    fn pool_for(&self, host: &str) -> Option<&Arc<Pool>> {
+        match self.cfg.route_for(host) {
+            Some(i) => self.route_pools.get(i),
+            None => self.default_pool.as_ref(),
+        }
+    }
+
+    fn eject_policy(&self) -> EjectPolicy {
+        EjectPolicy {
+            eject_ms: self.cfg.server.upstream_eject_secs * 1000,
+            after_5xx: self.cfg.server.upstream_eject_after_5xx,
+        }
+    }
+}
+
+#[derive(Default)]
+struct Counters {
+    answered_unread: AtomicU64,
+    body_timeouts: AtomicU64,
+    body_too_large: AtomicU64,
+    body_uninspected: AtomicU64,
+    streamed_bodies: AtomicU64,
+    upstream_failovers: AtomicU64,
+    upstream_errors: AtomicU64,
+}
 
 pub struct Proxy {
     pub state: Arc<AppState>,
-    client: HttpsClient,
-    trusted: Vec<IpNet>,
+    h1: UpClient,
+    h2: UpClient,
+    derived: ArcSwap<Derived>,
+    inspect: InspectPool,
+    /// Shared by every listener: global and per-IP connection caps.
+    pub limiter: Arc<ConnLimiter>,
+    upgrades: TaskTracker,
+    upgrades_cancel: CancellationToken,
+    counters: Counters,
+}
+
+/// Outgoing request body.
+enum OutBody {
+    Empty,
+    /// Fully read (it fit in the inspection prefix).
+    Buffered(Bytes, Option<HeaderMap>),
+    /// Inspected prefix + the rest streamed from the client.
+    Stream(PrefixBody),
+}
+
+/// Everything the decision needs besides the request itself.
+#[derive(Default)]
+struct Verdict {
+    findings: Vec<Finding>,
+    forced: Option<Action>,
+    ban_secs: Option<u64>,
+    bypass: bool,
+    /// Skip detection (banned, denied, or blocked by a rule; as before body reading existed).
+    skip_detect: bool,
+    /// Status instead of the default block page (429 rate limit, 503 inspection overload).
+    block_status: Option<(u16, Option<u64>)>,
+}
+
+/// Request data owned for inspection on the blocking pool.
+struct OwnedReq {
+    client_ip: IpAddr,
+    method: http::Method,
+    uri: Uri,
+    path: String,
+    query: String,
+    headers: HeaderMap,
+    body: Bytes,
+    truncated: bool,
+    tls: Option<Arc<TlsInfo>>,
+}
+
+impl OwnedReq {
+    fn inspect(&self, engine: &crate::detect::Engine) -> Vec<Finding> {
+        engine.inspect(&ReqView {
+            client_ip: self.client_ip,
+            method: &self.method,
+            uri: &self.uri,
+            path: &self.path,
+            query: &self.query,
+            headers: &self.headers,
+            body: &self.body,
+            body_truncated: self.truncated,
+            tls: self.tls.as_deref(),
+        })
+    }
+}
+
+fn build_client(cfg: &Config, http2_only: bool) -> UpClient {
+    let mut http = HttpConnector::new();
+    http.enforce_http(false);
+    http.set_nodelay(true);
+    http.set_keepalive(Some(Duration::from_secs(60)));
+    if cfg.server.connect_timeout_secs > 0 {
+        http.set_connect_timeout(Some(Duration::from_secs(cfg.server.connect_timeout_secs)));
+    }
+    let b = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http();
+    let https = if http2_only {
+        b.enable_http2().wrap_connector(http)
+    } else {
+        b.enable_http1().enable_http2().wrap_connector(http)
+    };
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_max_idle_per_host(256)
+        .pool_timer(TokioTimer::new())
+        .timer(TokioTimer::new())
+        .http2_only(http2_only)
+        .build(https)
 }
 
 impl Proxy {
     pub fn new(state: Arc<AppState>) -> anyhow::Result<Arc<Self>> {
-        let cfg = state.cfg.load();
-        let trusted = parse_nets(&cfg.server.trusted_proxies)?;
-        let mut http = HttpConnector::new();
-        http.enforce_http(false);
-        http.set_nodelay(true);
-        http.set_keepalive(Some(Duration::from_secs(60)));
-        let https = hyper_rustls::HttpsConnectorBuilder::new()
-            .with_webpki_roots()
-            .https_or_http()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(http);
-        let client = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(90))
-            .pool_max_idle_per_host(256)
-            .build(https);
-        Ok(Arc::new(Self {
+        let cfg = state.cfg.load_full();
+        let s = &cfg.server;
+        let derived = Derived::build(cfg.clone(), None)?;
+        let px = Arc::new(Self {
+            h1: build_client(&cfg, false),
+            h2: build_client(&cfg, true),
+            derived: ArcSwap::from_pointee(derived),
+            inspect: InspectPool::new(s.inspect_workers, s.inspect_queue),
+            limiter: ConnLimiter::new(s.max_connections, s.max_connections_per_ip),
+            upgrades: TaskTracker::new(),
+            upgrades_cancel: CancellationToken::new(),
+            counters: Counters::default(),
             state,
-            client,
-            trusted,
-        }))
+        });
+        if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::spawn(health_loop(Arc::downgrade(&px)));
+        }
+        crate::net::register_stats(Arc::downgrade(&px));
+        Ok(px)
     }
 
-    /// Real client address: the socket peer, or the right-most untrusted hop of
-    /// X-Forwarded-For when the peer is a trusted proxy.
-    fn client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
-        if self.trusted.is_empty() || !self.trusted.iter().any(|n| n.contains(&peer)) {
-            return peer;
+    /// Current derived config; rebuilt when the live config changed.
+    fn derived(&self) -> Arc<Derived> {
+        let cfg = self.state.cfg.load();
+        let cur = self.derived.load_full();
+        if Arc::ptr_eq(&cur.cfg, &cfg) {
+            return cur;
         }
-        if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            for hop in xff.rsplit(',') {
-                if let Ok(ip) = hop.trim().parse::<IpAddr>() {
-                    if !self.trusted.iter().any(|n| n.contains(&ip)) {
-                        return ip;
-                    }
-                } else {
-                    break;
+        let next = match Derived::build(cfg.clone(), Some(&cur)) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!(error = %e, "applying new proxy config failed; keeping the old upstreams and trusted proxies");
+                Derived {
+                    cfg: cfg.clone(),
+                    trusted: cur.trusted.clone(),
+                    default_pool: cur.default_pool.clone(),
+                    route_pools: cur.route_pools.clone(),
                 }
             }
-        }
-        if let Some(ip) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.trim().parse().ok())
+        };
+        let next = Arc::new(next);
+        self.derived.store(next.clone());
+        next
+    }
+
+    /// True if `ip` is in the current `server.trusted_proxies`.
+    pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
+        self.derived().is_trusted(ip)
+    }
+
+    /// Wait for upgraded connections (WebSockets) to finish until `deadline`, then cut them.
+    pub async fn drain_upgrades(&self, deadline: tokio::time::Instant) {
+        self.upgrades.close();
+        if tokio::time::timeout_at(deadline, self.upgrades.wait())
+            .await
+            .is_err()
         {
-            return ip;
+            tracing::info!(
+                open = self.upgrades.len(),
+                "closing WebSockets still open at the shutdown deadline"
+            );
+            self.upgrades_cancel.cancel();
+            let _ = tokio::time::timeout(Duration::from_secs(1), self.upgrades.wait()).await;
         }
-        peer
+    }
+
+    /// Counters for the admin API / metrics.
+    pub fn stats(&self) -> serde_json::Value {
+        let d = self.derived();
+        let now = now_ms();
+        let c = &self.counters;
+        let mut pools = serde_json::Map::new();
+        if let Some(p) = &d.default_pool {
+            pools.insert("default".into(), serde_json::json!(p.stats(now)));
+        }
+        for (i, p) in d.route_pools.iter().enumerate() {
+            pools.insert(
+                format!("route{}:{}", i, d.cfg.routes[i].hosts.join(",")),
+                serde_json::json!(p.stats(now)),
+            );
+        }
+        serde_json::json!({
+            "connections": self.limiter.stats(),
+            "inspect_pool": self.inspect.stats(),
+            "answered_before_body": c.answered_unread.load(Relaxed),
+            "body_timeouts": c.body_timeouts.load(Relaxed),
+            "body_too_large": c.body_too_large.load(Relaxed),
+            "body_uninspected": c.body_uninspected.load(Relaxed),
+            "streamed_bodies": c.streamed_bodies.load(Relaxed),
+            "upstream_failovers": c.upstream_failovers.load(Relaxed),
+            "upstream_errors": c.upstream_errors.load(Relaxed),
+            "websockets_open": self.upgrades.len(),
+            "upstreams": pools,
+        })
     }
 
     pub async fn handle(
@@ -102,105 +321,236 @@ impl Proxy {
     ) -> Response<RespBody> {
         let t0 = Instant::now();
         let state = &self.state;
-        let cfg = state.cfg.load();
+        let d = self.derived();
+        let cfg = &*d.cfg;
         let (mut parts, body) = req.into_parts();
-        let client_ip = self.client_ip(peer.ip(), &parts.headers);
+        let peer_trusted = d.is_trusted(peer.ip());
+        let client_ip = client_ip(peer.ip(), peer_trusted, &d.trusted, &parts.headers);
+        let has_body = !body.is_end_stream();
+        // Answering HTTP/1 before reading the body: tell the client the connection ends.
+        let h1 = parts.version <= http::Version::HTTP_11;
 
-        // Body size limits.
         let max = cfg.server.max_body_bytes;
-        if let Some(len) = parts
+        let declared_len = parts
             .headers
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<usize>().ok())
-            && len > max
-        {
-            return simple(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            .and_then(|v| v.parse::<u64>().ok());
+        if declared_len.is_some_and(|len| len > max as u64) {
+            let mut r = simple(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+            if h1 {
+                set_close(&mut r);
+            }
+            return r;
         }
-        let body = match Limited::new(body, max).collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => return simple(StatusCode::PAYLOAD_TOO_LARGE, "request body too large"),
-        };
-        let inspect_len = body.len().min(cfg.server.inspect_body_bytes);
         let uri = parts.uri.clone();
         let path = uri.path().to_string();
         let query = uri.query().unwrap_or("").to_string();
-        let decoded_path = percent_decode_lossy(&path);
+        let norm_path = crate::net::path::normalize_path(&path);
         let now = now_ms();
-
-        let view = ReqView {
-            client_ip,
-            method: &parts.method,
-            uri: &uri,
-            path: &path,
-            query: &query,
-            headers: &parts.headers,
-            body: &body[..inspect_len],
-            body_truncated: inspect_len < body.len(),
-            tls: tls.as_deref(),
-        };
-
         let geo = state.geo.load().lookup(client_ip);
-        let mut findings: Vec<Finding> = Vec::new();
-        let mut forced: Option<Action>;
-        let mut ban_secs: Option<u64> = None;
-        let mut bypass = false;
-        let mut block_status: Option<(u16, Option<u64>)> = None;
+        let mut v = Verdict::default();
 
-        if let Some(ban) = state.bans.check(&client_ip, now) {
-            forced = Some(Action::Block);
-            findings.push(Finding {
-                rule_id: "ip-banned".into(),
-                category: Category::IpReputation,
-                score: 0,
-                location: Location::Connection,
-                evidence: client_ip.to_string(),
-                message: format!("IP is banned: {}", ban.reason),
-            });
-        } else {
-            if let Some(resp) = state.bot.handle_internal(&view, now) {
-                return resp.map(full);
-            }
-            let ro = state.rules.load().evaluate(&view, &decoded_path, &geo);
-            bypass = ro.bypass;
-            forced = ro.action;
-            findings.extend(ro.findings);
-            if !bypass && forced != Some(Action::Block) {
-                let bv = state.bot.check(&view, now);
-                findings.extend(bv.findings);
-                if let Some(a) = bv.action {
-                    forced = Some(forced.map_or(a, |c| c.max(a)));
+        // Phase 1: everything that needs no body.
+        {
+            let view = ReqView {
+                client_ip,
+                method: &parts.method,
+                uri: &uri,
+                path: &path,
+                query: &query,
+                headers: &parts.headers,
+                body: b"",
+                body_truncated: false,
+                tls: tls.as_deref(),
+            };
+            if let Some(ban) = state.bans.check(&client_ip, now) {
+                v.forced = Some(Action::Block);
+                v.skip_detect = true;
+                v.findings.push(Finding {
+                    rule_id: "ip-banned".into(),
+                    category: Category::IpReputation,
+                    score: 0,
+                    location: Location::Connection,
+                    evidence: client_ip.to_string(),
+                    message: format!("IP is banned: {}", ban.reason),
+                });
+            } else {
+                if let Some(resp) = state.bot.handle_internal(&view, now) {
+                    let mut r = resp.map(full);
+                    if has_body && h1 {
+                        set_close(&mut r);
+                    }
+                    return r;
                 }
-                ban_secs = bv.ban_secs;
-                if let Some(st) = bv.status {
-                    block_status = Some((st, bv.retry_after_secs));
+                let ro = state.rules.load().evaluate(&view, &norm_path, &geo);
+                v.bypass = ro.bypass;
+                v.forced = ro.action;
+                v.findings.extend(ro.findings);
+                if !v.bypass && v.forced != Some(Action::Block) {
+                    let bv = state.bot.check(&view, now);
+                    v.findings.extend(bv.findings);
+                    if let Some(a) = bv.action {
+                        v.forced = Some(v.forced.map_or(a, |c| c.max(a)));
+                    }
+                    v.ban_secs = bv.ban_secs;
+                    if let Some(st) = bv.status {
+                        v.block_status = Some((st, bv.retry_after_secs));
+                    }
+                } else {
+                    v.skip_detect = true;
                 }
-                findings.extend(state.detect.load().inspect(&view));
             }
         }
 
-        let score: u32 = findings.iter().map(|f| f.score).sum();
-        let mut action = if bypass {
-            Action::Allow
-        } else if score >= cfg.waf.block_threshold {
-            Action::Block
-        } else if score >= cfg.waf.log_threshold || !findings.is_empty() {
-            Action::Log
-        } else {
-            Action::Allow
-        };
-        if let Some(f) = forced {
-            action = action.max(f);
+        let monitor = state.mode() == Mode::Monitor;
+        let (pre, _) = decide(&v.findings, v.bypass, v.forced, &cfg.waf);
+        // Denied on cheap facts alone: answer without reading a byte of the body.
+        let early = !monitor && matches!(pre, Action::Block | Action::Challenge);
+
+        let mut out_body = OutBody::Empty;
+        let mut bytes_in = 0u64;
+        if !early {
+            let grpc = is_grpc(&parts.headers);
+            let run_detect = !v.skip_detect && !v.bypass;
+            let mut inspected = Bytes::new();
+            let mut truncated = false;
+            if has_body {
+                let limits = BodyLimits {
+                    max_bytes: max as u64,
+                    // gRPC streams are long-lived: no deadline or rate floor, only the size cap.
+                    deadline: (!grpc && cfg.server.body_timeout_secs > 0)
+                        .then(|| Duration::from_secs(cfg.server.body_timeout_secs)),
+                    min_rate: if grpc {
+                        0
+                    } else {
+                        cfg.server.min_body_rate_bytes
+                    },
+                    grace: Duration::from_secs(cfg.server.min_body_rate_grace_secs),
+                };
+                let mut g = GuardedBody::new(body, limits);
+                if run_detect && !grpc {
+                    match read_prefix(&mut g, cfg.server.inspect_body_bytes).await {
+                        Ok(p) => {
+                            bytes_in = p.data.len() as u64;
+                            inspected = p.data.clone();
+                            out_body = if p.complete {
+                                OutBody::Buffered(p.data, p.trailers)
+                            } else {
+                                truncated = true;
+                                self.counters.streamed_bodies.fetch_add(1, Relaxed);
+                                OutBody::Stream(PrefixBody::new(p.data, g))
+                            };
+                        }
+                        Err(e) => {
+                            return self.body_failed(
+                                e,
+                                &parts,
+                                &path,
+                                &query,
+                                client_ip,
+                                &tls,
+                                &geo,
+                                now,
+                                t0,
+                                g.received(),
+                            );
+                        }
+                    }
+                } else {
+                    self.counters.streamed_bodies.fetch_add(1, Relaxed);
+                    out_body = OutBody::Stream(PrefixBody::new(Bytes::new(), g));
+                }
+            }
+            if run_detect {
+                let limit = cfg.server.inspect_body_bytes;
+                let ilen = inspected.len().min(limit);
+                truncated |= inspected.len() > limit;
+                if truncated && is_parseable(&parts.headers) {
+                    let score = match cfg.server.uninspected_body {
+                        UninspectedPolicy::Block => Some(cfg.waf.block_threshold),
+                        UninspectedPolicy::Log => Some(0),
+                        UninspectedPolicy::Allow => None,
+                    };
+                    if let Some(score) = score {
+                        self.counters.body_uninspected.fetch_add(1, Relaxed);
+                        v.findings.push(Finding {
+                            rule_id: "body-uninspected".into(),
+                            category: Category::Protocol,
+                            score,
+                            location: Location::Body(content_type(&parts.headers).into()),
+                            evidence: format!("inspected {limit} bytes of a larger body"),
+                            message: format!(
+                                "body larger than inspect_body_bytes ({limit}); the rest was not inspected"
+                            ),
+                        });
+                    }
+                }
+                if ilen > cfg.server.inline_inspect_bytes {
+                    let engine = state.detect.load_full();
+                    let job = OwnedReq {
+                        client_ip,
+                        method: parts.method.clone(),
+                        uri: uri.clone(),
+                        path: path.clone(),
+                        query: query.clone(),
+                        headers: parts.headers.clone(),
+                        body: inspected.slice(..ilen),
+                        truncated,
+                        tls: tls.clone(),
+                    };
+                    match self.inspect.run(move || job.inspect(&engine)).await {
+                        Some(f) => v.findings.extend(f),
+                        None => {
+                            let block = cfg.server.inspect_overload == OverloadPolicy::Block;
+                            v.findings.push(Finding {
+                                rule_id: "inspect-overload".into(),
+                                category: Category::Protocol,
+                                score: 0,
+                                location: Location::Connection,
+                                evidence: format!("{ilen} bytes"),
+                                message: format!(
+                                    "inspection pool full; request {} uninspected",
+                                    if block { "refused" } else { "forwarded" }
+                                ),
+                            });
+                            if block {
+                                v.forced = Some(Action::Block);
+                                v.block_status = Some((503, Some(1)));
+                            }
+                        }
+                    }
+                } else {
+                    let view = ReqView {
+                        client_ip,
+                        method: &parts.method,
+                        uri: &uri,
+                        path: &path,
+                        query: &query,
+                        headers: &parts.headers,
+                        body: &inspected[..ilen],
+                        body_truncated: truncated,
+                        tls: tls.as_deref(),
+                    };
+                    v.findings.extend(state.detect.load().inspect(&view));
+                }
+            }
         }
+        if let Some(n) = declared_len {
+            bytes_in = bytes_in.max(n);
+        }
+
+        let (mut action, score) = decide(&v.findings, v.bypass, v.forced, &cfg.waf);
         let mut monitored = false;
-        if state.mode() == Mode::Monitor && matches!(action, Action::Block | Action::Challenge) {
+        if monitor && matches!(action, Action::Block | Action::Challenge) {
             monitored = true;
             action = Action::Log;
         }
-        if let Some(secs) = ban_secs
+        if let Some(secs) = v.ban_secs
             && !monitored
         {
-            let reason = findings
+            let reason = v
+                .findings
                 .iter()
                 .find(|f| {
                     matches!(
@@ -213,158 +563,570 @@ impl Proxy {
             state.bans.ban(client_ip, secs, reason);
         }
         let waf_us = t0.elapsed().as_micros() as u64;
+        let host = parts
+            .headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .or_else(|| uri.host())
+            .unwrap_or("")
+            .to_string();
 
         let mut ev = Event {
             id: new_event_id(),
             ts_ms: now,
             client_ip,
             method: parts.method.to_string(),
-            host: truncate(view.host(), 255),
+            host: truncate(&host, 255),
             path: truncate(&path, 512),
             query: truncate(&query, 512),
-            user_agent: truncate(view.user_agent(), 256),
+            user_agent: truncate(
+                parts
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or(""),
+                256,
+            ),
             ja4: tls.as_ref().and_then(|t| t.ja4.clone()),
             action,
             monitored,
             status: 0,
             score,
-            findings,
+            findings: v.findings,
             waf_us,
             upstream_ms: None,
-            bytes_in: body.len() as u64,
+            bytes_in,
             country: geo.country.clone(),
             asn: geo.asn,
             as_org: geo.as_org.clone(),
         };
 
-        let resp = match action {
-            Action::Block => match block_status {
+        let mut resp = match action {
+            Action::Block => match v.block_status {
                 Some((429, retry)) => too_many(&ev.id, retry),
+                Some((503, retry)) => busy(&ev.id, retry),
                 _ => block_page(&ev.id, &cfg.server.server_header),
             },
             Action::Challenge => {
+                let view = ReqView {
+                    client_ip,
+                    method: &parts.method,
+                    uri: &uri,
+                    path: &path,
+                    query: &query,
+                    headers: &parts.headers,
+                    body: b"",
+                    body_truncated: false,
+                    tls: tls.as_deref(),
+                };
                 let mut r = state.bot.challenge_response(&view, now).map(full);
                 if let Ok(v) = HeaderValue::from_str(&ev.id) {
                     r.headers_mut().insert("x-denali-event", v);
                 }
                 r
             }
-            Action::Allow | Action::Log => {
-                let upstream = cfg.upstream_for(view.host()).to_string();
-                let on_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
-                let t1 = Instant::now();
-                let r = self
-                    .forward(
-                        &upstream,
-                        parts,
-                        body,
+            Action::Allow | Action::Log => match d.pool_for(&host) {
+                None => simple(StatusCode::BAD_GATEWAY, "no upstream for this host"),
+                Some(pool) => {
+                    let on_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
+                    let t1 = Instant::now();
+                    let fwd = Fwd {
                         client_ip,
-                        tls.is_some(),
-                        on_upgrade,
-                        Duration::from_secs(cfg.server.upstream_timeout_secs),
-                    )
-                    .await;
-                ev.upstream_ms = Some(t1.elapsed().as_secs_f64() * 1000.0);
-                r
-            }
+                        peer: peer.ip(),
+                        peer_trusted,
+                        is_tls: tls.is_some(),
+                    };
+                    let r = self
+                        .forward(&d, pool, parts, out_body, fwd, on_upgrade)
+                        .await;
+                    ev.upstream_ms = Some(t1.elapsed().as_secs_f64() * 1000.0);
+                    r
+                }
+            },
         };
-        let mut resp = resp;
         if !matches!(action, Action::Allow | Action::Log) {
             harden(resp.headers_mut());
+            if early && has_body {
+                self.counters.answered_unread.fetch_add(1, Relaxed);
+                if h1 {
+                    set_close(&mut resp);
+                }
+            }
         }
         ev.status = resp.status().as_u16();
-        if !bypass {
+        if !v.bypass {
             state.bot.observe(client_ip, &path, ev.status, now);
         }
         state.audit.record(ev);
         resp
     }
 
+    /// The client's body broke a limit (size, deadline, rate) or the read failed.
     #[allow(clippy::too_many_arguments)]
+    fn body_failed(
+        &self,
+        e: BodyError,
+        parts: &http::request::Parts,
+        path: &str,
+        query: &str,
+        client_ip: IpAddr,
+        tls: &Option<Arc<TlsInfo>>,
+        geo: &crate::geo::GeoInfo,
+        now: u64,
+        t0: Instant,
+        received: u64,
+    ) -> Response<RespBody> {
+        let status = e.status();
+        let (rule, msg): (&str, &'static str) = match e {
+            BodyError::TooLarge => {
+                self.counters.body_too_large.fetch_add(1, Relaxed);
+                ("body-too-large", "request body too large")
+            }
+            BodyError::TimedOut | BodyError::TooSlow => {
+                self.counters.body_timeouts.fetch_add(1, Relaxed);
+                ("body-timeout", "request body too slow")
+            }
+            BodyError::Io(_) => {
+                // Client went away or sent broken chunking: nothing worth an audit record.
+                let mut r = simple(status, "bad request body");
+                set_close(&mut r);
+                return r;
+            }
+        };
+        let id = new_event_id();
+        let ev = Event {
+            id: id.clone(),
+            ts_ms: now,
+            client_ip,
+            method: parts.method.to_string(),
+            host: truncate(
+                parts
+                    .headers
+                    .get(header::HOST)
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or(""),
+                255,
+            ),
+            path: truncate(path, 512),
+            query: truncate(query, 512),
+            user_agent: truncate(
+                parts
+                    .headers
+                    .get(header::USER_AGENT)
+                    .and_then(|h| h.to_str().ok())
+                    .unwrap_or(""),
+                256,
+            ),
+            ja4: tls.as_ref().and_then(|t| t.ja4.clone()),
+            action: Action::Block,
+            monitored: false,
+            status: status.as_u16(),
+            score: 0,
+            findings: vec![Finding {
+                rule_id: rule.into(),
+                category: Category::Protocol,
+                score: 0,
+                location: Location::Body(String::new()),
+                evidence: format!("{received} bytes received"),
+                message: format!("{e}"),
+            }],
+            waf_us: t0.elapsed().as_micros() as u64,
+            upstream_ms: None,
+            bytes_in: received,
+            country: geo.country.clone(),
+            asn: geo.asn,
+            as_org: geo.as_org.clone(),
+        };
+        self.state.audit.record(ev);
+        let mut r = simple(status, msg);
+        set_close(&mut r);
+        if let Ok(v) = HeaderValue::from_str(&id) {
+            r.headers_mut().insert("x-denali-event", v);
+        }
+        harden(r.headers_mut());
+        r
+    }
+
     async fn forward(
         &self,
-        upstream: &str,
+        d: &Derived,
+        pool: &Pool,
         mut parts: http::request::Parts,
-        body: Bytes,
-        client_ip: IpAddr,
-        is_tls: bool,
+        body: OutBody,
+        fwd: Fwd,
         on_upgrade: Option<hyper::upgrade::OnUpgrade>,
-        timeout: Duration,
     ) -> Response<RespBody> {
+        let cfg = &d.cfg.server;
         let pq = parts
             .uri
             .path_and_query()
             .map(|p| p.as_str())
-            .unwrap_or("/");
-        let target = format!("{}{}", upstream.trim_end_matches('/'), pq);
-        let Ok(uri) = target.parse::<Uri>() else {
-            return simple(StatusCode::BAD_GATEWAY, "bad upstream URL");
-        };
+            .unwrap_or("/")
+            .to_string();
         let original_host = parts.headers.get(header::HOST).cloned().or_else(|| {
             parts
                 .uri
                 .authority()
                 .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
         });
-
         let wants_upgrade = on_upgrade.is_some() && is_upgrade(&parts.headers);
-        strip_hop_headers(&mut parts.headers, wants_upgrade);
+        strip_hop_headers(&mut parts.headers, wants_upgrade, true);
+        set_forwarding_headers(&mut parts.headers, &fwd);
         let h = &mut parts.headers;
-        let xff = match h.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            Some(prev) if !prev.is_empty() => format!("{prev}, {client_ip}"),
-            _ => client_ip.to_string(),
-        };
-        if let Ok(v) = HeaderValue::from_str(&xff) {
-            h.insert(HeaderName::from_static("x-forwarded-for"), v);
-        }
-        if let Ok(v) = HeaderValue::from_str(&client_ip.to_string()) {
-            h.insert(HeaderName::from_static("x-real-ip"), v);
-        }
         h.insert(
             HeaderName::from_static("x-forwarded-proto"),
-            HeaderValue::from_static(if is_tls { "https" } else { "http" }),
+            HeaderValue::from_static(if fwd.is_tls { "https" } else { "http" }),
         );
         if let Some(host) = original_host {
             h.insert(HeaderName::from_static("x-forwarded-host"), host.clone());
             h.insert(header::HOST, host);
         }
-        parts.uri = uri;
-        // The upstream connection is always HTTP/1.1 or negotiated by ALPN; never forward h2 pseudo state.
-        parts.version = http::Version::HTTP_11;
-        let up_req = Request::from_parts(parts, Full::new(body));
 
-        let resp = match tokio::time::timeout(timeout, self.client.request(up_req)).await {
-            Err(_) => return simple(StatusCode::GATEWAY_TIMEOUT, "upstream timed out"),
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, %upstream, "upstream request failed");
+        let replayable = !matches!(body, OutBody::Stream(_));
+        let (buffered, mut stream) = match body {
+            OutBody::Empty => (Some((Bytes::new(), None)), None),
+            OutBody::Buffered(b, t) => (Some((b, t)), None),
+            OutBody::Stream(s) => (None, Some(s)),
+        };
+        let header_timeout = Duration::from_secs(cfg.upstream_timeout_secs.max(1));
+        let policy = d.eject_policy();
+        let mut tried: Vec<usize> = Vec::new();
+        let (resp, h2_target) = loop {
+            let Some(i) = pool.pick(now_ms(), &tried) else {
+                self.counters.upstream_errors.fetch_add(1, Relaxed);
                 return simple(StatusCode::BAD_GATEWAY, "upstream unavailable");
+            };
+            if !tried.is_empty() {
+                self.counters.upstream_failovers.fetch_add(1, Relaxed);
             }
-            Ok(Ok(r)) => r,
+            tried.push(i);
+            let t = &pool.targets[i];
+            let Ok(uri) = format!("{}{}", t.base, pq).parse::<Uri>() else {
+                return simple(StatusCode::BAD_GATEWAY, "bad upstream URL");
+            };
+            let up_body: UpBody = match (&buffered, stream.take()) {
+                (_, Some(s)) => s.boxed(),
+                (Some((b, None)), None) if b.is_empty() => {
+                    Empty::new().map_err(|e| match e {}).boxed()
+                }
+                (Some((b, None)), None) => full(b.clone()),
+                (Some((b, Some(tr))), None) => {
+                    let tr = tr.clone();
+                    Full::new(b.clone())
+                        .map_err(|e| match e {})
+                        .with_trailers(async move { Some(Ok(tr)) })
+                        .boxed()
+                }
+                (None, None) => {
+                    // A streamed body cannot be replayed to a second target.
+                    return simple(StatusCode::BAD_GATEWAY, "upstream unavailable");
+                }
+            };
+            let mut req = Request::new(up_body);
+            *req.method_mut() = parts.method.clone();
+            *req.uri_mut() = uri;
+            *req.headers_mut() = parts.headers.clone();
+            *req.version_mut() = if t.h2 {
+                http::Version::HTTP_2
+            } else {
+                http::Version::HTTP_11
+            };
+            let client = if t.h2 { &self.h2 } else { &self.h1 };
+            match tokio::time::timeout(header_timeout, client.request(req)).await {
+                Err(_) => {
+                    pool.report_status(i, 504, now_ms(), policy);
+                    self.counters.upstream_errors.fetch_add(1, Relaxed);
+                    return simple(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
+                }
+                Ok(Err(e)) => {
+                    if let Some(be) = BodyError::find(&e) {
+                        // The client's body failed mid-stream: its fault, not the upstream's.
+                        let mut r = simple(be.status(), "request body failed");
+                        set_close(&mut r);
+                        return r;
+                    }
+                    if e.is_connect() {
+                        pool.report_connect_error(i, now_ms(), policy);
+                        tracing::warn!(error = %e, upstream = %t.label, "upstream connect failed");
+                        if replayable {
+                            continue;
+                        }
+                    } else {
+                        tracing::warn!(error = %e, upstream = %t.label, "upstream request failed");
+                    }
+                    self.counters.upstream_errors.fetch_add(1, Relaxed);
+                    return simple(StatusCode::BAD_GATEWAY, "upstream unavailable");
+                }
+                Ok(Ok(r)) => {
+                    pool.report_status(i, r.status().as_u16(), now_ms(), policy);
+                    break (r, t.h2);
+                }
+            }
         };
 
         if resp.status() == StatusCode::SWITCHING_PROTOCOLS
+            && !h2_target
             && let Some(client_up) = on_upgrade
         {
             let (rparts, rbody) = resp.into_parts();
             let mut up_resp = Response::from_parts(rparts.clone(), rbody);
             let upstream_up = hyper::upgrade::on(&mut up_resp);
-            tokio::spawn(async move {
-                match tokio::try_join!(client_up, upstream_up) {
-                    Ok((c, u)) => {
-                        let mut c = TokioIo::new(c);
-                        let mut u = TokioIo::new(u);
-                        let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+            let cancel = self.upgrades_cancel.clone();
+            self.upgrades.spawn(async move {
+                let relay = async {
+                    match tokio::try_join!(client_up, upstream_up) {
+                        Ok((c, u)) => {
+                            let mut c = TokioIo::new(c);
+                            let mut u = TokioIo::new(u);
+                            let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                        }
+                        Err(e) => tracing::debug!(error = %e, "websocket upgrade failed"),
                     }
-                    Err(e) => tracing::debug!(error = %e, "websocket upgrade failed"),
+                };
+                tokio::select! {
+                    _ = relay => {}
+                    _ = cancel.cancelled() => {}
                 }
             });
             return Response::from_parts(rparts, empty());
         }
 
         let (mut rparts, rbody) = resp.into_parts();
-        strip_hop_headers(&mut rparts.headers, false);
-        Response::from_parts(rparts, rbody.map_err(|e| Box::new(e) as BoxError).boxed())
+        strip_hop_headers(&mut rparts.headers, false, false);
+        let rbody: RespBody = rbody.map_err(|e| Box::new(e) as BoxError).boxed();
+        let rbody = if cfg.upstream_total_timeout_secs > 0 {
+            DeadlineBody::new(
+                rbody,
+                tokio::time::Instant::now() + Duration::from_secs(cfg.upstream_total_timeout_secs),
+            )
+            .boxed()
+        } else {
+            rbody
+        };
+        Response::from_parts(rparts, rbody)
     }
+}
+
+/// Active health checks: GET `server.health_path` on every target every `health_interval_secs`.
+async fn health_loop(px: Weak<Proxy>) {
+    let mut last = tokio::time::Instant::now() - Duration::from_secs(3600);
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let Some(p) = px.upgrade() else { return };
+        let d = p.derived();
+        let Some(path) = d.cfg.server.health_path.clone() else {
+            continue;
+        };
+        let every = Duration::from_secs(d.cfg.server.health_interval_secs.max(1));
+        if last.elapsed() < every {
+            continue;
+        }
+        last = tokio::time::Instant::now();
+        let timeout = every.min(Duration::from_secs(5));
+        let mut probes = tokio::task::JoinSet::new();
+        for pool in d.pools() {
+            for i in 0..pool.targets.len() {
+                let pool = pool.clone();
+                let client = if pool.targets[i].h2 {
+                    p.h2.clone()
+                } else {
+                    p.h1.clone()
+                };
+                let url = format!("{}{}", pool.targets[i].base, path);
+                probes.spawn(async move {
+                    let ok = match url.parse::<Uri>() {
+                        Ok(uri) => {
+                            let mut req = Request::new(empty_up());
+                            *req.uri_mut() = uri;
+                            req.headers_mut().insert(
+                                header::USER_AGENT,
+                                HeaderValue::from_static("denali-health-check"),
+                            );
+                            matches!(
+                                tokio::time::timeout(timeout, client.request(req)).await,
+                                Ok(Ok(r)) if r.status().is_success() || r.status().is_redirection()
+                            )
+                        }
+                        Err(_) => false,
+                    };
+                    pool.report_probe(i, ok);
+                });
+            }
+        }
+        drop(p);
+        while probes.join_next().await.is_some() {}
+    }
+}
+
+fn empty_up() -> UpBody {
+    Empty::new().map_err(|e| match e {}).boxed()
+}
+
+/// Who sent the request and over what, for the forwarding headers.
+struct Fwd {
+    client_ip: IpAddr,
+    peer: IpAddr,
+    peer_trusted: bool,
+    is_tls: bool,
+}
+
+/// One X-Forwarded-For hop: an IP, optionally with a port (`1.2.3.4:5678`, `[::1]:80`).
+fn parse_hop(hop: &str) -> Option<IpAddr> {
+    let hop = hop.trim().trim_matches('"');
+    hop.parse::<IpAddr>()
+        .ok()
+        .or_else(|| hop.parse::<SocketAddr>().ok().map(|s| s.ip()))
+}
+
+/// Real client address: the socket peer, or — when the peer is a trusted proxy — the right-most
+/// untrusted hop across every X-Forwarded-For line (then X-Real-IP).
+fn client_ip(peer: IpAddr, peer_trusted: bool, trusted: &[IpNet], headers: &HeaderMap) -> IpAddr {
+    if !peer_trusted {
+        return peer;
+    }
+    let lines: Vec<&str> = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    let mut leftmost_trusted: Option<IpAddr> = None;
+    'walk: for line in lines.iter().rev() {
+        for hop in line.rsplit(',') {
+            if hop.trim().is_empty() {
+                continue;
+            }
+            match parse_hop(hop) {
+                Some(ip) if !trusted.iter().any(|n| n.contains(&ip)) => return ip,
+                Some(ip) => leftmost_trusted = Some(ip),
+                None => break 'walk,
+            }
+        }
+    }
+    if let Some(ip) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_hop)
+    {
+        return ip;
+    }
+    leftmost_trusted.unwrap_or(peer)
+}
+
+fn forwarded_node(ip: IpAddr) -> String {
+    match ip {
+        IpAddr::V4(v4) => v4.to_string(),
+        IpAddr::V6(v6) => format!("\"[{v6}]\""),
+    }
+}
+
+fn joined(h: &HeaderMap, name: &str) -> String {
+    h.get_all(name)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// X-Forwarded-For / X-Real-IP / Forwarded for the upstream. From a trusted proxy the incoming
+/// chain is kept and the peer appended; from anyone else the incoming values are discarded and
+/// replaced by the real peer address, so a client cannot inject a fake origin.
+fn set_forwarding_headers(h: &mut HeaderMap, f: &Fwd) {
+    let proto = if f.is_tls { "https" } else { "http" };
+    let elem = format!("for={};proto={proto}", forwarded_node(f.peer));
+    let (xff, fwd) = if f.peer_trusted {
+        let prev = joined(h, "x-forwarded-for");
+        let prev_fwd = joined(h, "forwarded");
+        (
+            if prev.is_empty() {
+                f.peer.to_string()
+            } else {
+                format!("{prev}, {}", f.peer)
+            },
+            if prev_fwd.is_empty() {
+                elem
+            } else {
+                format!("{prev_fwd}, {elem}")
+            },
+        )
+    } else {
+        (f.peer.to_string(), elem)
+    };
+    for n in ["x-forwarded-for", "x-real-ip", "forwarded"] {
+        h.remove(n);
+    }
+    if let Ok(v) = HeaderValue::from_str(&xff) {
+        h.insert(HeaderName::from_static("x-forwarded-for"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&f.client_ip.to_string()) {
+        h.insert(HeaderName::from_static("x-real-ip"), v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&fwd) {
+        h.insert(header::FORWARDED, v);
+    }
+}
+
+/// Anomaly score and the action before `mode = monitor` is applied.
+///
+/// A request whose only findings are low-signal bot-suspicion notices is `Log` only when their
+/// total reaches `waf.log_threshold`; any other finding (even with score 0) is logged.
+/// The findings stay on the event either way, so the statistics still count them.
+pub fn decide(
+    findings: &[Finding],
+    bypass: bool,
+    forced: Option<Action>,
+    waf: &WafConfig,
+) -> (Action, u32) {
+    let score: u32 = findings.iter().map(|f| f.score).sum();
+    let mut action = if bypass {
+        Action::Allow
+    } else if score >= waf.block_threshold {
+        Action::Block
+    } else if score >= waf.log_threshold || findings.iter().any(|f| !is_low_signal(f)) {
+        Action::Log
+    } else {
+        Action::Allow
+    };
+    if let Some(f) = forced {
+        action = action.max(f);
+    }
+    (action, score)
+}
+
+/// Findings that alone do not justify an audit record.
+pub fn is_low_signal(f: &Finding) -> bool {
+    f.category == Category::Bot && f.rule_id == "bot-suspicion"
+}
+
+fn content_type(h: &HeaderMap) -> &str {
+    h.get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+}
+
+fn is_grpc(h: &HeaderMap) -> bool {
+    content_type(h)
+        .get(..16)
+        .is_some_and(|p| p.eq_ignore_ascii_case("application/grpc"))
+}
+
+/// Body types an application parses as structured input (and an attacker can pad past the
+/// inspection limit). Multipart uploads and binary types are not.
+fn is_parseable(h: &HeaderMap) -> bool {
+    let ct = content_type(h).to_ascii_lowercase();
+    let main = ct.split(';').next().unwrap_or("").trim();
+    main.is_empty()
+        || main.starts_with("text/")
+        || main.contains("json")
+        || main.contains("xml")
+        || main.contains("graphql")
+        || main == "application/x-www-form-urlencoded"
+}
+
+fn set_close(r: &mut Response<RespBody>) {
+    r.headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
 }
 
 fn is_upgrade(h: &HeaderMap) -> bool {
@@ -375,7 +1137,19 @@ fn is_upgrade(h: &HeaderMap) -> bool {
             .unwrap_or(false)
 }
 
-fn strip_hop_headers(h: &mut HeaderMap, keep_upgrade: bool) {
+/// Remove hop-by-hop headers. On requests `TE: trailers` survives (gRPC needs it; it is the only
+/// TE value HTTP/2 allows).
+fn strip_hop_headers(h: &mut HeaderMap, keep_upgrade: bool, request: bool) {
+    let te_trailers = request
+        && h.get_all(header::TE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| {
+                t.split(';')
+                    .next()
+                    .is_some_and(|x| x.trim().eq_ignore_ascii_case("trailers"))
+            });
     // Headers named in Connection are hop-by-hop too.
     let named: Vec<HeaderName> = h
         .get_all(header::CONNECTION)
@@ -401,6 +1175,9 @@ fn strip_hop_headers(h: &mut HeaderMap, keep_upgrade: bool) {
         "transfer-encoding",
     ] {
         h.remove(n);
+    }
+    if te_trailers {
+        h.insert(header::TE, HeaderValue::from_static("trailers"));
     }
 }
 
@@ -452,6 +1229,22 @@ fn too_many(event_id: &str, retry_after: Option<u64>) -> Response<RespBody> {
         .unwrap()
 }
 
+fn busy(event_id: &str, retry_after: Option<u64>) -> Response<RespBody> {
+    Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(
+            header::RETRY_AFTER,
+            retry_after.unwrap_or(1).max(1).to_string(),
+        )
+        .header("x-denali-event", event_id)
+        .body(full(Bytes::from_static(
+            b"busy: the request could not be inspected, retry shortly",
+        )))
+        .unwrap()
+}
+
 fn block_page(event_id: &str, server: &str) -> Response<RespBody> {
     let html = format!(
         "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
@@ -473,35 +1266,9 @@ contact the site owner and quote the reference below.</p><p>Reference: <code>{ev
 }
 
 /// Single-pass percent decoding; invalid escapes are kept as-is.
+/// Kept for callers outside the proxy; new code should use [`crate::net::path`].
 pub fn percent_decode_lossy(s: &str) -> String {
-    let b = s.as_bytes();
-    if !b.contains(&b'%') {
-        return s.to_string();
-    }
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(h), Some(l)) = (hexval(b[i + 1]), hexval(b[i + 2]))
-        {
-            out.push(h * 16 + l);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-fn hexval(c: u8) -> Option<u8> {
-    match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    }
+    crate::net::path::percent_decode(s).into_owned()
 }
 
 #[cfg(test)]
@@ -514,5 +1281,145 @@ mod tests {
         assert_eq!(percent_decode_lossy("/a%2"), "/a%2");
         assert_eq!(percent_decode_lossy("%2e%2E/"), "../");
         assert_eq!(percent_decode_lossy("%zz"), "%zz");
+    }
+
+    fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.append(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    #[test]
+    fn client_ip_walks_all_xff_lines() {
+        let trusted = parse_nets(&["10.0.0.0/8".into()]).unwrap();
+        let peer: IpAddr = "10.0.0.1".parse().unwrap();
+        let h = hm(&[
+            ("x-forwarded-for", "1.1.1.1, 10.0.0.7"),
+            ("x-forwarded-for", "2.2.2.2:5555, 10.0.0.8"),
+        ]);
+        assert_eq!(
+            client_ip(peer, true, &trusted, &h),
+            "2.2.2.2".parse::<IpAddr>().unwrap()
+        );
+        // Untrusted peer: headers are ignored.
+        assert_eq!(
+            client_ip("8.8.8.8".parse().unwrap(), false, &trusted, &h),
+            "8.8.8.8".parse::<IpAddr>().unwrap()
+        );
+        // Only trusted hops: the left-most one.
+        let h = hm(&[("x-forwarded-for", "10.0.0.5, 10.0.0.6")]);
+        assert_eq!(
+            client_ip(peer, true, &trusted, &h),
+            "10.0.0.5".parse::<IpAddr>().unwrap()
+        );
+        let h = hm(&[("x-forwarded-for", "[2001:db8::1]:443")]);
+        assert_eq!(
+            client_ip(peer, true, &trusted, &h),
+            "2001:db8::1".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn forwarding_headers_replace_or_append() {
+        let mut h = hm(&[
+            ("x-forwarded-for", "6.6.6.6"),
+            ("x-real-ip", "6.6.6.6"),
+            ("forwarded", "for=6.6.6.6"),
+        ]);
+        let f = Fwd {
+            client_ip: "9.9.9.9".parse().unwrap(),
+            peer: "9.9.9.9".parse().unwrap(),
+            peer_trusted: false,
+            is_tls: true,
+        };
+        set_forwarding_headers(&mut h, &f);
+        assert_eq!(h["x-forwarded-for"], "9.9.9.9");
+        assert_eq!(h["x-real-ip"], "9.9.9.9");
+        assert_eq!(h["forwarded"], "for=9.9.9.9;proto=https");
+        let mut h = hm(&[("x-forwarded-for", "1.1.1.1"), ("forwarded", "for=1.1.1.1")]);
+        let f = Fwd {
+            client_ip: "1.1.1.1".parse().unwrap(),
+            peer: "::1".parse().unwrap(),
+            peer_trusted: true,
+            is_tls: false,
+        };
+        set_forwarding_headers(&mut h, &f);
+        assert_eq!(h["x-forwarded-for"], "1.1.1.1, ::1");
+        assert_eq!(h["x-real-ip"], "1.1.1.1");
+        assert_eq!(h["forwarded"], "for=1.1.1.1, for=\"[::1]\";proto=http");
+    }
+
+    #[test]
+    fn te_trailers_survives() {
+        let mut h = hm(&[("te", "trailers, deflate"), ("connection", "keep-alive")]);
+        strip_hop_headers(&mut h, false, true);
+        assert_eq!(h["te"], "trailers");
+        let mut h = hm(&[("te", "gzip")]);
+        strip_hop_headers(&mut h, false, true);
+        assert!(h.get("te").is_none());
+    }
+
+    fn f(rule: &str, cat: Category, score: u32) -> Finding {
+        Finding {
+            rule_id: rule.into(),
+            category: cat,
+            score,
+            location: Location::Connection,
+            evidence: String::new(),
+            message: String::new(),
+        }
+    }
+
+    #[test]
+    fn low_signal_bot_notices() {
+        let waf = WafConfig::default();
+        assert_eq!(waf.log_threshold, 4);
+        let bot = [f("bot-suspicion", Category::Bot, 3)];
+        assert_eq!(decide(&bot, false, None, &waf).0, Action::Allow);
+        let waf1 = WafConfig {
+            log_threshold: 1,
+            ..WafConfig::default()
+        };
+        assert_eq!(decide(&bot, false, None, &waf1).0, Action::Log);
+        let mixed = [
+            f("bot-suspicion", Category::Bot, 2),
+            f("ai", Category::AiCrawler, 0),
+        ];
+        assert_eq!(decide(&mixed, false, None, &waf).0, Action::Log);
+        let sqli = [f("sqli-1", Category::Sqli, 2)];
+        assert_eq!(decide(&sqli, false, None, &waf).0, Action::Log);
+        assert_eq!(
+            decide(&bot, false, Some(Action::Challenge), &waf).0,
+            Action::Challenge
+        );
+        assert_eq!(decide(&[], false, None, &waf).0, Action::Allow);
+    }
+
+    #[test]
+    fn parseable_types() {
+        for ct in [
+            "application/json",
+            "application/vnd.api+json; charset=utf-8",
+            "application/x-www-form-urlencoded",
+            "text/plain",
+            "application/xml",
+            "",
+        ] {
+            assert!(is_parseable(&hm(&[("content-type", ct)])), "{ct}");
+        }
+        for ct in [
+            "multipart/form-data; boundary=x",
+            "application/octet-stream",
+            "image/png",
+            "application/grpc",
+        ] {
+            assert!(!is_parseable(&hm(&[("content-type", ct)])), "{ct}");
+        }
+        assert!(is_grpc(&hm(&[("content-type", "application/grpc+proto")])));
     }
 }
