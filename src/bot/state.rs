@@ -263,6 +263,16 @@ impl IpTable {
         }
     }
 
+    /// Drop all state for one client (rate buckets, error windows, pending scanner flag).
+    pub fn remove(&self, key: &IpAddr) -> bool {
+        if self.map.remove(key).is_some() {
+            self.count.fetch_sub(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
     #[cfg(test)]
     pub fn real_len(&self) -> usize {
         self.map.len()

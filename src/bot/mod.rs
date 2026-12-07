@@ -693,6 +693,13 @@ impl BotGuard {
     }
 
     /// Called after the response status is known (feeds 404-ratio / scanner behaviour).
+    /// Forget everything tracked for this client, e.g. after an operator lifts its ban,
+    /// so stale scanner or rate-limit counters do not re-ban it on the next request.
+    pub fn forget(&self, ip: IpAddr) -> bool {
+        let cfg = self.cfg.load();
+        self.ips.remove(&client_key(ip, cfg.cfg.ipv6_prefix))
+    }
+
     pub fn observe(&self, ip: IpAddr, path: &str, status: u16, now_ms: u64) {
         let c = self.cfg.load();
         let cfg = &c.cfg;

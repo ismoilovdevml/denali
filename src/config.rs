@@ -91,7 +91,7 @@ impl Default for ServerConfig {
             listen: Some("0.0.0.0:8080".into()),
             upstream: String::new(),
             max_body_bytes: 16 * 1024 * 1024,
-            inspect_body_bytes: 128 * 1024,
+            inspect_body_bytes: 1024 * 1024,
             trusted_proxies: vec![],
             upstream_timeout_secs: 60,
             server_header: "denali".into(),

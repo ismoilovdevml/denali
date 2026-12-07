@@ -292,7 +292,8 @@ impl Admin {
                 let Ok(ip) = raw.parse::<IpAddr>() else {
                     return err(StatusCode::BAD_REQUEST, "invalid IP address");
                 };
-                if st.bans.unban(&ip) {
+                let had_bot_state = st.bot.forget(ip);
+                if st.bans.unban(&ip) || had_bot_state {
                     st.audit
                         .record_admin(&actor, "unban", json!({ "ip": ip }))
                         .await;

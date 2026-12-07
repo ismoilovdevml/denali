@@ -264,6 +264,10 @@ impl Proxy {
                 r
             }
         };
+        let mut resp = resp;
+        if !matches!(action, Action::Allow | Action::Log) {
+            harden(resp.headers_mut());
+        }
         ev.status = resp.status().as_u16();
         if !bypass {
             state.bot.observe(client_ip, &path, ev.status, now);
@@ -411,6 +415,24 @@ pub fn simple(status: StatusCode, msg: &'static str) -> Response<RespBody> {
         .header(header::CACHE_CONTROL, "no-store")
         .body(full(Bytes::from_static(msg.as_bytes())))
         .unwrap()
+}
+
+/// Security headers for pages Denali itself generates (block, rate limit, challenge).
+fn harden(h: &mut HeaderMap) {
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    if !h.contains_key("content-security-policy") {
+        h.insert(
+            "content-security-policy",
+            HeaderValue::from_static(
+                "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'",
+            ),
+        );
+    }
 }
 
 fn too_many(event_id: &str, retry_after: Option<u64>) -> Response<RespBody> {
