@@ -1,0 +1,25 @@
+[Unit]
+Description=Denali web application firewall
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/denali run -c /etc/denali/denali.toml
+ExecReload=/bin/kill -HUP $MAINPID
+User=denali
+Group=denali
+WorkingDirectory=/var/lib/denali
+StateDirectory=denali
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/denali
+LimitNOFILE=1048576
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

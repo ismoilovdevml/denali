@@ -2,6 +2,10 @@
 name = "denali"
 version = "0.1.0"
 edition = "2024"
+description = "Fast, lightweight, self-hosted web application firewall with built-in AI-bot defense, live dashboard and tamper-evident audit log"
+license = "Apache-2.0"
+repository = "https://github.com/ismoilovdevml/denali"
+rust-version = "1.85"
 
 [dependencies]
 aho-corasick = "1.1.5"
@@ -34,3 +38,8 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true

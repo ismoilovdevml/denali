@@ -3,7 +3,10 @@
 //! Order: ban list -> internal endpoints -> access lists + custom rules -> bot guard ->
 //! detection engine -> anomaly scoring -> mode -> respond (block / challenge / forward).
 
-use crate::core::{Action, Category, Event, Finding, Location, Mode, ReqView, TlsInfo, new_event_id, now_ms, truncate};
+use crate::core::{
+    Action, Category, Event, Finding, Location, Mode, ReqView, TlsInfo, new_event_id, now_ms,
+    truncate,
+};
 use crate::rules::parse_nets;
 use crate::state::AppState;
 use bytes::Bytes;
@@ -194,7 +197,12 @@ impl Proxy {
         {
             let reason = findings
                 .iter()
-                .find(|f| matches!(f.category, Category::Trap | Category::Scanner | Category::RateLimit))
+                .find(|f| {
+                    matches!(
+                        f.category,
+                        Category::Trap | Category::Scanner | Category::RateLimit
+                    )
+                })
                 .map(|f| f.message.clone())
                 .unwrap_or_else(|| "automatic ban".into());
             state.bans.ban(client_ip, secs, reason);
@@ -277,11 +285,12 @@ impl Proxy {
         let Ok(uri) = target.parse::<Uri>() else {
             return simple(StatusCode::BAD_GATEWAY, "bad upstream URL");
         };
-        let original_host = parts
-            .headers
-            .get(header::HOST)
-            .cloned()
-            .or_else(|| parts.uri.authority().and_then(|a| HeaderValue::from_str(a.as_str()).ok()));
+        let original_host = parts.headers.get(header::HOST).cloned().or_else(|| {
+            parts
+                .uri
+                .authority()
+                .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
+        });
 
         let wants_upgrade = on_upgrade.is_some() && is_upgrade(&parts.headers);
         strip_hop_headers(&mut parts.headers, wants_upgrade);
@@ -367,7 +376,15 @@ fn strip_hop_headers(h: &mut HeaderMap, keep_upgrade: bool) {
         h.remove(header::CONNECTION);
         h.remove(header::UPGRADE);
     }
-    for n in ["keep-alive", "proxy-connection", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding"] {
+    for n in [
+        "keep-alive",
+        "proxy-connection",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "transfer-encoding",
+    ] {
         h.remove(n);
     }
 }

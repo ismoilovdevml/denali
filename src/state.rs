@@ -64,7 +64,8 @@ impl AppState {
             .ok_or_else(|| anyhow::anyhow!("no config file to reload"))?;
         let cfg = Config::load(path)?;
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
-        self.detect.store(Arc::new(detect::Engine::new(&cfg.detect)));
+        self.detect
+            .store(Arc::new(detect::Engine::new(&cfg.detect)));
         self.rules.store(Arc::new(rules));
         self.bot.reconfigure(&cfg.bot);
         self.set_mode(cfg.waf.mode);

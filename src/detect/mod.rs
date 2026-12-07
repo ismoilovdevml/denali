@@ -18,7 +18,12 @@ pub struct DetectConfig {
 
 impl Default for DetectConfig {
     fn default() -> Self {
-        Self { enabled: true, paranoia: 1, disabled_rules: vec![], llm_paths: vec![] }
+        Self {
+            enabled: true,
+            paranoia: 1,
+            disabled_rules: vec![],
+            llm_paths: vec![],
+        }
     }
 }
 

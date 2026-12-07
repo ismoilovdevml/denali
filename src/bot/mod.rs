@@ -47,7 +47,10 @@ impl BotGuard {
 
     /// The interstitial page sent when the action is Challenge.
     pub fn challenge_response(&self, _req: &ReqView, _now_ms: u64) -> http::Response<Bytes> {
-        http::Response::builder().status(403).body(Bytes::from_static(b"challenge")).unwrap()
+        http::Response::builder()
+            .status(403)
+            .body(Bytes::from_static(b"challenge"))
+            .unwrap()
     }
 
     pub fn stats(&self) -> serde_json::Value {

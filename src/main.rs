@@ -7,7 +7,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 use denali::{audit, config::Config, core, proxy, server, state::AppState};
 
 #[derive(Parser)]
-#[command(name = "denali", version, about = "Fast self-hosted web application firewall")]
+#[command(
+    name = "denali",
+    version,
+    about = "Fast self-hosted web application firewall"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -45,7 +49,9 @@ enum Cmd {
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .init();
 }
 
@@ -111,11 +117,15 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
         let st = state.clone();
         tokio::spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
-            let Ok(mut hup) = signal(SignalKind::hangup()) else { return };
+            let Ok(mut hup) = signal(SignalKind::hangup()) else {
+                return;
+            };
             while hup.recv().await.is_some() {
                 match st.reload() {
                     Ok(()) => tracing::info!("config reloaded"),
-                    Err(e) => tracing::error!(error = %e, "config reload failed; keeping old config"),
+                    Err(e) => {
+                        tracing::error!(error = %e, "config reload failed; keeping old config")
+                    }
                 }
             }
         });

@@ -16,7 +16,11 @@ pub struct AdminConfig {
 
 impl Default for AdminConfig {
     fn default() -> Self {
-        Self { enabled: true, listen: "127.0.0.1:9090".into(), token: None }
+        Self {
+            enabled: true,
+            listen: "127.0.0.1:9090".into(),
+            token: None,
+        }
     }
 }
 

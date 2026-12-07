@@ -19,7 +19,11 @@ pub struct AuditConfig {
 
 impl Default for AuditConfig {
     fn default() -> Self {
-        Self { path: Some("denali-audit.jsonl".into()), log_allowed: false, ring_size: 5000 }
+        Self {
+            path: Some("denali-audit.jsonl".into()),
+            log_allowed: false,
+            ring_size: 5000,
+        }
     }
 }
 

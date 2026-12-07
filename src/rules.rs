@@ -242,7 +242,12 @@ impl Rule {
             return false;
         }
         if !self.hosts.is_empty() {
-            let host = req.host().split(':').next().unwrap_or("").to_ascii_lowercase();
+            let host = req
+                .host()
+                .split(':')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
             if !self.hosts.iter().any(|h| *h == host) {
                 return false;
             }

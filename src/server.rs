@@ -48,6 +48,11 @@ where
 pub async fn run_http(proxy: Arc<Proxy>, addr: String) -> anyhow::Result<()> {
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!(%addr, "HTTP listener up");
+    serve_http(proxy, listener).await
+}
+
+/// Accept loop on an already-bound listener (used by tests with port 0).
+pub async fn serve_http(proxy: Arc<Proxy>, listener: TcpListener) -> anyhow::Result<()> {
     loop {
         let (stream, peer) = match listener.accept().await {
             Ok(x) => x,
@@ -64,9 +69,10 @@ pub async fn run_http(proxy: Arc<Proxy>, addr: String) -> anyhow::Result<()> {
 
 pub fn load_tls(cfg: &TlsConfig) -> anyhow::Result<TlsAcceptor> {
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-    let certs: Vec<CertificateDer<'static>> =
-        rustls_pemfile::certs(&mut std::io::BufReader::new(std::fs::File::open(&cfg.cert)?))
-            .collect::<Result<_, _>>()?;
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut std::io::BufReader::new(
+        std::fs::File::open(&cfg.cert)?,
+    ))
+    .collect::<Result<_, _>>()?;
     let key: PrivateKeyDer<'static> =
         rustls_pemfile::private_key(&mut std::io::BufReader::new(std::fs::File::open(&cfg.key)?))?
             .ok_or_else(|| anyhow::anyhow!("no private key in {}", cfg.key))?;
@@ -116,7 +122,9 @@ pub async fn run_tls(proxy: Arc<Proxy>, cfg: TlsConfig) -> anyhow::Result<()> {
                 .await
                 .ok()
                 .flatten();
-            let tls = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream)).await {
+            let tls = match tokio::time::timeout(Duration::from_secs(10), acceptor.accept(stream))
+                .await
+            {
                 Ok(Ok(s)) => s,
                 _ => return,
             };
