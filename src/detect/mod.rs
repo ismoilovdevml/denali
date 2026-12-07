@@ -45,8 +45,9 @@ pub struct DetectConfig {
     pub overflow: Overflow,
     /// Wall-clock budget for inspecting one request, in milliseconds; 0 disables it. When it runs
     /// out, inspection stops with a `proto-011` finding whose action follows `overflow`. The
-    /// default leaves headroom for a 512 KiB (default inspect limit) body of dense, code-like text,
-    /// which costs 30-40 ms on a 2-vCPU-class VM; typical requests take 5-50 µs.
+    /// default (100 ms) leaves headroom for a 1 MiB (default inspect limit) body of dense text,
+    /// measured at 38-55 ms on one Xeon Silver 4316 core; typical requests take 5-50 µs. It is
+    /// wall-clock, so keep 2x headroom for a loaded host.
     pub cpu_budget_ms: f64,
     /// Largest decompressed body inspected (`Content-Encoding` gzip/deflate/br); keep it equal to
     /// `server.inspect_body_bytes`. A body that inflates past it is flagged (`proto-009`).
@@ -91,7 +92,7 @@ impl Default for DetectConfig {
             llm_paths: vec![],
             max_findings: 32,
             overflow: Overflow::Block,
-            cpu_budget_ms: 50.0,
+            cpu_budget_ms: 100.0,
             max_decompressed_bytes: 512 * 1024,
             max_decompress_ratio: 100,
             exclusion: vec![],
