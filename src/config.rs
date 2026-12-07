@@ -41,28 +41,50 @@ impl Config {
         if self.server.upstream.is_empty() && self.routes.is_empty() {
             anyhow::bail!("set server.upstream or at least one [[route]]");
         }
+        for u in self.server.upstream.iter() {
+            crate::net::upstream::parse_target(u, self.server.upstream_http2)?;
+        }
         for r in &self.routes {
             if r.upstream.is_empty() {
                 anyhow::bail!("route {:?} has no upstream", r.hosts);
             }
+            for u in r.upstream.iter() {
+                crate::net::upstream::parse_target(u, r.upstream_http2.unwrap_or(false))?;
+            }
+        }
+        crate::rules::parse_nets(&self.server.trusted_proxies)
+            .map_err(|e| anyhow::anyhow!("server.trusted_proxies: {e}"))?;
+        if let Some(t) = &self.tls {
+            t.entries()?;
+        }
+        if let Some(p) = &self.server.health_path
+            && !p.starts_with('/')
+        {
+            anyhow::bail!("server.health_path must start with '/'");
         }
         Ok(())
     }
 
-    /// Upstream base URL for a Host header (port stripped, case-insensitive).
-    pub fn upstream_for(&self, host: &str) -> &str {
-        let h = host.split(':').next().unwrap_or("").to_ascii_lowercase();
-        for r in &self.routes {
-            if r.hosts.iter().any(|x| host_matches(x, &h)) {
-                return &r.upstream;
-            }
+    /// Index of the `[[route]]` serving this Host header (port stripped, case-insensitive);
+    /// None = the default `server.upstream`.
+    pub fn route_for(&self, host: &str) -> Option<usize> {
+        let h = crate::net::host::normalized_host(host);
+        self.routes
+            .iter()
+            .position(|r| r.hosts.iter().any(|x| host_matches(x, &h)))
+    }
+
+    /// Upstream list for a Host header.
+    pub fn upstream_for(&self, host: &str) -> &Upstreams {
+        match self.route_for(host) {
+            Some(i) => &self.routes[i].upstream,
+            None => &self.server.upstream,
         }
-        &self.server.upstream
     }
 }
 
 fn host_matches(pattern: &str, host: &str) -> bool {
-    let p = pattern.to_ascii_lowercase();
+    let p = crate::net::host::normalized_host(pattern);
     if let Some(suffix) = p.strip_prefix("*.") {
         host.ends_with(&format!(".{suffix}"))
     } else {
@@ -70,34 +92,181 @@ fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
+/// One upstream URL or a list of them (round-robin with health checks).
+/// `"http://a"` and `["http://a", "http://b"]` are both accepted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Upstreams(pub Vec<String>);
+
+impl Upstreams {
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|u| u.trim().is_empty())
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().filter(|u| !u.trim().is_empty())
+    }
+    pub fn first(&self) -> &str {
+        self.iter().next().map(|s| s.as_str()).unwrap_or("")
+    }
+}
+
+impl From<&str> for Upstreams {
+    fn from(s: &str) -> Self {
+        Upstreams(vec![s.to_string()])
+    }
+}
+
+impl From<String> for Upstreams {
+    fn from(s: String) -> Self {
+        Upstreams(vec![s])
+    }
+}
+
+impl std::fmt::Display for Upstreams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join(", "))
+    }
+}
+
+impl Serialize for Upstreams {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if self.0.len() == 1 {
+            s.serialize_str(&self.0[0])
+        } else {
+            self.0.serialize(s)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Upstreams {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum OneOrMany {
+            One(String),
+            Many(Vec<String>),
+        }
+        Ok(match OneOrMany::deserialize(d)? {
+            OneOrMany::One(s) if s.is_empty() => Upstreams(vec![]),
+            OneOrMany::One(s) => Upstreams(vec![s]),
+            OneOrMany::Many(v) => Upstreams(v),
+        })
+    }
+}
+
+/// What to do with a parseable body (JSON, form, XML, text) that is larger than
+/// `inspect_body_bytes`, i.e. partly uninspected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum UninspectedPolicy {
+    #[default]
+    Block,
+    Log,
+    Allow,
+}
+
+/// What to do when the blocking inspection pool and its queue are full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OverloadPolicy {
+    /// Answer 503: the body cannot be inspected now.
+    #[default]
+    Block,
+    /// Forward without body inspection (logged with an `inspect-overload` finding).
+    Allow,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     /// Plain HTTP listener.
     pub listen: Option<String>,
-    /// Default upstream, e.g. "http://127.0.0.1:3000".
-    pub upstream: String,
+    /// Default upstream, e.g. "http://127.0.0.1:3000", or a list for round-robin.
+    /// `h2c://host:port` speaks HTTP/2 with prior knowledge (gRPC).
+    pub upstream: Upstreams,
     /// Hard cap on request body size (bytes); larger requests get 413.
     pub max_body_bytes: usize,
-    /// Bytes of body handed to inspectors.
+    /// Bytes of body handed to inspectors. The rest is streamed to the upstream uninspected.
     pub inspect_body_bytes: usize,
+    /// Bodies inspected beyond this size run on the blocking inspection pool.
+    pub inline_inspect_bytes: usize,
+    /// Blocking inspection threads; 0 = one per CPU.
+    pub inspect_workers: usize,
+    /// Large-body inspections allowed to wait for a worker before `inspect_overload` applies.
+    pub inspect_queue: usize,
+    pub inspect_overload: OverloadPolicy,
+    /// Parseable body (JSON, form, XML, text) larger than `inspect_body_bytes`.
+    pub uninspected_body: UninspectedPolicy,
     /// CIDRs whose X-Forwarded-For / X-Real-IP we trust for the client address.
     pub trusted_proxies: Vec<String>,
+    /// Time to the upstream's response headers.
     pub upstream_timeout_secs: u64,
+    /// Whole upstream exchange including the response body; 0 = no limit (streams, downloads).
+    pub upstream_total_timeout_secs: u64,
+    pub connect_timeout_secs: u64,
+    /// Speak HTTP/2 to http(s) upstreams (h2c prior knowledge for http://).
+    pub upstream_http2: bool,
+    /// Active health check: GET this path on every upstream target.
+    pub health_path: Option<String>,
+    pub health_interval_secs: u64,
+    /// Passive health: how long a failing target stays out of rotation.
+    pub upstream_eject_secs: u64,
+    /// Consecutive 5xx responses that eject a target; 0 = only connect errors eject.
+    pub upstream_eject_after_5xx: u32,
     /// Set the Server header on WAF-generated pages to this value.
     pub server_header: String,
+    /// Time allowed for the whole request body.
+    pub body_timeout_secs: u64,
+    /// Minimum average body upload rate (bytes/s) once the grace period has passed; 0 = off.
+    pub min_body_rate_bytes: u64,
+    pub min_body_rate_grace_secs: u64,
+    /// Time allowed for an HTTP/1 client to send the request headers.
+    pub header_timeout_secs: u64,
+    /// Open client connections across all listeners; 0 = unlimited.
+    pub max_connections: usize,
+    /// Open client connections per IP (IPv6: per /64); trusted proxies are exempt. 0 = unlimited.
+    pub max_connections_per_ip: u32,
+    /// TCP keepalive idle time for client connections; 0 = off.
+    pub tcp_keepalive_secs: u64,
+    /// On SIGTERM / Ctrl-C: time for in-flight requests and WebSockets to finish.
+    pub shutdown_grace_secs: u64,
+    pub h2_max_concurrent_streams: u32,
+    pub h2_max_header_list_bytes: u32,
+    pub h2_keepalive_timeout_secs: u64,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: Some("0.0.0.0:8080".into()),
-            upstream: String::new(),
+            upstream: Upstreams::default(),
             max_body_bytes: 16 * 1024 * 1024,
-            inspect_body_bytes: 512 * 1024,
+            inspect_body_bytes: 1024 * 1024,
+            inline_inspect_bytes: 16 * 1024,
+            inspect_workers: 0,
+            inspect_queue: 256,
+            inspect_overload: OverloadPolicy::Block,
+            uninspected_body: UninspectedPolicy::Block,
             trusted_proxies: vec![],
             upstream_timeout_secs: 60,
+            upstream_total_timeout_secs: 0,
+            connect_timeout_secs: 5,
+            upstream_http2: false,
+            health_path: None,
+            health_interval_secs: 10,
+            upstream_eject_secs: 10,
+            upstream_eject_after_5xx: 5,
             server_header: "denali".into(),
+            body_timeout_secs: 30,
+            min_body_rate_bytes: 1024,
+            min_body_rate_grace_secs: 5,
+            header_timeout_secs: 15,
+            max_connections: 10_000,
+            max_connections_per_ip: 256,
+            tcp_keepalive_secs: 60,
+            shutdown_grace_secs: 20,
+            h2_max_concurrent_streams: 256,
+            h2_max_header_list_bytes: 64 * 1024,
+            h2_keepalive_timeout_secs: 20,
         }
     }
 }
@@ -105,8 +274,47 @@ impl Default for ServerConfig {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TlsConfig {
     pub listen: String,
+    /// Either one PEM path (with `key`), or `[[tls.cert]]` entries selected by SNI:
+    /// `hosts = ["a.example.com", "*.example.org"], cert = "...", key = "..."`.
+    /// The entry without `hosts` is the default (else the first entry).
+    pub cert: CertSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CertSource {
+    Path(String),
+    List(Vec<SniCert>),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SniCert {
+    #[serde(default)]
+    pub hosts: Vec<String>,
     pub cert: String,
     pub key: String,
+}
+
+impl TlsConfig {
+    /// Every certificate entry; a single `cert`/`key` pair becomes the default entry.
+    pub fn entries(&self) -> anyhow::Result<Vec<SniCert>> {
+        match &self.cert {
+            CertSource::Path(c) => {
+                let key = self.key.clone().ok_or_else(|| {
+                    anyhow::anyhow!("tls.key is required with tls.cert = \"path\"")
+                })?;
+                Ok(vec![SniCert {
+                    hosts: vec![],
+                    cert: c.clone(),
+                    key,
+                }])
+            }
+            CertSource::List(v) if v.is_empty() => anyhow::bail!("tls: no [[tls.cert]] entries"),
+            CertSource::List(v) => Ok(v.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,7 +323,11 @@ pub struct WafConfig {
     pub mode: Mode,
     /// Anomaly score at or above which a request is blocked.
     pub block_threshold: u32,
-    /// Score at or above which a request is logged (but allowed).
+    /// Score at or above which a request is logged (but allowed). Any finding other than a
+    /// low-signal `bot-suspicion` notice is logged regardless of its score; a request whose only
+    /// findings are such notices is logged only when their total reaches this threshold.
+    /// Default 4: above the largest suspicion score (3), so plain HTTP-library traffic
+    /// (okhttp, axios, Dart) is counted as allowed instead of flooding the audit log.
     pub log_threshold: u32,
 }
 
@@ -124,7 +336,7 @@ impl Default for WafConfig {
         Self {
             mode: Mode::Block,
             block_threshold: 5,
-            log_threshold: 1,
+            log_threshold: 4,
         }
     }
 }
@@ -133,5 +345,71 @@ impl Default for WafConfig {
 pub struct RouteConfig {
     /// Exact hosts or "*.example.com" wildcards.
     pub hosts: Vec<String>,
-    pub upstream: String,
+    /// One URL or a list (round-robin with health checks).
+    pub upstream: Upstreams,
+    /// Overrides `server.upstream_http2` for this route.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_http2: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upstream_string_or_list() {
+        let c = Config::parse("[server]\nupstream = \"http://a:1\"\n").unwrap();
+        assert_eq!(c.server.upstream.0, vec!["http://a:1"]);
+        let c = Config::parse(
+            "[server]\nupstream = [\"http://a:1\", \"h2c://b:2\"]\n[[route]]\nhosts = [\"x.test\"]\nupstream = [\"http://c:3\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.server.upstream.0.len(), 2);
+        assert_eq!(c.upstream_for("x.test:8080").first(), "http://c:3");
+        assert!(Config::parse("[server]\nupstream = \"ftp://a\"\n").is_err());
+        assert!(Config::parse("[server]\nupstream = []\n").is_err());
+    }
+
+    #[test]
+    fn ipv6_host_routing() {
+        let c = Config::parse(
+            "[server]\nupstream = \"http://d:1\"\n[[route]]\nhosts = [\"::1\"]\nupstream = \"http://v6:1\"\n[[route]]\nhosts = [\"*.Example.com\"]\nupstream = \"http://w:1\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.upstream_for("[::1]:8080").first(), "http://v6:1");
+        assert_eq!(c.upstream_for("[::1]").first(), "http://v6:1");
+        assert_eq!(c.upstream_for("a.EXAMPLE.com:443").first(), "http://w:1");
+        assert_eq!(c.upstream_for("example.com").first(), "http://d:1");
+    }
+
+    #[test]
+    fn tls_single_and_sni_forms() {
+        let c = Config::parse(
+            "[server]\nupstream = \"http://d:1\"\n[tls]\nlisten = \"0:443\"\ncert = \"/c.pem\"\nkey = \"/k.pem\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.tls.unwrap().entries().unwrap().len(), 1);
+        let c = Config::parse(
+            "[server]\nupstream = \"http://d:1\"\n[tls]\nlisten = \"0:443\"\n[[tls.cert]]\nhosts = [\"a.test\"]\ncert = \"/a.pem\"\nkey = \"/a.key\"\n[[tls.cert]]\ncert = \"/d.pem\"\nkey = \"/d.key\"\n",
+        )
+        .unwrap();
+        let e = c.tls.unwrap().entries().unwrap();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].hosts, vec!["a.test"]);
+        assert!(
+            Config::parse(
+                "[server]\nupstream = \"http://d:1\"\n[tls]\nlisten = \"0:443\"\ncert = \"/c.pem\"\n"
+            )
+            .is_err(),
+            "key required"
+        );
+    }
+
+    #[test]
+    fn bad_trusted_proxies_fail_validation() {
+        assert!(
+            Config::parse("[server]\nupstream = \"http://d:1\"\ntrusted_proxies = [\"nope\"]\n")
+                .is_err()
+        );
+    }
 }
