@@ -12,9 +12,11 @@ UP=127.0.0.1:37190
 taskset -c 4-7 "$ROOT/target/release/examples/bench_upstream" $UP 2>/dev/null & UPID=$!
 trap 'kill $UPID 2>/dev/null' EXIT
 sleep 0.5
-port=${PORT_BASE:-37200}
+# Keep listen ports below the ephemeral range (32768+): blazehttp opens ~34k client sockets whose
+# TIME_WAIT source ports would otherwise collide with the next WAF's listener.
+port=${PORT_BASE:-29200}
 for waf in $WAFS; do
-  for pl in 1 2; do
+  for pl in ${PLS:-1 2}; do
     port=$((port+1))
     if [ "$waf" = safeline ]; then
       # SafeLine is configured in its own console (application "bench-payload-suites": :37103 -> $UP,

@@ -28,7 +28,9 @@ start_front() {
     direct) J=$JUICE; D=$DVWA ;;
     safeline) J=37101; D=37102 ;;   # applications configured in the SafeLine console
     denali|coraza|modsec)
-      local base; base=$((37120 + $(case $1 in denali) echo 0;; coraza) echo 10;; modsec) echo 20;; esac)))
+      # Ports below the ephemeral range (32768+), so client sockets in TIME_WAIT cannot collide.
+      local base=29120
+      case $1 in coraza) base=29130 ;; modsec) base=29140 ;; esac
       J=$((base+1)); D=$((base+2))
       if [ "$1" = denali ]; then
         # Realistic defaults: block mode, bot defence and rate limits on (not the payload-suite profile).

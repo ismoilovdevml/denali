@@ -8,7 +8,7 @@
 set -uo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=${OUT:?}; mkdir -p "$OUT"; OHA=${OHA:-/data/denali/.cargo/bin/oha}; SOAK_MIN=${SOAK_MIN:-60}
-UP=127.0.0.1:37890; HTTP=127.0.0.1:37880; TLS=127.0.0.1:37881
+UP=127.0.0.1:29890; HTTP=127.0.0.1:29880; TLS=127.0.0.1:29881
 log() { echo "[$(date +%T)] $*"; }
 taskset -c 4-7 "$ROOT/target/release/examples/bench_upstream" $UP 2>/dev/null &
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=bench.local" \
