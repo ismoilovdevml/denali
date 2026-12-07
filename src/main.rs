@@ -148,7 +148,7 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
             state.audit.flush().await;
             return Err(e);
         }
-        _ = tokio::signal::ctrl_c() => tracing::info!("shutting down"),
+        _ = shutdown_signal() => tracing::info!("shutting down"),
     }
     state.audit.flush().await;
     Ok(())
@@ -203,4 +203,20 @@ fn inspect(
         }))?
     );
     Ok(())
+}
+
+/// Ctrl-C, or SIGTERM from systemd / Docker.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut term) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
