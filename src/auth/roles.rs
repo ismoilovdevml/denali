@@ -64,12 +64,15 @@ pub enum Action {
     ReloadConfig,
     /// View or change identity providers, role mappings and other users' sessions.
     ManageAuth,
+    /// Create, list and revoke your own API tokens (admins: everyone's). The token role can never
+    /// exceed the creator's role.
+    ManageOwnTokens,
 }
 
 impl Action {
     pub fn min_role(self) -> Role {
         match self {
-            Action::Read | Action::ReadAudit => Role::Viewer,
+            Action::Read | Action::ReadAudit | Action::ManageOwnTokens => Role::Viewer,
             Action::Export
             | Action::Analyze
             | Action::ManageBans
@@ -133,6 +136,10 @@ pub const ENDPOINTS: &[EndpointRule] = &[
     ep("POST", "/api/reload", Action::ReloadConfig),
     ep("GET", "/api/config", Action::ReadConfig),
     ep("GET", "/api/audit", Action::ReadAudit),
+    // Personal API tokens (ownership is checked by the handler).
+    ep("GET", "/api/tokens", Action::ManageOwnTokens),
+    ep("POST", "/api/tokens", Action::ManageOwnTokens),
+    ep("DELETE", "/api/tokens/*", Action::ManageOwnTokens),
     // Identity management.
     ep("GET", "/api/identity/*", Action::ManageAuth),
     ep("PUT", "/api/identity/*", Action::ManageAuth),

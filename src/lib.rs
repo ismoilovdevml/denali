@@ -7,6 +7,7 @@ pub mod bot;
 pub mod cluster;
 pub mod config;
 pub mod core;
+pub mod ctl;
 pub mod detect;
 pub mod doctor;
 pub mod geo;

@@ -7,7 +7,7 @@ export function render(root, ctx) {
   ctx.setHeader('Settings', 'Look and feel, enforcement mode, changes made in the console, configuration and audit trail.');
   const panel = h('div', { class: 'col gap16', role: 'tabpanel', id: 'settings-panel' });
   const tabs = h('div', { class: 'tabs glass-dark', role: 'tablist', 'aria-label': 'Settings sections' });
-  const TABS = [['appearance', 'Appearance'], ['protection', 'Protection'], ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy'], ...(store.authRequired && can('manage_auth') ? [['identity', 'Identity']] : [])];
+  const TABS = [['appearance', 'Appearance'], ['protection', 'Protection'], ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy'], ...(store.authRequired ? [['tokens', 'API tokens']] : []), ...(store.authRequired && can('manage_auth') ? [['identity', 'Identity']] : [])];
   if (!TABS.some((t) => t[0] === tab)) tab = 'appearance';
   const btns = TABS.map(([k, l], i) => {
     const b = h('button', { class: 'seg-tab', type: 'button', role: 'tab', id: 'tab-' + k, 'aria-controls': 'settings-panel', 'aria-selected': String(k === tab), tabindex: k === tab ? '0' : '-1', text: l, dataset: k === 'config' ? { need: 'read_config' } : undefined });
@@ -26,7 +26,7 @@ export function render(root, ctx) {
     tab = k;
     for (const b of btns) { const on = b.id === 'tab-' + k; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; }
     panel.setAttribute('aria-labelledby', 'tab-' + k);
-    ({ appearance, protection, config, audit, sinks, identity })[k]();
+    ({ appearance, protection, config, audit, sinks, tokens, identity })[k]();
   }
 
   function appearance() {
@@ -158,6 +158,65 @@ export function render(root, ctx) {
             h('dt', { text: 'Loaded at start' }), h('dd', { text: per.loaded_ms ? `snapshot from ${fmtTime(per.loaded_snapshot_saved_ms, true)}` : 'no snapshot' }),
             per.last_error ? h('dt', { text: 'Last error' }) : null, per.last_error ? h('dd', { class: 'sink-err', text: per.last_error }) : null))));
     sinkTimer = setInterval(() => { if (tab === 'sinks' && panel.isConnected && !document.hidden) sinks(); else if (!panel.isConnected) clearInterval(sinkTimer); }, 5000);
+  }
+
+  // ---------------------------------------------------------------- personal API tokens
+  async function tokens(fresh) {
+    clearInterval(sinkTimer);
+    let t;
+    try { t = await api('/api/tokens'); } catch (e) { mount(panel, h('p', { class: 'form-err', text: e.message })); return; }
+    if (tab !== 'tokens') return;
+    const set = t.settings || {};
+    const ROLES = ['viewer', 'operator', 'admin'];
+    const mine = ROLES.slice(0, ROLES.indexOf(t.your_role) + 1);
+    const name = h('input', { type: 'text', placeholder: 'ci-deploy', maxlength: 64, required: true, 'aria-label': 'Token name' });
+    const role = h('select', { 'aria-label': 'Token role' }, mine.map((r) => h('option', { value: r, text: r, selected: r === 'viewer' })));
+    const days = h('input', { type: 'number', min: set.allow_non_expiring ? 0 : 1, max: set.max_expiry_days, value: set.default_expiry_days, 'aria-label': 'Expires in days', style: { width: '110px' } });
+    const ferr = h('p', { class: 'form-err', role: 'alert' });
+    const createBtn = h('button', { class: 'btn primary', type: 'submit', disabled: !t.can_create }, icon('plus', 15), 'Create token');
+    const form = h('form', { class: 'row wrap gap12' },
+      h('label', { class: 'field grow' }, h('span', { text: 'Name' }), name),
+      h('label', { class: 'field' }, h('span', { text: 'Role' }), role),
+      h('label', { class: 'field' }, h('span', { text: 'Expires in (days)' }), days),
+      h('div', { class: 'field' }, h('span', { text: ' ' }), createBtn));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      ferr.textContent = '';
+      createBtn.disabled = true;
+      try {
+        const r = await api('/api/tokens', { method: 'POST', json: { name: name.value, role: role.value, expires_in_days: Number(days.value) } });
+        await tokens(r);
+      } catch (x) { ferr.textContent = x.message; createBtn.disabled = false; }
+    });
+    // The new token, shown once.
+    const shown = fresh && fresh.token ? h('section', { class: 'glass card card-in', role: 'status' },
+      h('div', null, h('h2', { text: `Token “${fresh.name}” created` }), h('p', { class: 'card-sub', text: 'Copy it now. It is not shown again and cannot be recovered; if it is lost, revoke it and create another.' })),
+      h('div', { class: 'row wrap gap12' }, h('code', { class: 'mono grow', text: fresh.token }), h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(fresh.token) }, icon('copy', 15), 'Copy')),
+      h('p', { class: 'small muted', text: `Use it as: Authorization: Bearer ${fresh.token.slice(0, 18)}…   or   DENALI_TOKEN=… denali ctl status` })) : null;
+    const rows = t.tokens.map((x) => h('tr', null,
+      h('td', null, h('b', { text: x.name }), h('div', { class: 'small muted mono', text: x.prefix + '…' })),
+      t.all ? h('td', { class: 'small' }, h('span', { text: x.owner.display_name || x.owner.username }), h('div', { class: 'muted mono', text: x.owner.provider })) : null,
+      h('td', null, h('span', { class: 'role-chip', text: x.role })),
+      h('td', null, h('span', { class: 'tag', text: x.status })),
+      h('td', { class: 'small nowrap', text: fmtTime(x.created_ms, true) }),
+      h('td', { class: 'small nowrap', text: x.expires_ms ? fmtTime(x.expires_ms, true) : 'never' }),
+      h('td', { class: 'small nowrap', text: x.last_used_ms ? `${fmtAgo(x.last_used_ms)} · ${x.last_ip}` : 'never' }),
+      h('td', { class: 'right' }, x.status === 'revoked' ? null : h('button', { class: 'btn sm danger', type: 'button', text: 'Revoke', 'aria-label': `Revoke token ${x.name}`, onclick: async () => {
+        if (!(await confirmBox(`Revoke “${x.name}”?`, 'Anything using this token gets 401 from its next request. This cannot be undone.', 'Revoke', true))) return;
+        try { await api('/api/tokens/' + encodeURIComponent(x.id), { method: 'DELETE' }); toast('Token revoked'); tokens(); } catch (e) { toast(e.message, true); }
+      } }))));
+    const heads = ['Name', ...(t.all ? ['Owner'] : []), 'Role', 'Status', 'Created', 'Expires', 'Last used'];
+    mount(panel,
+      shown,
+      h('section', { class: 'glass card card-in' },
+        h('div', null, h('h2', { text: 'Create an API token' }), h('p', { class: 'card-sub', text: `For scripts and denali ctl. A token acts as you, with the role you pick (at most your own, ${t.your_role}). Lifetime up to ${set.max_expiry_days} days${set.allow_non_expiring ? '; 0 = never expires' : ''}. Every change made with it is written to the audit trail with your name and the token id.` })),
+        t.enabled ? (t.can_create ? form : h('p', { class: 'small muted', text: 'Tokens are created from a console session or with the break-glass admin token, not with another API token.' })) : h('p', { class: 'small muted', text: 'API tokens are turned off ([auth.api_tokens] enabled = false).' }),
+        ferr),
+      h('section', { class: 'glass card card-in' },
+        h('div', null, h('h2', { text: t.all ? `All API tokens (${t.tokens.length})` : `Your API tokens (${t.tokens.length})` }), h('p', { class: 'card-sub', text: `${t.persisted ? 'Stored as SHA-256 hashes only' : 'Not persisted (memory only)'}${t.replicated ? '; created and revoked tokens reach every cluster node' : ''}. “Sign out everywhere” can revoke them too.` })),
+        t.tokens.length ? h('div', { class: 'table-wrap' }, h('table', null,
+          h('thead', null, h('tr', null, heads.map((x) => h('th', { text: x })), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
+          h('tbody', null, rows))) : h('p', { class: 'empty', text: 'No API tokens yet.' })));
   }
 
   // ---------------------------------------------------------------- identity (admin)

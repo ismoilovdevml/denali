@@ -141,11 +141,16 @@ pub struct EventFilter {
     pub limit: Option<usize>,
     /// ISO country code (needs GeoIP).
     pub country: Option<String>,
+    /// Only events at or after this time (Unix ms).
+    pub since_ms: Option<u64>,
 }
 
 impl EventFilter {
     /// True when the event passes every set condition. `action` accepts a comma list and "!allow".
     pub fn matches(&self, ev: &Event) -> bool {
+        if self.since_ms.is_some_and(|s| ev.ts_ms < s) {
+            return false;
+        }
         if let Some(a) = self.action.as_deref().filter(|s| !s.is_empty()) {
             let act = ev.action.as_str();
             let ok = a.split(',').map(str::trim).any(|x| match x {

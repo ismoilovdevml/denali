@@ -366,7 +366,8 @@ async function signOut() {
 async function signOutEverywhere() {
   const ok = await confirmBox('Sign out everywhere?', 'Ends every session of your account, in every browser, including this one.', 'Sign out everywhere', true);
   if (!ok) return;
-  try { await api('/api/session/logout-everywhere', { method: 'POST' }); } catch { /* gone */ }
+  const revoke = await confirmBox('Also revoke your API tokens?', 'Scripts and tools that use your personal API tokens stop working at once. Choose Cancel to keep the tokens and only end the browser sessions.', 'Revoke my tokens too', true);
+  try { await api('/api/session/logout-everywhere' + (revoke ? '?revoke_tokens=1' : ''), { method: 'POST' }); } catch { /* gone */ }
   store.csrf = null;
   store.session = null;
   showLogin('Signed out on every device.');

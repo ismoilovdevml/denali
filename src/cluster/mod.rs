@@ -693,6 +693,17 @@ impl Cluster {
         self.emit(vec![c]);
     }
 
+    /// An API token was created, revoked (`value` = record) or purged (`Value::Null`) here.
+    pub fn record_token(&self, id: &str, value: Value) {
+        let c = Change {
+            key: format!("{}{id}", keys::TOK),
+            value,
+            hlc: self.clock.tick(now_ms()),
+        };
+        self.store.lock().merge(c.clone());
+        self.emit(vec![c]);
+    }
+
     pub fn record_overrides(&self, prev: &Overrides, next: &Overrides) {
         let mut s = self.store.lock();
         let changes = keys::diff_edit(prev, next, &s, || self.clock.tick(now_ms()));
@@ -716,6 +727,19 @@ impl Cluster {
             }
         }
         self.apply_overrides_from_store("seed");
+        // API tokens: fold the local file in as writes made when each record last changed, then
+        // take the merged store as the truth (revocations made while this node was down win).
+        {
+            let mut s = self.store.lock();
+            for r in self.state.auth.tokens.list() {
+                s.merge(Change {
+                    key: format!("{}{}", keys::TOK, r.id),
+                    value: r.replicated_json(),
+                    hlc: Hlc::new(r.updated_ms, 0, &self.node),
+                });
+            }
+        }
+        self.apply_tokens_from_store(None);
         // The ban table was filled from the overrides file by AppState::new; the store decides.
         let now = now_ms();
         let bans: Vec<(IpAddr, Option<crate::admin::overrides::SavedBan>)> = self
@@ -739,6 +763,29 @@ impl Cluster {
             }
         }
         Ok(())
+    }
+
+    /// Apply `tok/` entries of the store to the local token list (`only` = these keys, else all).
+    fn apply_tokens_from_store(&self, only: Option<&[String]>) {
+        let entries: Vec<(String, Value)> = {
+            let s = self.store.lock();
+            match only {
+                Some(keys) => keys
+                    .iter()
+                    .filter_map(|k| s.get(k).map(|e| (k.clone(), e.value.clone())))
+                    .collect(),
+                None => s
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(keys::TOK))
+                    .map(|(k, e)| (k.clone(), e.value.clone()))
+                    .collect(),
+            }
+        };
+        for (k, v) in entries {
+            if let Some(id) = k.strip_prefix(keys::TOK) {
+                self.state.auth.tokens.apply_replicated(id, &v);
+            }
+        }
     }
 
     /// Rewrite the console overrides from the store when they differ. Returns true when changed.
@@ -785,6 +832,7 @@ impl Cluster {
         let (mut applied, mut ignored, mut rejected) = (0, 0, 0);
         let mut ov_keys = Vec::new();
         let mut ban_ips = BTreeSet::new();
+        let mut tok_keys = Vec::new();
         self.stats
             .received
             .fetch_add(changes.len() as u64, Ordering::Relaxed);
@@ -813,14 +861,16 @@ impl Cluster {
                 let was_ov = s
                     .get(&c.key)
                     .is_some_and(|e| keys::in_override_space(&c.key, &e.value));
-                let is_ov =
-                    !c.key.starts_with(keys::BAN) || keys::in_override_space(&c.key, &c.value);
+                let is_ov = keys::in_override_space(&c.key, &c.value);
                 let key = c.key.clone();
                 self.clock.observe(&c.hlc);
                 if s.merge(c) {
                     applied += 1;
                     if was_ov || is_ov {
                         ov_keys.push(key.clone());
+                    }
+                    if key.starts_with(keys::TOK) {
+                        tok_keys.push(key.clone());
                     }
                     if let Some(ip) = key.strip_prefix(keys::BAN).and_then(|s| s.parse().ok()) {
                         ban_ips.insert(ip);
@@ -853,6 +903,9 @@ impl Cluster {
                     self.state.bot.forget(ip);
                 }
             }
+        }
+        if !tok_keys.is_empty() {
+            self.apply_tokens_from_store(Some(&tok_keys));
         }
         if !ov_keys.is_empty() && !self.apply_overrides_from_store(origin) {
             ov_keys.clear();

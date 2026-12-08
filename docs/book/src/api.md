@@ -1,0 +1,155 @@
+# Admin API and API tokens
+
+The admin listener (`[admin] listen`, default `127.0.0.1:9090`) serves the console, the JSON API
+under `/api/`, and `/metrics`. Everything the console does goes through this API, so anything you can
+click you can also script, with `curl` or with [`denali ctl`](cli.md).
+
+## Credentials
+
+| Credential | Who | Role | CSRF header |
+|---|---|---|---|
+| Session cookie (`POST /login`, OIDC, LDAP) | a person in a browser | from the role mapping | required on every change (`X-Denali-CSRF`) |
+| `Authorization: Bearer dnl_...` | a script acting for one account | the token's role | not needed |
+| `Authorization: Bearer <admin.token>` | break-glass | `admin` | not needed |
+| none | only when no sign-in method is configured, loopback only | `admin` | required on every change |
+
+Bearer requests carry no cookie, so a browser cannot be tricked into sending them (no CSRF), but the
+role check applies exactly as for a session.
+
+## Personal API tokens
+
+A signed-in user creates tokens for scripts, CI jobs and `denali ctl` in the console (**Settings →
+API tokens**) or through the API. Each token belongs to the account that created it.
+
+* **Format:** `dnl_<id>_<secret>`, e.g. `dnl_3f9a0c1b7d2e_V7q...` (60 characters). `id` is 12 hex
+  characters and is public: it appears in listings and in the audit trail. `secret` is 43 base62
+  characters, 256 bits from the operating system's random generator. The fixed `dnl_` prefix lets
+  secret scanners (GitHub push protection, gitleaks, trufflehog) recognise a leaked Denali token;
+  a pattern is `dnl_[0-9a-f]{12}_[0-9A-Za-z]{43}`.
+* **Shown once.** The token is in the answer to the create request and nowhere else. Denali stores
+  only a SHA-256 hash of it (a 256-bit random secret needs no slow password hash) and compares
+  hashes in constant time.
+* **Role ceiling.** A token's role is at most the creator's role when it is created: a viewer can make
+  viewer tokens, an operator viewer or operator tokens. The default role is `viewer`.
+* **Expiry.** Default 90 days (`auth.api_tokens.default_expiry_days`), at most 365
+  (`max_expiry_days`). Tokens that never expire are refused unless
+  `auth.api_tokens.allow_non_expiring = true`.
+* **Who can create.** A console session (OIDC, LDAP or break-glass sign-in) or the break-glass
+  `admin.token` as a bearer. An API token cannot create tokens, so a stolen token cannot extend its own
+  lifetime. With no sign-in method configured (open loopback mode) there are no tokens.
+* **Stops working** when it expires, is revoked, when its owner's sign-in provider is removed from
+  the config, or when `auth.api_tokens.enabled = false`. Live event streams opened with a token end at
+  their next heartbeat (15 s) after that.
+* **Not re-checked against the IdP.** Denali cannot ask an OIDC provider or directory about a user on
+  every API call. If someone leaves or is demoted, revoke their tokens (an admin sees every token), or
+  have them use **Sign out everywhere** and choose to revoke their tokens too.
+
+### Endpoints
+
+```text
+GET    /api/tokens          your tokens (admins: everyone's), settings
+POST   /api/tokens          {"name": "ci-deploy", "role": "operator", "expires_in_days": 30}
+DELETE /api/tokens/{id}     revoke (owner or admin)
+POST   /api/session/logout-everywhere?revoke_tokens=1
+```
+
+Create (here with the break-glass token, from a machine that holds it):
+
+```sh
+curl -sS -X POST https://waf-admin.example.com/api/tokens \
+  -H "Authorization: Bearer $(cat /etc/denali/admin.token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"ci-deploy","role":"operator","expires_in_days":30}'
+```
+
+```json
+{
+  "id": "3f9a0c1b7d2e",
+  "name": "ci-deploy",
+  "role": "operator",
+  "owner": { "subject": "break-glass", "provider": "break-glass", "username": "break-glass", ... },
+  "created_ms": 1765200000000,
+  "expires_ms": 1767792000000,
+  "status": "active",
+  "token": "dnl_3f9a0c1b7d2e_...",
+  "warning": "Store this token now: it is not shown again."
+}
+```
+
+Use it:
+
+```sh
+export DENALI_TOKEN=dnl_3f9a0c1b7d2e_...
+curl -sS -H "Authorization: Bearer $DENALI_TOKEN" https://waf-admin.example.com/api/stats
+curl -sS -X POST -H "Authorization: Bearer $DENALI_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"ip":"203.0.113.7","secs":3600,"reason":"credential stuffing"}' \
+  https://waf-admin.example.com/api/bans
+curl -sS -X DELETE -H "Authorization: Bearer $DENALI_TOKEN" \
+  https://waf-admin.example.com/api/tokens/3f9a0c1b7d2e
+```
+
+`GET /api/session` with a token shows who it acts as (`user`, `role`, `token.id`).
+
+### Audit trail
+
+Every change made with a token is written to the hash-chained audit log like a console change, with
+the owner and the token id as the actor, for example
+`203.0.113.20 (alice via corp-sso, operator, token 3f9a0c1b7d2e)`. Creating and revoking tokens are
+recorded as `auth.token_created`, `auth.token_revoked` and `auth.tokens_revoked` (sign out everywhere);
+a refused token whose id exists (expired, revoked, wrong secret) as `auth.token_rejected`. Reads are
+not recorded. The token itself never reaches a log, the audit chain, an export or a SIEM sink: the
+audit redactor replaces anything shaped like `dnl_<hex>_<secret>` in queries and finding evidence with
+`[REDACTED]`.
+
+### Failed attempts
+
+Failed `Authorization: Bearer` attempts (API tokens and the break-glass token) count per client IP:
+after `auth.max_failures_per_ip` (default 10) failures within `auth.lockout_secs` (default 300 s), every
+bearer request from that IP gets `429 Too Many Requests` with `Retry-After`, even with a valid token,
+until the window passes. Browser sessions are not affected.
+
+### Storage and clusters
+
+Tokens are saved to `denali-tokens.json` next to the console state file (`denali-console.json`, see
+`[admin] state_file`): mode 0600, replaced atomically. The file holds hashes, names, owners, roles and
+times, never a token. The last use (time and client IP) is kept per node and written at most once a
+minute per token. Without a state file (no audit path and no config path) tokens live in memory only.
+
+With `[cluster]`, token records replicate like bans and console rules (key `tok/<id>`): a token created
+on one node works on every node, and a revocation reaches every node within one sync round. A
+revocation is never undone by a merge, even from a node that was partitioned while it happened. Usage
+(`last_used`) is per node. Tokens that expired more than 30 days ago are removed hourly.
+
+## Role matrix
+
+The minimum role for each endpoint. Higher roles can do everything lower roles can. Endpoints not
+in the table need `admin`.
+
+| Endpoint | viewer | operator | admin |
+|---|:-:|:-:|:-:|
+| `GET /api/stats`, `/api/events`, `/api/events/stream`, `/api/events/{id}`, `/api/bans`, `/api/geo`, `/api/system`, `/api/bot`, `/api/rules`, `/api/cluster`, `/api/overrides`, `/api/mode`, `/metrics` | yes | yes | yes |
+| `GET /api/audit`, `/api/sinks` | yes | yes | yes |
+| `GET/POST /api/tokens`, `DELETE /api/tokens/{id}` (own tokens; admins all) | yes | yes | yes |
+| `POST /api/bans`, `DELETE /api/bans/{ip}` | | yes | yes |
+| `PUT /api/bot/policy` | | yes | yes |
+| `POST/PUT/DELETE /api/rules...` | | yes | yes |
+| `POST /api/rules/dry-run`, `/api/rules/toml`, `/api/inspect` | | yes | yes |
+| `PUT /api/mode`, `DELETE /api/overrides` | | yes | yes |
+| `GET /api/export`, `/api/report` | | yes | yes |
+| `GET /api/config`, `POST /api/reload` | | | yes |
+| `/api/identity/*` (providers, LDAP test, sessions) | | | yes |
+
+The same table is served by `GET /api/identity/providers` (`endpoints`) and enforced by
+`auth::required_action`.
+
+## Security notes
+
+* Keep the admin listener private (loopback, a management network, or behind a reverse proxy with
+  TLS). Tokens are bearer credentials: anyone holding one acts as its owner until it expires.
+* Give scripts the lowest role that works and the shortest lifetime you can live with; one token
+  per script, so revoking one does not break the others.
+* Store tokens in a secret manager or a 0600 file, not in shell history or a command line (`ps`
+  shows arguments to every local user). `denali ctl` reads `DENALI_TOKEN`, `--token-file` or its
+  0600 `ctl.toml`.
+* If a token leaks, revoke it (`denali ctl tokens revoke <id>` or the console): it is refused on its
+  next request on every node.

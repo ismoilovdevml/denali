@@ -389,7 +389,7 @@ export function applyCoverage(group, st, current, fallback = '7d') {
 export const ROLE_OF = {
   read: 'viewer', read_audit: 'viewer', export: 'operator', analyze: 'operator', manage_bans: 'operator',
   manage_policies: 'operator', manage_rules: 'operator', set_mode: 'operator', clear_overrides: 'operator',
-  read_config: 'admin', reload_config: 'admin', manage_auth: 'admin',
+  read_config: 'admin', reload_config: 'admin', manage_auth: 'admin', manage_own_tokens: 'viewer',
 };
 const ACTION_TEXT = {
   export: 'download exports and reports', analyze: 'run the rule test tools', manage_bans: 'ban or unban IPs',

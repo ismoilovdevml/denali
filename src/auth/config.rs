@@ -79,6 +79,8 @@ pub struct AuthConfig {
     pub oidc: Vec<OidcConfig>,
     #[serde(deserialize_with = "one_or_many")]
     pub ldap: Vec<LdapConfig>,
+    /// Personal API access tokens (`[auth.api_tokens]`).
+    pub api_tokens: super::tokens::TokensConfig,
 }
 
 impl Default for AuthConfig {
@@ -95,6 +97,7 @@ impl Default for AuthConfig {
             lockout_secs: 300,
             oidc: vec![],
             ldap: vec![],
+            api_tokens: Default::default(),
         }
     }
 }
@@ -385,6 +388,7 @@ impl AuthConfig {
         if self.max_sessions == 0 || self.max_sessions_per_user == 0 {
             bail!("auth.max_sessions and auth.max_sessions_per_user must be positive");
         }
+        self.api_tokens.validate()?;
         let mut ids = std::collections::HashSet::new();
         ids.insert(super::BREAK_GLASS_ID.to_string());
         if let Some(u) = &self.public_url {

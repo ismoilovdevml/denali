@@ -25,6 +25,8 @@
 - [SIEM sinks](siem.md)
 - [Observability: logs, metrics, alerts](observability.md)
 - [SSO](sso.md)
+- [Admin API and API tokens](api.md)
+- [Command line: denali ctl](cli.md)
 - [Troubleshooting: check and doctor](troubleshooting.md)
 
 # Reference

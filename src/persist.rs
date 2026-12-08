@@ -52,6 +52,34 @@ fn create_private(path: &Path, new: bool) -> std::io::Result<File> {
     o.open(path)
 }
 
+/// Replace `path` atomically with `data`: a 0600 temp file in the same directory (created with that
+/// mode, never wider), fsync, rename, fsync the directory. Callers serialize concurrent writers.
+pub fn write_private_atomic(path: &Path, data: &[u8]) -> anyhow::Result<()> {
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(".tmp-{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    {
+        let mut f = create_private(&tmp, true)?;
+        f.write_all(data)?;
+        f.write_all(b"\n")?;
+        f.sync_all()?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow::anyhow!("{}: {e}", path.display()));
+    }
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
 fn open_append(path: &Path) -> std::io::Result<File> {
     let mut o = OpenOptions::new();
     o.append(true).create(true);

@@ -68,8 +68,19 @@ fn patterns() -> &'static Regex {
     })
 }
 
+/// Denali API tokens (`dnl_<12 hex>_<43 base62>`, see `crate::auth::tokens`): always secret.
+fn api_token() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"dnl_[0-9a-f]{8,32}_[0-9A-Za-z]{20,}").expect("token pattern compiles")
+    })
+}
+
 /// Should this matched run be treated as a secret?
 fn looks_secret(m: &str) -> bool {
+    if m.contains("dnl_") && api_token().is_match(m) {
+        return true;
+    }
     if m.starts_with("eyJ") && m.matches('.').count() >= 2 {
         return true;
     }
@@ -381,6 +392,22 @@ mod tests {
             "p=/usr/share/nginx/html/index2024.html/AAAA",
         ] {
             assert_eq!(r.query(keep), keep);
+        }
+        // Denali API tokens, whatever their letters happen to be (no digits, all lower case...).
+        for t in [
+            "dnl_0123456789ab_abcdefghijklmnopqrstuvwxyzabcdefghijklmnopq",
+            "dnl_0123456789ab_ABCDEFGHIJKLMNOPQRSTUVWXYZABCDEFGHIJKLMNOPQ",
+            "dnl_aaaaaaaaaaaa_0123456789012345678901234567890123456789012",
+        ] {
+            assert_eq!(r.query(&format!("q={t}")), "q=[REDACTED]", "{t}");
+            assert_eq!(
+                r.query(&format!("next=/x&msg=leaked:{t}")),
+                "next=/x&msg=leaked:[REDACTED]"
+            );
+            assert_eq!(
+                r.patterns(&format!("Bearer {t} end")),
+                "Bearer [REDACTED] end"
+            );
         }
         let off = Redactor::new(false, &[]);
         let mut e = Event {
