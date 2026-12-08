@@ -7,7 +7,8 @@ Run several Denali nodes behind one load balancer and keep them consistent:
 | Bans (automatic and console) | per node | replicated |
 | Console changes: mode, AI policy, bot switches, under-attack mode, console rules | per node | replicated |
 | Challenge passes | valid on every node only with the same `bot.challenge_secret` | the same secret is **required** |
-| Rate limits | per node | per node, optionally divided by the live node count |
+| Used challenge solutions (one-time use) | per node | per node, **not replicated** (see [Limits](#limits)) |
+| Rate limits | per node | per node, optionally divided by the live node count; counters are **not shared** |
 | Events, statistics, audit log | per node | per node |
 | `denali.toml` | per node | per node (distribute it with your config management) |
 
@@ -24,6 +25,7 @@ node_name = "edge-1"                     # unique; default: host name
 peers = ["https://10.0.0.11:9444", "https://10.0.0.12:9444", "https://10.0.0.13:9444"]
 token_file = "/etc/denali/cluster.token" # same 16+ character token on every node
 listen = "0.0.0.0:9444"
+max_connections = 128                    # open connections on listen at once (default 128)
 tls_cert = "/etc/denali/cluster.crt"
 tls_key = "/etc/denali/cluster.key"
 tls_ca = "/etc/denali/cluster-ca.crt"
@@ -48,7 +50,33 @@ A node with peers refuses to start when:
 - the cluster token is missing or shorter than 16 characters;
 - a peer URL is not `http://` or `https://`;
 - `require_client_cert = true` without `listen`, `tls_cert`, `tls_key` and `tls_ca`;
-- `peer_timeout_secs` is less than twice `sync_interval_secs`.
+- `peer_timeout_secs` is less than twice `sync_interval_secs`;
+- `max_connections`, `queue_size` or `batch_size` is 0.
+
+## Listener, connections and shutdown
+
+- **Connection cap**: `cluster.listen` holds at most `max_connections` (default 128) open
+  connections. Further connections are closed right after accept and a warning is logged (at most
+  every 10 s). A node needs about one connection per peer, two while a push and a sync round
+  overlap, so the default leaves room for dozens of nodes.
+- **Timeouts on `listen`**: TLS handshake 10 s; request head 10 s, which is also how long an idle
+  keep-alive connection stays open; a push body must arrive within 30 s (else 408). Pushed bodies
+  are limited to 16 MiB.
+- **Keep-alive to peers**: peer calls go through a connection pool (HTTP/1.1 keep-alive), so the
+  digest, snapshot and push calls of a sync round reuse one TCP + TLS connection per peer instead of
+  a new handshake per call. Idle pooled connections close after 8 s (below the listener's 10 s, so
+  a node never picks a connection its peer is closing); at the default 5 s `sync_interval_secs` the
+  connection stays open. Each call is still bounded by `request_timeout_secs` (connect included).
+- **Certificate reload**: `SIGHUP` (`systemctl reload denali`) re-reads `tls_cert`, `tls_key` and
+  `tls_ca` from the paths configured at start-up, for both the listener and the client certificate
+  sent to peers. New connections use the new files, established ones finish on the old ones. If a
+  file is unreadable or the key does not match, nothing changes and the error is logged. Changing
+  the paths themselves (or any other `[cluster]` key) needs a restart.
+- **Graceful shutdown**: on `SIGTERM` / Ctrl-C the cluster stops with the main listeners and shares
+  their `server.shutdown_grace_secs`: `listen` stops accepting at once, requests already on it
+  (a push being uploaded) finish, the sync round in progress finishes, queued changes are still
+  pushed while peers answer, and the replicated state is saved to `state_file` (so bans made in the
+  last seconds survive a restart).
 
 ## How replication works
 
@@ -98,6 +126,23 @@ the limit becomes N times stricter.
 
 The automatic ban after `rate_ban_after` rate-limited requests is counted per node and then
 replicated.
+
+## Limits
+
+These are deliberate: replicating them would put a network round trip on the request path.
+
+- **Rate-limit counters are not global.** Each node counts only the requests it sees. `divide`
+  approximates a cluster-wide limit for an evenly spreading load balancer; it is not an exact
+  global counter, and a client the balancer sends mostly to one node gets up to that node's share
+  only. Use IP-hash balancing with `none` when a limit must be exact per client.
+- **One-time use of challenge solutions is per node.** A solved proof-of-work challenge can be
+  redeemed once per node: the "already used" record is not replicated, so the same solution can be
+  redeemed again on each other node within its validity window (at most N passes per solve for N
+  nodes). The pass cookie it yields is bound to the client network and expires as configured.
+  With IP-hash or sticky balancing a client reaches one node and this does not arise.
+- **Events, statistics and the audit log stay per node**; collect them centrally with a SIEM sink.
+- **Consistency is eventual**, see above: a ban made on one node reaches the others within about
+  one push (milliseconds) or, after a failure, one `sync_interval_secs`.
 
 ## Endpoints
 
@@ -194,7 +239,14 @@ openssl x509 -req -in cluster.csr -CA cluster-ca.crt -CAkey cluster-ca.key -CAcr
 - a restart with a stale console file does not resurrect a rule or ban deleted later, and automatic
   bans survive the restart;
 - mutual TLS replicates; a client without a certificate fails the handshake; a wrong token gets 401;
-- a node with peers and no challenge secret refuses to start.
+- a node with peers and no challenge secret refuses to start;
+- 40 sequential peer calls open one TCP connection (counted on a test listener), and 10 mutual-TLS
+  calls open one TLS connection;
+- a certificate reload makes the listener present the new certificate and peers receive the new
+  client certificate (one new pooled connection); a reload with a broken key changes nothing;
+- with `max_connections = 2` a third connection is closed at once and a freed slot is reused;
+- shutdown closes `listen` at once, lets a half-uploaded push finish with 200, stops every
+  replication task and saves the state file within the grace period.
 
 ## Code integration (for contributors)
 
@@ -206,6 +258,8 @@ through `AppState::cluster()` (set by `cluster::start`), so several nodes can sh
 |---|---|
 | `main.rs` `run()`, after `AppState::new` | `denali::cluster::start(&state).await?;` (validates, loads state, binds `cluster.listen`, spawns tasks) |
 | `main.rs` `Check` | `denali::cluster::validate(&cfg)?;` |
+| `main.rs` SIGHUP handler | `denali::cluster::reload_tls();` (re-reads the cluster certificate files, logs the result) |
+| `main.rs` graceful shutdown, next to draining the listeners | `denali::cluster::shutdown(deadline).await;` |
 | `proxy.rs`, after `state.bans.ban(client_ip, secs, reason)` | `crate::cluster::on_ban(client_ip, secs, &reason);` |
 | admin `DELETE /api/bans/<ip>` and `clear_overrides` after `st.bans.unban(&ip)` | `crate::cluster::on_unban(ip);` |
 | `AppState::update_overrides`, after `next.save(p)?` succeeded, before `*guard = next` | `crate::cluster::on_overrides_saved(&guard, &next);` |
