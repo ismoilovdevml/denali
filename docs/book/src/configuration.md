@@ -276,11 +276,24 @@ the console state file and layered over this file at start-up and on every reloa
 | `max_sessions` | `1000` | Upper bound on live sessions (all users). |
 | `max_sessions_per_user` | `10` | Per user; the oldest session of that user is dropped when exceeded. |
 | `break_glass` | `true` | Keep the `admin.token` login as a break-glass `admin` account. |
-| `max_failures_per_ip` | `10` | Failed password logins per client IP before a lockout window. |
+| `max_failures_per_ip` | `10` | Failed password logins per client IP before a lockout window. Failed `Authorization: Bearer` attempts (API tokens, break-glass token) have their own counter with the same limit. |
 | `max_failures_per_user` | `5` | Failed password logins per username (any IP) before a lockout window. |
 | `lockout_secs` | `300` | Lockout window. |
 | `oidc` | see `[[auth.oidc]]` | OpenID Connect providers, see below. |
 | `ldap` | see `[[auth.ldap]]` | LDAP / FreeIPA / Active Directory providers, see below. |
+| `api_tokens` | see `[auth.api_tokens]` | Personal API tokens, see below. |
+
+## `[auth.api_tokens]`
+
+Personal API tokens (`dnl_...`) bound to an account; see [Admin API and API tokens](api.md).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Allow creating tokens and signing in with them. `false` refuses every existing token too (until turned back on). |
+| `default_expiry_days` | `90` | Lifetime when the request does not give `expires_in_days`. |
+| `max_expiry_days` | `365` | Longest lifetime a user may ask for (at most 3650). |
+| `allow_non_expiring` | `false` | Allow `expires_in_days = 0` (never expires). |
+| `max_per_user` | `50` | Active (not expired, not revoked) tokens per account. |
 
 ## `[[auth.oidc]]`
 

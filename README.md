@@ -102,6 +102,7 @@ mode. Six themes are included.
 | **Audit** | Every blocked or logged request is written to an HMAC-SHA256 hash-chained JSONL file, and admin actions are recorded too. `verify-audit` finds edited, deleted or reordered records. |
 | **Operations** | Live console, admin API, Prometheus `/metrics`, monitor mode, under-attack mode, hot reload on SIGHUP, graceful shutdown, TLS with SNI and certificate reload, upstream health checks and failover, gRPC, custom rules (paths, headers, IPs, countries, ASNs, JA4) and IP allow/deny lists. |
 | **Teams** | Single sign-on with OIDC (Keycloak, Authentik, Entra ID, Okta, Google) or LDAP (FreeIPA, Active Directory), and viewer, operator and admin roles. Several nodes share bans, policies and rules. |
+| **Automation** | `denali ctl` manages a running instance from the shell (status, mode, bans, rules, live events, exports), with personal API tokens (`dnl_...`) bound to an account: role-capped, expiring, revocable, audited and replicated across nodes. |
 | **Integrations** | Events stream to Grafana Loki, Splunk HEC, syslog (RFC 5424, JSON or CEF) and signed webhooks. Exports to CSV, JSON, XLSX and PDF. A Helm chart. |
 
 ![Detection compared with SafeLine, Coraza and ModSecurity](docs/img/v3-detection.png)

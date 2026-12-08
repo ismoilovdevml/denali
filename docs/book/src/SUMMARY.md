@@ -24,6 +24,8 @@
 - [Audit log verification](audit.md)
 - [SIEM sinks](siem.md)
 - [SSO](sso.md)
+- [Admin API and API tokens](api.md)
+- [Command line: denali ctl](cli.md)
 
 # Reference
 

@@ -20,7 +20,10 @@ mod report;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_tokens;
+#[cfg(test)]
 mod tests_wire;
+mod tokens;
 
 use crate::audit::{EventFilter, chain::ct_eq};
 use crate::auth;
@@ -118,6 +121,15 @@ enum Auth {
     /// `Authorization: Bearer <admin.token>`: admin, no CSRF (not a browser credential).
     Bearer,
     Session(Box<auth::Session>),
+    /// `Authorization: Bearer dnl_...`: a personal API token, acting as its owner with the token's
+    /// role. No CSRF (not a browser credential), roles still apply.
+    Token(Box<TokenAuth>),
+}
+
+#[derive(Clone)]
+struct TokenAuth {
+    record: auth::tokens::TokenRecord,
+    identity: auth::Identity,
 }
 
 impl Auth {
@@ -125,6 +137,7 @@ impl Auth {
         match self {
             Auth::Open | Auth::Bearer => auth::Role::Admin,
             Auth::Session(s) => s.role,
+            Auth::Token(t) => t.record.role,
         }
     }
 
@@ -139,6 +152,14 @@ impl Auth {
                 s.identity.username,
                 s.identity.provider,
                 s.role
+            ),
+            Auth::Token(t) => format!(
+                "{} ({} via {}, {}, token {})",
+                peer.ip(),
+                t.identity.username,
+                t.identity.provider,
+                t.record.role,
+                t.record.id
             ),
         }
     }
@@ -201,6 +222,7 @@ pub async fn serve_on(listener: TcpListener, state: Arc<AppState>) -> anyhow::Re
     } else {
         tracing::info!(addr = %local, auth = %methods.join(", "), "admin API and dashboard up");
     }
+    tokens::spawn_maintenance(admin.state.clone());
     let mut b = auto::Builder::new(TokioExecutor::new());
     b.http1()
         .timer(TokioTimer::new())
@@ -299,17 +321,18 @@ impl Admin {
             }
             (&Method::POST, "/login") => return self.login(req, &meta).await,
             (&Method::POST, "/logout") => return self.logout(&req, &meta).await,
-            (&Method::GET, "/api/session") => return self.session_info(&req),
+            (&Method::GET, "/api/session") => return self.session_info(&req, peer).await,
             (&Method::GET, "/metrics") if self.metrics_public => return self.metrics(),
             _ => {}
         }
-        let Some(auth) = self.authenticate(&req) else {
-            return err(StatusCode::UNAUTHORIZED, "unauthorized");
+        let auth = match self.authenticate(&req, peer).await {
+            Ok(a) => a,
+            Err(r) => return r,
         };
         if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
             let got = req.headers().get("x-denali-csrf").map(|v| v.as_bytes());
             let ok = match &auth {
-                Auth::Bearer => true,
+                Auth::Bearer | Auth::Token(_) => true,
                 Auth::Open => ct_eq(got.unwrap_or(b""), self.open_csrf.as_bytes()),
                 Auth::Session(s) => s.csrf_ok(got),
             };
@@ -322,7 +345,8 @@ impl Admin {
         }
         // Any signed-in user may end all of their own sessions.
         if method == Method::POST && path == "/api/session/logout-everywhere" {
-            return self.logout_everywhere(&auth, &meta).await;
+            let q = req.uri().query().unwrap_or("").to_string();
+            return self.logout_everywhere(&auth, &meta, &q, &peer).await;
         }
         let need = auth::required_action(method.as_str(), path);
         let role = auth.role();
@@ -349,7 +373,7 @@ impl Admin {
                 let refs: Vec<&crate::core::Event> = evs.iter().map(|e| &**e).collect();
                 json_ok(&json!({ "events": refs, "count": refs.len() }))
             }
-            (&Method::GET, "/api/events/stream") => self.stream(&query, &req),
+            (&Method::GET, "/api/events/stream") => self.stream(&query, &req, &auth),
             (&Method::GET, p) if p.starts_with("/api/events/") => {
                 let id = percent_decode(&p["/api/events/".len()..]);
                 match st.audit.get(&id) {
@@ -384,6 +408,10 @@ impl Admin {
             (&Method::GET, "/api/sinks") => json_ok(&st.audit.sinks_json()),
             (&Method::GET, "/api/cluster") => {
                 json_ok(&json!(crate::cluster::status_for(st.cluster())))
+            }
+            (_, "/api/tokens") => tokens::route(st, req, &method, path, &auth, &actor).await,
+            (_, p) if p.starts_with("/api/tokens/") => {
+                tokens::route(st, req, &method, path, &auth, &actor).await
             }
             (_, p) if p.starts_with("/api/identity/") => {
                 identity::route(st, req, &method, p, &auth, &meta, &actor).await
@@ -481,20 +509,72 @@ impl Admin {
         }
     }
 
-    fn authenticate(&self, req: &Request<Incoming>) -> Option<Auth> {
+    /// Who is calling. `Authorization` wins over the session cookie. Failed bearer attempts are
+    /// rate-limited per IP (429 while locked out); a refused API token whose id exists is written
+    /// to the audit trail.
+    async fn authenticate(&self, req: &Request<Incoming>, peer: SocketAddr) -> Result<Auth, Resp> {
         let svc = &self.state.auth;
         if !svc.has_providers() {
-            return Some(Auth::Open);
+            return Ok(Auth::Open);
         }
         if let Some(a) = req.headers().get(header::AUTHORIZATION) {
-            let a = a.to_str().ok();
-            return auth::bearer(svc, a).map(|_| Auth::Bearer);
+            let a = a.to_str().unwrap_or("");
+            let (out, flush) = auth::bearer_auth(svc, a, peer.ip());
+            if flush {
+                let st = self.state.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = st.auth.tokens.save() {
+                        tracing::warn!(error = %e, "saving API token usage failed");
+                    }
+                });
+            }
+            return match out {
+                auth::BearerOutcome::BreakGlass(..) => Ok(Auth::Bearer),
+                auth::BearerOutcome::Token(record, identity) => {
+                    Ok(Auth::Token(Box::new(TokenAuth {
+                        record: *record,
+                        identity: *identity,
+                    })))
+                }
+                auth::BearerOutcome::LockedOut => {
+                    let mut r = err(
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "too many failed bearer-token attempts from this address; try again later",
+                    );
+                    r.headers_mut()
+                        .insert(header::RETRY_AFTER, http::HeaderValue::from(60u32));
+                    Err(r)
+                }
+                auth::BearerOutcome::Invalid { reason, token } => {
+                    tracing::warn!(target: "denali::auth", ip = %peer.ip(), reason, token_id = ?token.as_ref().map(|t| &t.id), "bearer authentication failed");
+                    if let Some(t) = token {
+                        let actor = format!(
+                            "{} ({} via {}, token {})",
+                            peer.ip(),
+                            t.owner.username,
+                            t.owner.provider,
+                            t.id
+                        );
+                        self.state
+                            .audit
+                            .record_admin(
+                                &actor,
+                                "auth.token_rejected",
+                                json!({ "token_id": t.id, "reason": reason, "owner": t.owner.subject }),
+                            )
+                            .await;
+                    }
+                    Err(err(StatusCode::UNAUTHORIZED, "unauthorized"))
+                }
+            };
         }
         let cookies = req
             .headers()
             .get(header::COOKIE)
             .and_then(|v| v.to_str().ok());
-        auth::session_from_cookie(svc, cookies).map(|s| Auth::Session(Box::new(s)))
+        auth::session_from_cookie(svc, cookies)
+            .map(|s| Auth::Session(Box::new(s)))
+            .ok_or_else(|| err(StatusCode::UNAUTHORIZED, "unauthorized"))
     }
 
     async fn record(&self, ev: &auth::AuthEvent) {
@@ -640,27 +720,46 @@ impl Admin {
         r
     }
 
-    async fn logout_everywhere(&self, a: &Auth, meta: &auth::RequestMeta) -> Resp {
+    /// `POST /api/session/logout-everywhere[?revoke_tokens=1]`: end every session of the user and,
+    /// with `revoke_tokens`, revoke every API token they own.
+    async fn logout_everywhere(
+        &self,
+        a: &Auth,
+        meta: &auth::RequestMeta,
+        query: &str,
+        peer: &SocketAddr,
+    ) -> Resp {
         let Auth::Session(s) = a else {
             return err(
                 StatusCode::BAD_REQUEST,
                 "only a signed-in browser session can sign out everywhere",
             );
         };
+        let revoke_tokens = parse_query(query)
+            .iter()
+            .any(|(k, v)| k == "revoke_tokens" && matches!(v.as_str(), "1" | "true" | "yes"));
         let out = auth::logout_everywhere(&self.state.auth, s, meta);
         if let Some(ev) = &out.audit {
             self.record(ev).await;
         }
-        let mut r =
-            json_ok(&json!({ "ok": true, "ended": out.audit.as_ref().and_then(|e| e.count) }));
+        let revoked = if revoke_tokens {
+            tokens::revoke_all_of(&self.state, &s.identity.subject, &a.actor(peer)).await
+        } else {
+            0
+        };
+        let mut r = json_ok(&json!({
+            "ok": true,
+            "ended": out.audit.as_ref().and_then(|e| e.count),
+            "tokens_revoked": revoked,
+        }));
         if let Ok(v) = out.set_cookie.parse() {
             r.headers_mut().insert(header::SET_COOKIE, v);
         }
         r
     }
 
-    fn session_info(&self, req: &Request<Incoming>) -> Resp {
-        match self.authenticate(req) {
+    async fn session_info(&self, req: &Request<Incoming>, peer: SocketAddr) -> Resp {
+        match self.authenticate(req, peer).await.ok() {
             Some(Auth::Open) => json_ok(&json!({
                 "auth_required": false, "authenticated": true, "csrf": self.open_csrf,
                 "role": "admin", "user": { "username": "local", "provider": "open" },
@@ -675,6 +774,15 @@ impl Admin {
                 "auth_required": true, "authenticated": true, "role": "admin",
                 "user": { "username": "bearer-token", "provider": auth::BREAK_GLASS_ID },
                 "permissions": permissions(auth::Role::Admin),
+            })),
+            Some(Auth::Token(t)) => json_ok(&json!({
+                "auth_required": true, "authenticated": true, "role": t.record.role,
+                "user": {
+                    "username": t.identity.username, "display_name": t.identity.display_name,
+                    "provider": t.identity.provider, "kind": t.identity.kind,
+                },
+                "token": { "id": t.record.id, "name": t.record.name, "expires_ms": t.record.expires_ms },
+                "permissions": permissions(t.record.role),
             })),
             None => json_ok(&json!({ "auth_required": true, "authenticated": false })),
         }
@@ -782,7 +890,7 @@ impl Admin {
         json_ok(&json!({ "ok": true, "ip": ip, "secs": b.secs }))
     }
 
-    fn stream(self: &Arc<Self>, query: &str, req: &Request<Incoming>) -> Resp {
+    fn stream(self: &Arc<Self>, query: &str, req: &Request<Incoming>, who: &Auth) -> Resp {
         if self.sse_clients.load(Ordering::Relaxed) >= self.max_sse {
             return err(StatusCode::SERVICE_UNAVAILABLE, "too many live streams");
         }
@@ -799,6 +907,10 @@ impl Admin {
                 .filter(|_| !req.headers().contains_key(header::AUTHORIZATION))
                 .filter(|c| auth::cookie::get(Some(c), auth::cookie::SESSION_COOKIE).is_some())
                 .map(String::from),
+            token: match who {
+                Auth::Token(t) => Some(t.record.id.clone()),
+                _ => None,
+            },
             admin: self.clone(),
         };
         tokio::spawn(async move {
@@ -845,13 +957,23 @@ impl Admin {
 struct SessionCheck {
     /// Cookie header of a session-authenticated stream (None for bearer / open mode).
     cookies: Option<String>,
+    /// Id of the API token of a token-authenticated stream.
+    token: Option<String>,
     admin: Arc<Admin>,
 }
 
 impl SessionCheck {
     fn alive(&self) -> bool {
+        let svc = &self.admin.state.auth;
+        if let Some(id) = &self.token {
+            return svc.tokens_enabled()
+                && svc
+                    .tokens
+                    .get(id)
+                    .is_some_and(|r| r.active(now_ms()) && svc.provider_active(&r.owner.provider));
+        }
         match &self.cookies {
-            Some(c) => auth::session_alive(&self.admin.state.auth, Some(c)),
+            Some(c) => auth::session_alive(svc, Some(c)),
             None => true,
         }
     }
@@ -873,6 +995,7 @@ fn permissions(role: auth::Role) -> Value {
         A::ReadConfig,
         A::ReloadConfig,
         A::ManageAuth,
+        A::ManageOwnTokens,
     ];
     Value::Object(
         all.iter()
@@ -964,6 +1087,7 @@ pub(super) fn filter_from_query(q: &str) -> EventFilter {
             "q" => f.q = v,
             "country" => f.country = v,
             "limit" => f.limit = v.and_then(|x| x.parse().ok()),
+            "since_ms" => f.since_ms = v.and_then(|x| x.parse().ok()),
             _ => {}
         }
     }
@@ -987,7 +1111,8 @@ pub fn redact(v: &mut Value) {
         Value::Object(m) => {
             for (k, val) in m.iter_mut() {
                 let lk = k.to_ascii_lowercase();
-                if SECRET.iter().any(|s| lk.contains(s)) && !val.is_null() {
+                // `api_tokens` holds token settings (lifetimes, limits), not tokens.
+                if SECRET.iter().any(|s| lk.contains(s)) && !val.is_null() && lk != "api_tokens" {
                     *val = Value::String("***redacted***".into());
                 } else {
                     redact(val);

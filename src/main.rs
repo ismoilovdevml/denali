@@ -44,6 +44,8 @@ enum Cmd {
     },
     /// Verify the hash chain of an audit log.
     VerifyAudit { path: PathBuf },
+    /// Manage a running Denali through its admin API (bans, rules, mode, events, tokens...).
+    Ctl(denali::ctl::CtlArgs),
 }
 
 fn init_tracing() {
@@ -89,6 +91,7 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
+        Cmd::Ctl(args) => std::process::exit(denali::ctl::main(args).await),
     }
 }
 

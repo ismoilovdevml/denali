@@ -23,6 +23,8 @@ pub const OV: &str = "ov/";
 pub const BOT: &str = "bot/";
 pub const AI: &str = "ai/";
 pub const RULE: &str = "rule/";
+/// `tok/<id>`: an API token record without the per-node usage fields (`crate::auth::tokens`).
+pub const TOK: &str = "tok/";
 
 const OV_SKIP: &[&str] = &["version", "updated_ms", "bot", "rules", "bans"];
 const MAX_KEY: usize = 256;
@@ -297,6 +299,9 @@ pub fn validate(c: &Change) -> Result<(), String> {
     }
     if [OV, BOT, AI].iter().any(|p| c.key.starts_with(p)) {
         return Ok(());
+    }
+    if let Some(id) = c.key.strip_prefix(TOK) {
+        return crate::auth::tokens::validate_replicated(id, &c.value);
     }
     Err(format!("{}: unknown key space", c.key))
 }

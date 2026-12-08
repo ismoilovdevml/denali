@@ -33,6 +33,9 @@ pub mod session;
 pub(crate) mod tests_ldap;
 #[cfg(test)]
 pub(crate) mod tests_oidc;
+#[cfg(test)]
+mod tests_tokens;
+pub mod tokens;
 
 pub use audit::{AuthEvent, AuthEventKind};
 pub use config::AuthConfig;
@@ -307,6 +310,12 @@ pub struct AuthService {
     pub sessions: SessionStore,
     sealer: cookie::Sealer,
     limiter: Limiter,
+    /// Failed `Authorization: Bearer` attempts per client IP (break-glass token and API tokens).
+    bearer_limiter: Limiter,
+    /// Personal API access tokens.
+    pub tokens: tokens::TokenStore,
+    /// `auth.api_tokens.enabled` of the running config.
+    tokens_enabled: std::sync::atomic::AtomicBool,
     /// Failed password logins take at least this long (blunts username probing by timing).
     failure_floor: Duration,
 }
@@ -331,6 +340,15 @@ impl AuthService {
                 max_user: cfg.max_failures_per_user.max(1),
                 window_ms: cfg.lockout_secs.max(1) * 1000,
             },
+            bearer_limiter: Limiter {
+                ip: DashMap::new(),
+                user: DashMap::new(),
+                max_ip: cfg.max_failures_per_ip.max(1),
+                max_user: u32::MAX,
+                window_ms: cfg.lockout_secs.max(1) * 1000,
+            },
+            tokens: tokens::TokenStore::default(),
+            tokens_enabled: std::sync::atomic::AtomicBool::new(cfg.api_tokens.enabled),
             failure_floor: Duration::from_millis(400),
         }))
     }
@@ -354,6 +372,8 @@ impl AuthService {
             .filter(|id| !keep.contains(id))
             .collect();
         self.providers.store(Arc::new(p));
+        self.tokens_enabled
+            .store(cfg.api_tokens.enabled, std::sync::atomic::Ordering::Relaxed);
         for id in gone {
             self.sessions.remove_provider(&id);
         }
@@ -388,6 +408,18 @@ impl AuthService {
             out.push(v);
         }
         out
+    }
+
+    /// Whether a sign-in method with this provider id is configured right now (API tokens of a
+    /// removed provider stop working).
+    pub fn provider_active(&self, id: &str) -> bool {
+        self.providers.load().order.iter().any(|p| p.id == id)
+    }
+
+    /// `auth.api_tokens.enabled` of the running config.
+    pub fn tokens_enabled(&self) -> bool {
+        self.tokens_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether any sign-in method exists (otherwise the console is open on loopback only).
@@ -668,6 +700,79 @@ pub fn bearer(svc: &AuthService, authorization: Option<&str>) -> Option<(Identit
             Role::Admin,
         )
     })
+}
+
+/// Result of checking an `Authorization: Bearer` header.
+#[derive(Debug)]
+pub enum BearerOutcome {
+    /// The break-glass `admin.token`.
+    BreakGlass(Identity, Role),
+    /// A personal API token: the owner's identity and the token's own role.
+    Token(Box<tokens::TokenRecord>, Box<Identity>),
+    /// Too many failed bearer attempts from this IP: refused without checking.
+    LockedOut,
+    /// Wrong or unusable credential, with a reason code. The token record when its id was known
+    /// (for the audit trail).
+    Invalid {
+        reason: &'static str,
+        token: Option<Box<tokens::TokenRecord>>,
+    },
+}
+
+/// Check `Authorization: Bearer <admin.token | dnl_...>` from `ip`. Failures count against the
+/// per-IP bearer limit; while it is exceeded every bearer request from that IP is refused.
+/// The bool says the token file should be saved (usage changed); do it off the request path.
+pub fn bearer_auth(svc: &AuthService, authorization: &str, ip: IpAddr) -> (BearerOutcome, bool) {
+    let now = now_ms();
+    if svc.bearer_limiter.blocked(ip, None, now) {
+        return (BearerOutcome::LockedOut, false);
+    }
+    let Some(token) = authorization.strip_prefix("Bearer ").map(str::trim) else {
+        let out = BearerOutcome::Invalid {
+            reason: "not_bearer",
+            token: None,
+        };
+        return (out, false);
+    };
+    let fail = |reason: &'static str, token: Option<Box<tokens::TokenRecord>>| {
+        svc.bearer_limiter.fail(ip, None, now);
+        (BearerOutcome::Invalid { reason, token }, false)
+    };
+    if tokens::looks_like_token(token) {
+        if !svc.tokens_enabled() {
+            return fail("tokens_disabled", None);
+        }
+        return match svc.tokens.verify(token, ip, now) {
+            Ok((rec, flush)) => {
+                if !svc.provider_active(&rec.owner.provider) {
+                    return fail("provider_removed", Some(Box::new(rec)));
+                }
+                let id = Identity {
+                    subject: rec.owner.subject.clone(),
+                    username: rec.owner.username.clone(),
+                    display_name: rec.owner.display_name.clone(),
+                    email: None,
+                    provider: rec.owner.provider.clone(),
+                    kind: rec.owner.kind,
+                    groups: vec![],
+                };
+                (BearerOutcome::Token(Box::new(rec), Box::new(id)), flush)
+            }
+            Err(e) => {
+                let known = match e {
+                    tokens::VerifyError::Malformed | tokens::VerifyError::Unknown => None,
+                    _ => tokens::parse(token)
+                        .and_then(|(id, _)| svc.tokens.get(id))
+                        .map(Box::new),
+                };
+                fail(e.code(), known)
+            }
+        };
+    }
+    match bearer(svc, Some(authorization)) {
+        Some((identity, role)) => (BearerOutcome::BreakGlass(identity, role), false),
+        None => fail("invalid_token", None),
+    }
 }
 
 /// End the session named by the cookie.

@@ -21,6 +21,8 @@ the signed-in role cannot use.
 | `admin` | Everything, including reloading the config, reading the effective config, identity settings and other users' sessions. |
 
 Break-glass (`admin.token`, as a password on the login form or as `Authorization: Bearer`) is always `admin`.
+Personal API tokens (`Authorization: Bearer dnl_...`) act as the user who created them, with the role chosen
+at creation (at most that user's role); see `docs/book/src/api.md`.
 
 ### Which endpoint needs which role
 
@@ -34,6 +36,7 @@ Break-glass (`admin.token`, as a password on the login form or as `Authorization
 | GET | `/api/export`, `/api/report` | operator |
 | PUT | `/api/mode` | operator |
 | DELETE | `/api/overrides` | operator |
+| GET / POST / DELETE | `/api/tokens`, `/api/tokens/{id}` (own API tokens; admins see and revoke all) | viewer |
 | GET | `/api/config` | admin |
 | POST | `/api/reload` | admin |
 | any | `/api/identity/*` | admin |

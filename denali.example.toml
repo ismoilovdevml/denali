@@ -153,6 +153,12 @@ metrics_public = false
 # session_idle_secs = 3600
 # break_glass = true                    # keep admin.token as an emergency admin login
 #
+# Personal API tokens (dnl_...) for scripts and `denali ctl`, created in Settings > API tokens.
+# [auth.api_tokens]
+# default_expiry_days = 90
+# max_expiry_days = 365
+# allow_non_expiring = false
+#
 # [[auth.oidc]]
 # id = "keycloak"                       # callback: {public_url}/auth/oidc/keycloak/callback
 # name = "Company SSO"

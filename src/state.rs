@@ -51,6 +51,8 @@ impl AppState {
         let bot = bot::BotGuard::with_state_dir(&cfg.bot, state_dir.as_deref());
         let audit = audit::Auditor::new(&cfg.audit)?;
         let auth = crate::auth::AuthService::new(&cfg.auth, cfg.admin.resolve_token()?)?;
+        auth.tokens
+            .open(crate::auth::tokens::path_next_to(overrides_path.as_deref()))?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         let mode = cfg.waf.mode;
         let bans = Bans::open(&cfg.bot, state_dir.as_deref());
