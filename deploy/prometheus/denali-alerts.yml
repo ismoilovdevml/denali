@@ -1,0 +1,132 @@
+# Prometheus alerting rules for Denali. Load with `rule_files: [denali-alerts.yml]`, or enable
+# prometheusRule in the Helm chart (it renders these same rules).
+#
+# The scrape job must match `job=~".*denali.*"` (with the Helm ServiceMonitor the job is the admin
+# Service name, "<fullname>-admin", e.g. "denali-admin").
+# Rename the job selector below if yours differs. Thresholds are starting points: tune them to
+# your traffic. Tests: deploy/prometheus/denali-alerts.test.yml (promtool test rules).
+groups:
+  - name: denali
+    rules:
+      # Is Denali running and scrapeable? If not, the protected site is probably down too.
+      - alert: DenaliDown
+        expr: up{job=~".*denali.*"} == 0 or absent(up{job=~".*denali.*"})
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Denali {{ $labels.instance }} is down or not scraped"
+          description: "Prometheus cannot scrape Denali's /metrics (or no Denali target exists) for 2 minutes. Check the process (systemctl status denali / kubectl get pods) and the admin listener."
+
+      # Is the WAF itself making requests slow?
+      - alert: DenaliAddedLatency
+        expr: |
+          histogram_quantile(0.99, sum by (instance, le) (rate(denali_waf_latency_microseconds_bucket[5m]))) > 5000
+          and sum by (instance) (rate(denali_waf_latency_microseconds_count[5m])) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Denali {{ $labels.instance }} adds {{ $value | humanize }} us at p99"
+          description: "99th percentile time spent inside the WAF has been above 5 ms for 10 minutes. Look for large bodies (inspect_body_bytes), the inspection pool (denali_errors_total{kind=\"inspect_overload\"}) and CPU."
+
+      # Are users getting server errors (upstream failures or Denali 502/503/504)?
+      - alert: DenaliUpstream5xx
+        expr: |
+          sum by (instance) (rate(denali_responses_total{class="5xx"}[5m]))
+            / sum by (instance) (rate(denali_responses_total[5m])) > 0.05
+          and sum by (instance) (rate(denali_responses_total[5m])) > 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of responses through Denali {{ $labels.instance }} are 5xx"
+          description: "More than 5% of responses are 5xx for 5 minutes. This counts the upstream's own 5xx and Denali's 502/504 when the upstream is unreachable; see denali_errors_total{kind=~\"upstream_.*\"} to tell them apart."
+
+      # Is Denali failing to reach the upstream?
+      - alert: DenaliErrors
+        expr: sum by (instance, kind) (rate(denali_errors_total{kind=~"upstream_connect|upstream_timeout|upstream_request|upstream_ejected"}[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Denali {{ $labels.instance }}: {{ $labels.kind }} errors at {{ $value | humanize }}/s"
+          description: "Upstream-side errors of kind {{ $labels.kind }} for 5 minutes. The operational log (target denali::errors) has a per-minute summary; upstream connect failures are logged with the target URL."
+
+      # Did a config or certificate reload fail (old config still in force)?
+      - alert: DenaliConfigReloadFailed
+        expr: increase(denali_errors_total{kind="config_reload"}[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Denali {{ $labels.instance }}: config reload failed"
+          description: "A SIGHUP or POST /api/reload was rejected; Denali keeps running the previous config. Run `denali check -c <config>` and read the error in the log."
+
+      # Are security events failing to reach the SIEM?
+      - alert: DenaliAuditSinkFailing
+        expr: |
+          increase(denali_audit_sink_records_total{result=~"failed|dropped"}[10m]) > 0
+          or (time() - denali_audit_sink_last_success_timestamp_seconds > 900 and denali_audit_sink_queued > 0)
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Denali {{ $labels.instance }}: audit sink {{ $labels.sink }} ({{ $labels.type }}) is losing records"
+          description: "The SIEM sink failed after retries, dropped records from a full queue, or has queued records and no successful delivery for 15 minutes. Check the sink endpoint, credentials and the console Audit page (last error)."
+
+      # Are security events failing to reach the local audit log?
+      - alert: DenaliAuditRecordsLost
+        expr: increase(denali_audit_dropped_total[10m]) > 0 or increase(denali_audit_write_errors_total[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "Denali {{ $labels.instance }}: audit records dropped or not written"
+          description: "The audit writer dropped records (queue full) or failed to write (disk full, permissions). The hash chain stays valid, but the dropped events are gone."
+
+      # Is an attack (or a bad rule) suddenly blocking much more than usual?
+      - alert: DenaliBlockSpike
+        expr: |
+          (
+            sum by (instance) (rate(denali_requests_total{action="block"}[5m])) + sum by (instance) (rate(denali_monitored_total[5m]))
+          ) > 3 * (
+            sum by (instance) (rate(denali_requests_total{action="block"}[1h] offset 5m)) + sum by (instance) (rate(denali_monitored_total[1h] offset 5m))
+          )
+          and (
+            sum by (instance) (rate(denali_requests_total{action="block"}[5m])) + sum by (instance) (rate(denali_monitored_total[5m]))
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Denali {{ $labels.instance }}: blocks at {{ $value | humanize }}/s, over 3x the last hour"
+          description: "Blocked (or, in monitor mode, would-be-blocked) requests jumped above 3x the previous hour's rate. An attack, a scanner, or a new rule / release causing false positives: check the console's top rules, paths and IPs."
+
+      # Are large bodies going uninspected or refused because the inspection pool is full?
+      - alert: DenaliInspectOverload
+        expr: sum by (instance) (rate(denali_errors_total{kind="inspect_overload"}[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Denali {{ $labels.instance }}: inspection pool overloaded ({{ $value | humanize }}/s)"
+          description: "Large-body inspections found the blocking pool and its queue full for 5 minutes. With inspect_overload = \"block\" clients get 503; with \"allow\" bodies pass uninspected. Raise inspect_workers / inspect_queue or add CPU."
+
+      # Is an upstream target out of rotation?
+      - alert: DenaliUpstreamUnhealthy
+        expr: max by (instance) (denali_upstream_targets{state="unhealthy"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Denali {{ $labels.instance }}: {{ $value }} upstream target(s) out of rotation"
+          description: "A target failed its health check or was ejected (connect errors, 5xx streak) for 5 minutes. Traffic goes to the remaining targets."
+
+      # Is Denali about to refuse connections?
+      - alert: DenaliConnectionsSaturated
+        expr: max by (instance) (denali_connections_open / denali_connections_max) > 0.9
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Denali {{ $labels.instance }}: {{ $value | humanizePercentage }} of max_connections in use"
+          description: "Open client connections are above 90% of server.max_connections; past it new connections are closed (denali_errors_total{kind=\"conn_limit\"}). Raise the cap or scale out."

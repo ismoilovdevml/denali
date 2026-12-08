@@ -520,6 +520,16 @@ impl Auditor {
         self.shared.dropped.load(Relaxed)
     }
 
+    /// Records lost anywhere: the writer queue or file, plus every SIEM sink queue.
+    pub fn dropped_total(&self) -> u64 {
+        self.dropped()
+            + self
+                .sinks
+                .iter()
+                .map(|s| s.stats.dropped.load(Relaxed))
+                .sum::<u64>()
+    }
+
     pub fn audit_info(&self) -> serde_json::Value {
         let (next, hash) = self.chain_head();
         serde_json::json!({

@@ -137,7 +137,10 @@ impl Server {
                             .await
                         {
                             Ok(Ok(s)) => s,
-                            _ => return,
+                            r => {
+                                tls_handshake_failed(peer, r.map(|x| x.map(|_| ())));
+                                return;
+                            }
                         };
                         let mut info = hello.unwrap_or_default();
                         if info.alpn.is_none() {
@@ -192,6 +195,27 @@ impl Server {
         if let Err(e) = watcher.watch(conn).await {
             tracing::debug!(error = %e, %peer, "connection closed with error");
         }
+    }
+}
+
+/// Counts a failed TLS handshake and logs at most one per 10 s (debug level): Internet scanners
+/// produce these constantly, so a flood must not turn into a flood of log lines.
+fn tls_handshake_failed(
+    peer: SocketAddr,
+    r: Result<std::io::Result<()>, tokio::time::error::Elapsed>,
+) {
+    static LIMIT: crate::logging::LogLimiter = crate::logging::LogLimiter::new(10_000);
+    crate::metrics::error(crate::metrics::ErrorKind::TlsHandshake);
+    if !tracing::enabled!(tracing::Level::DEBUG) {
+        return;
+    }
+    if let Some(suppressed) = LIMIT.allow(crate::core::now_ms()) {
+        let error = match r {
+            Err(_) => "handshake timed out".to_string(),
+            Ok(Err(e)) => e.to_string(),
+            Ok(Ok(())) => return,
+        };
+        tracing::debug!(%peer, %error, suppressed, "TLS handshake failed");
     }
 }
 

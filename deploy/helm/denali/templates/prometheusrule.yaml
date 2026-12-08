@@ -1,0 +1,16 @@
+{{- if .Values.prometheusRule.enabled }}
+{{- /* Same rules as deploy/prometheus/denali-alerts.yml (files/ holds a copy; check.sh keeps them equal). */}}
+{{- $rules := .Files.Get "files/denali-alerts.yml" | fromYaml }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "denali.fullname" . }}
+  labels:
+    {{- include "denali.labels" . | nindent 4 }}
+    {{- with .Values.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    {{- toYaml $rules.groups | nindent 4 }}
+{{- end }}

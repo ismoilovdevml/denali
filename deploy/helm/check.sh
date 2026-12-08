@@ -5,6 +5,10 @@ set -eu
 CHART=$(cd "$(dirname "$0")/denali" && pwd)
 KUBE_VERSION=${KUBE_VERSION:-1.29.0}
 CRDS='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+# The chart ships copies of the alert rules and the dashboard (Helm cannot read files outside it).
+DEPLOY=$(cd "$CHART/../.." && pwd)
+cmp "$DEPLOY/prometheus/denali-alerts.yml" "$CHART/files/denali-alerts.yml"
+cmp "$DEPLOY/grafana/denali-dashboard.json" "$CHART/files/denali-dashboard.json"
 for f in "$CHART"/ci/*.yaml; do
   echo "== $(basename "$f")"
   helm lint --strict "$CHART" -f "$f"

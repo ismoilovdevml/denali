@@ -150,6 +150,11 @@ stats_snapshot_secs = 60                # console statistics survive restarts; 0
 # format = "cef"                        # json | cef
 # events = "logged"                     # logged (like the disk log) | all
 
+# Operational log (not the audit log). Env overrides: DENALI_LOG_FORMAT, RUST_LOG.
+# [log]
+# format = "text"                       # text | json (one object per line for Loki / Vector / journald)
+# level = "info"                        # e.g. "info,denali::net=debug"
+
 [geoip]                                 # optional: country/ASN for the map, analytics and country rules
 # country_db = "/var/lib/denali/geoip/dbip-country-lite.mmdb"   # scripts/geoip-update.sh downloads
 # asn_db = "/var/lib/denali/geoip/dbip-asn-lite.mmdb"           # the free DB-IP Lite files (CC BY 4.0)

@@ -427,11 +427,22 @@ locations = ["body:content"]
 | `state_file` | unset | Replicated state. Default: `denali-cluster.json` next to the console state file. |
 | `rate_scale` | `"none"` | "none" or "divide" (each node enforces limit / live nodes). See `rate`. |
 
+## `[log]`
+
+Operational log (startup, upstream health, reloads, errors); security events go to `[audit]`.
+See [Observability](observability.md).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `format` | `"text"` | "text" or "json" (one object per line: timestamp, level, target, message, fields). `DENALI_LOG_FORMAT` overrides it. |
+| `level` | `"info"` | Filter directives, e.g. "info,denali::net=debug". `RUST_LOG` overrides it. |
+
 ## Environment variables
 
 | Variable | Used by | Meaning |
 |---|---|---|
-| `RUST_LOG` | all | log filter, default `info` (e.g. `RUST_LOG=denali=debug`) |
+| `RUST_LOG` | all | log filter, overrides `[log] level` (e.g. `RUST_LOG=denali=debug`) |
+| `DENALI_LOG_FORMAT` | `run` | `text` or `json`, overrides `[log] format` |
 | `DENALI_AUDIT_KEY` | `verify-audit` | the audit HMAC key |
 | `DENALI_AUDIT_KEY_FILE` | `verify-audit` | file holding the audit HMAC key |
 | `HOSTNAME` | `[cluster]` | default `node_name` |

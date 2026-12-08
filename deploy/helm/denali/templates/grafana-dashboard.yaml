@@ -1,0 +1,21 @@
+{{- if .Values.grafanaDashboard.enabled }}
+{{- /* Picked up by the Grafana sidecar (kube-prometheus-stack, grafana chart) through its label.
+       Same file as deploy/grafana/denali-dashboard.json (files/ holds a copy; check.sh keeps them equal). */}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "denali.fullname" . }}-dashboard
+  {{- with .Values.grafanaDashboard.namespace }}
+  namespace: {{ . }}
+  {{- end }}
+  labels:
+    {{- include "denali.labels" . | nindent 4 }}
+    {{- toYaml .Values.grafanaDashboard.labels | nindent 4 }}
+  {{- with .Values.grafanaDashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  denali-dashboard.json: |-
+    {{- .Files.Get "files/denali-dashboard.json" | nindent 4 }}
+{{- end }}

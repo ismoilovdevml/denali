@@ -111,6 +111,12 @@ impl GuardedBody {
     }
 
     fn fail(&mut self, e: BodyError) -> Poll<Option<Result<Frame<Bytes>, BodyError>>> {
+        use crate::metrics::{ErrorKind, error};
+        match e {
+            BodyError::TimedOut => error(ErrorKind::BodyTimeout),
+            BodyError::TooSlow => error(ErrorKind::BodyTooSlow),
+            BodyError::TooLarge | BodyError::Io(_) => {}
+        }
         self.failed = true;
         Poll::Ready(Some(Err(e)))
     }
@@ -316,6 +322,7 @@ where
             return Poll::Ready(None);
         }
         if self.sleep.as_mut().poll(cx).is_ready() {
+            crate::metrics::error(crate::metrics::ErrorKind::UpstreamTimeout);
             self.done = true;
             return Poll::Ready(Some(Err(Box::new(UpstreamTimedOut))));
         }

@@ -844,6 +844,7 @@ impl Proxy {
             let client = if t.h2 { &self.h2 } else { &self.h1 };
             match tokio::time::timeout(header_timeout, client.request(req)).await {
                 Err(_) => {
+                    crate::metrics::error(crate::metrics::ErrorKind::UpstreamTimeout);
                     pool.report_status(i, 504, now_ms(), policy);
                     self.counters.upstream_errors.fetch_add(1, Relaxed);
                     return simple(StatusCode::GATEWAY_TIMEOUT, "upstream timed out");
@@ -862,6 +863,7 @@ impl Proxy {
                             continue;
                         }
                     } else {
+                        crate::metrics::error(crate::metrics::ErrorKind::UpstreamRequest);
                         tracing::warn!(error = %e, upstream = %t.label, "upstream request failed");
                     }
                     self.counters.upstream_errors.fetch_add(1, Relaxed);

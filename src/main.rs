@@ -46,15 +46,6 @@ enum Cmd {
     VerifyAudit { path: PathBuf },
 }
 
-fn init_tracing() {
-    use tracing_subscriber::EnvFilter;
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     #[allow(deprecated)]
@@ -62,14 +53,20 @@ async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Run { config } => {
-            init_tracing();
-            run(config).await
+            // The config decides the log format, so it is read before logging starts; a
+            // config error is printed by main's error return.
+            let cfg = Config::load(&config)?;
+            denali::logging::init(&cfg.log)?;
+            run(config, cfg).await
         }
         Cmd::Check { config } => {
             // Config::load validates every section, [auth] and [cluster] included.
             let cfg = Config::load(&config)?;
             denali::cluster::validate(&cfg)?;
             cfg.auth.validate()?;
+            cfg.log.validate()?;
+            cfg.log
+                .format_with(std::env::var(denali::logging::FORMAT_ENV).ok().as_deref())?;
             denali::rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
             println!("ok: {}", config.display());
             Ok(())
@@ -92,9 +89,8 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
-async fn run(path: PathBuf) -> anyhow::Result<()> {
+async fn run(path: PathBuf, cfg: Config) -> anyhow::Result<()> {
     use tokio::net::TcpListener;
-    let cfg = Config::load(&path)?;
     let state = AppState::new(cfg.clone(), Some(path))?;
     denali::cluster::start(&state).await?;
     let px = proxy::Proxy::new(state.clone())?;
@@ -134,6 +130,10 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
             }
         });
     }
+    tokio::spawn(denali::metrics::summary_loop(
+        state.clone(),
+        std::time::Duration::from_secs(60),
+    ));
     #[cfg(unix)]
     {
         let st = state.clone();
@@ -157,10 +157,13 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
                     match st.cfg.load().tls.as_ref() {
                         Some(t) => match r.reload(t) {
                             Ok(()) => tracing::info!("TLS certificates reloaded"),
-                            Err(e) => tracing::error!(
-                                error = %e,
-                                "TLS reload failed; keeping the old certificates"
-                            ),
+                            Err(e) => {
+                                denali::metrics::error(denali::metrics::ErrorKind::ConfigReload);
+                                tracing::error!(
+                                    error = %e,
+                                    "TLS reload failed; keeping the old certificates"
+                                )
+                            }
                         },
                         None => tracing::warn!(
                             "[tls] removed from the config: restart to stop the TLS listener"

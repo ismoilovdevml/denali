@@ -27,6 +27,8 @@ Chart version = Denali version.
 | Ingress | `ingress.enabled` | to the Denali Service |
 | HTTPRoute | `httpRoute.enabled` | Gateway API `gateway.networking.k8s.io/v1` |
 | ServiceMonitor | `serviceMonitor.enabled` | scrapes `/metrics` with the admin token |
+| PrometheusRule | `prometheusRule.enabled` | the alerts of [Observability](observability.md#alerts) |
+| ConfigMap (dashboard) | `grafanaDashboard.enabled` | Grafana dashboard for the Grafana sidecar (`grafana_dashboard: "1"`) |
 | PersistentVolumeClaim | `persistence.enabled` | single-pod Deployments only |
 
 Data (`/var/lib/denali`: audit log, console state, cluster state) is an `emptyDir` unless

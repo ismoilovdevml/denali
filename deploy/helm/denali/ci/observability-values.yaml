@@ -1,0 +1,14 @@
+# Metrics, alerts and dashboard for a Prometheus Operator + Grafana sidecar setup.
+upstream: http://app.default.svc.cluster.local:8080
+serviceMonitor:
+  enabled: true
+  labels:
+    release: kube-prometheus-stack
+prometheusRule:
+  enabled: true
+  labels:
+    release: kube-prometheus-stack
+grafanaDashboard:
+  enabled: true
+  annotations:
+    grafana_folder: Security

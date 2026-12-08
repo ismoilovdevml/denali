@@ -1,0 +1,117 @@
+# promtool test rules deploy/prometheus/denali-alerts.test.yml
+rule_files:
+  - denali-alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # Scrape failing: up == 0 for longer than 2m fires; a healthy instance does not.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="denali-admin", instance="waf-a:9090"}'
+        values: '1 1 0 0 0 0 0'
+      - series: 'up{job="denali-admin", instance="waf-b:9090"}'
+        values: '1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: DenaliDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: DenaliDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: denali-admin
+              instance: waf-a:9090
+            exp_annotations:
+              summary: "Denali waf-a:9090 is down or not scraped"
+              description: "Prometheus cannot scrape Denali's /metrics (or no Denali target exists) for 2 minutes. Check the process (systemctl status denali / kubectl get pods) and the admin listener."
+
+  # No Denali target at all (job missing): absent() fires.
+  - interval: 1m
+    input_series:
+      - series: 'up{job="node", instance="host:9100"}'
+        values: '1x10'
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: DenaliDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: "Denali  is down or not scraped"
+              description: "Prometheus cannot scrape Denali's /metrics (or no Denali target exists) for 2 minutes. Check the process (systemctl status denali / kubectl get pods) and the admin listener."
+
+  # 10 rps of which 2 rps are 5xx (20%) fires; 10 rps with 0.1 rps of 5xx (1%) does not.
+  - interval: 1m
+    input_series:
+      - series: 'denali_responses_total{instance="waf-a:9090", class="2xx"}'
+        values: '0+480x20'
+      - series: 'denali_responses_total{instance="waf-a:9090", class="5xx"}'
+        values: '0+120x20'
+      - series: 'denali_responses_total{instance="waf-b:9090", class="2xx"}'
+        values: '0+594x20'
+      - series: 'denali_responses_total{instance="waf-b:9090", class="5xx"}'
+        values: '0+6x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: DenaliUpstream5xx
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: DenaliUpstream5xx
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              instance: waf-a:9090
+            exp_annotations:
+              summary: "20% of responses through Denali waf-a:9090 are 5xx"
+              description: "More than 5% of responses are 5xx for 5 minutes. This counts the upstream's own 5xx and Denali's 502/504 when the upstream is unreachable; see denali_errors_total{kind=~\"upstream_.*\"} to tell them apart."
+
+  # 5xx ratio is high but traffic is tiny (0.05 rps): below the 1 rps floor, no alert.
+  - interval: 1m
+    input_series:
+      - series: 'denali_responses_total{instance="quiet:9090", class="5xx"}'
+        values: '0+3x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DenaliUpstream5xx
+        exp_alerts: []
+
+  # Upstream connect errors at 0.5/s fire DenaliErrors per kind; TLS handshake noise does not.
+  - interval: 1m
+    input_series:
+      - series: 'denali_errors_total{instance="waf-a:9090", kind="upstream_connect"}'
+        values: '0+30x20'
+      - series: 'denali_errors_total{instance="waf-a:9090", kind="tls_handshake"}'
+        values: '0+600x20'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: DenaliErrors
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: waf-a:9090
+              kind: upstream_connect
+            exp_annotations:
+              summary: "Denali waf-a:9090: upstream_connect errors at 500m/s"
+              description: "Upstream-side errors of kind upstream_connect for 5 minutes. The operational log (target denali::errors) has a per-minute summary; upstream connect failures are logged with the target URL."
+
+  # One failed reload fires DenaliConfigReloadFailed while it is inside the 15m window.
+  - interval: 1m
+    input_series:
+      - series: 'denali_errors_total{instance="waf-a:9090", kind="config_reload"}'
+        values: '0 0 0 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: DenaliConfigReloadFailed
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: DenaliConfigReloadFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              instance: waf-a:9090
+              kind: config_reload
+            exp_annotations:
+              summary: "Denali waf-a:9090: config reload failed"
+              description: "A SIGHUP or POST /api/reload was rejected; Denali keeps running the previous config. Run `denali check -c <config>` and read the error in the log."

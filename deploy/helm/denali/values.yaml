@@ -140,6 +140,24 @@ serviceMonitor:
   scrapeTimeout: 10s
   labels: {}
 
+# PrometheusRule (Prometheus Operator) with the alerts of deploy/prometheus/denali-alerts.yml.
+# The rules select job=~".*denali.*": the ServiceMonitor job is "<fullname>-admin".
+prometheusRule:
+  enabled: false
+  # e.g. { release: kube-prometheus-stack } so the operator's ruleSelector picks it up.
+  labels: {}
+
+# ConfigMap with the Grafana dashboard (deploy/grafana/denali-dashboard.json) for the Grafana
+# sidecar, which loads ConfigMaps carrying the label below.
+grafanaDashboard:
+  enabled: false
+  labels:
+    grafana_dashboard: "1"
+  # e.g. { grafana_folder: Security } (sidecar folderAnnotation).
+  annotations: {}
+  # Namespace the sidecar watches; empty = the release namespace.
+  namespace: ""
+
 # Audit log, console state and cluster state live in /var/lib/denali.
 # Persistence needs a single-pod Deployment; with several pods use emptyDir plus
 # audit.stdout_json or SIEM sinks to keep the events.
