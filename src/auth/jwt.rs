@@ -272,15 +272,18 @@ pub(crate) mod testkeys {
             }
         }
 
-        /// 2048-bit RSA, generated with the pure-Rust `rsa` crate (ring cannot generate RSA).
+        /// RSA at the crate's default size (2048 bits or more), generated with the pure-Rust
+        /// `rsa` crate (ring cannot generate RSA).
         pub fn rs256(kid: &str) -> Self {
+            use rsa::Generate;
             use rsa::pkcs8::EncodePrivateKey;
             use rsa::traits::PublicKeyParts;
-            let k = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap();
+            let k = rsa::PrivateKey::generate();
             let der = k.to_pkcs8_der().unwrap();
             let kp = RsaKeyPair::from_pkcs8(der.as_bytes()).unwrap();
             let jwk = json!({"kty":"RSA","kid":kid,"use":"sig","alg":"RS256",
-                "n": b64(&k.n().to_bytes_be()), "e": b64(&k.e().to_bytes_be())});
+                "n": b64(&k.n().to_be_bytes_trimmed_vartime()),
+                "e": b64(&k.e().to_be_bytes_trimmed_vartime())});
             Self {
                 kid: kid.into(),
                 alg: "RS256",

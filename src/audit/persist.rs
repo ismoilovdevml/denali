@@ -169,7 +169,7 @@ impl PersistState {
                     .lock()
                     .replace(format!("save: {e}"))
                     .is_none();
-                if first || self.errors.load(Relaxed) % 60 == 0 {
+                if first || self.errors.load(Relaxed).is_multiple_of(60) {
                     tracing::warn!(path = %p.display(), error = %e, "statistics snapshot not saved");
                 }
             }

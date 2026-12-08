@@ -20,7 +20,8 @@ pub fn tls_config(ca_file: Option<&str>) -> anyhow::Result<rustls::ClientConfig>
         Some(p) => {
             let pem = std::fs::read(p).map_err(|e| anyhow::anyhow!("ca_file {p}: {e}"))?;
             let mut n = 0;
-            for c in rustls_pemfile::certs(&mut pem.as_slice()) {
+            use rustls::pki_types::{CertificateDer, pem::PemObject};
+            for c in CertificateDer::pem_slice_iter(&pem) {
                 let c = c.map_err(|e| anyhow::anyhow!("ca_file {p}: {e}"))?;
                 roots
                     .add(c)

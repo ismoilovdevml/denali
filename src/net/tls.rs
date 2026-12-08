@@ -25,20 +25,19 @@ fn provider() -> Arc<CryptoProvider> {
 }
 
 fn load_key(e: &SniCert, provider: &CryptoProvider) -> anyhow::Result<Arc<CertifiedKey>> {
-    let open = |p: &str| {
-        std::fs::File::open(p)
-            .map(std::io::BufReader::new)
-            .map_err(|err| anyhow::anyhow!("opening {p}: {err}"))
-    };
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut open(&e.cert)?)
+    use rustls::pki_types::pem::{self, PemObject};
+    let open = |p: &str| std::fs::read(p).map_err(|err| anyhow::anyhow!("opening {p}: {err}"));
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&open(&e.cert)?)
         .collect::<Result<_, _>>()
         .map_err(|err| anyhow::anyhow!("reading {}: {err}", e.cert))?;
     if certs.is_empty() {
         anyhow::bail!("no certificate in {}", e.cert);
     }
-    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut open(&e.key)?)
-        .map_err(|err| anyhow::anyhow!("reading {}: {err}", e.key))?
-        .ok_or_else(|| anyhow::anyhow!("no private key in {}", e.key))?;
+    let key: PrivateKeyDer<'static> =
+        PrivateKeyDer::from_pem_slice(&open(&e.key)?).map_err(|err| match err {
+            pem::Error::NoItemsFound => anyhow::anyhow!("no private key in {}", e.key),
+            err => anyhow::anyhow!("reading {}: {err}", e.key),
+        })?;
     let ck = CertifiedKey::from_der(certs, key, provider)
         .map_err(|err| anyhow::anyhow!("{} / {}: {err}", e.cert, e.key))?;
     Ok(Arc::new(ck))

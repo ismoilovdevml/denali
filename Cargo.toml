@@ -5,7 +5,7 @@ edition = "2024"
 description = "Fast, lightweight, self-hosted web application firewall with built-in AI-bot defense, live dashboard and tamper-evident audit log"
 license = "Apache-2.0"
 repository = "https://github.com/ismoilovdevml/denali"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [dependencies]
 aho-corasick = "1.1.5"
@@ -34,9 +34,8 @@ parking_lot = "0.13.0"
 rand = "0.10.4"
 ring = "0.17.14"
 regex = "1.13.2"
-rust_xlsxwriter = "0.96.0"
+rust_xlsxwriter = "0.105.0"
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-rustls-pemfile = "2.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -57,13 +56,16 @@ rcgen = { version = "0.14.11", default-features = false, features = ["crypto", "
 # Builds br-compressed test bodies for the detection tests.
 brotli = "9.1.5"
 # RS256 test keys (ring cannot generate RSA keys). Test-only.
-rsa = { version = "0.9.10", features = ["getrandom"] }
+rsa = "0.10.0"
 tokio-util = { version = "0.7.20", features = ["codec"] }
 # XLSX export tests read the workbook back.
-zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 
 # RSA key generation in tests is slow unoptimized.
-[profile.dev.package.num-bigint-dig]
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.crypto-primes]
 opt-level = 3
 
 [profile.release]

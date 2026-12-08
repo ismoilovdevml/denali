@@ -430,9 +430,9 @@ fn client_tls(ca_file: Option<&str>) -> anyhow::Result<Arc<rustls::ClientConfig>
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(p) = ca_file {
-        let f =
-            std::fs::File::open(p).map_err(|e| anyhow::anyhow!("audit.sink ca_file {p}: {e}"))?;
-        for c in rustls_pemfile::certs(&mut std::io::BufReader::new(f)) {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let pem = std::fs::read(p).map_err(|e| anyhow::anyhow!("audit.sink ca_file {p}: {e}"))?;
+        for c in CertificateDer::pem_slice_iter(&pem) {
             roots
                 .add(c.map_err(|e| anyhow::anyhow!("audit.sink ca_file {p}: {e}"))?)
                 .map_err(|e| anyhow::anyhow!("audit.sink ca_file {p}: {e}"))?;

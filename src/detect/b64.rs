@@ -230,8 +230,10 @@ pub fn decode_utf7(s: &str) -> String {
         }
         let units: Vec<u16> = decode(&b[start..j])
             .unwrap_or_default()
-            .chunks_exact(2)
-            .map(|p| u16::from_be_bytes([p[0], p[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u16::from_be_bytes(*p))
             .collect();
         out.push_str(&String::from_utf16_lossy(&units));
         i = if b.get(j) == Some(&b'-') { j + 1 } else { j };

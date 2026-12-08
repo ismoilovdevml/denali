@@ -376,7 +376,7 @@ impl IpTable {
     /// (skipped if that shard is busy). Bounded work, never blocks.
     pub fn maybe_sweep(&self, now_ms: u64) {
         let t = self.tick.fetch_add(1, Ordering::Relaxed);
-        if t % 4 != 0 {
+        if !t.is_multiple_of(4) {
             return;
         }
         let Some(mut sh) = self.shards[(t / 4) % SHARDS].try_lock() else {

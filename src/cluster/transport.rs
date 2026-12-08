@@ -22,8 +22,9 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 fn load_certs(path: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
-    let f = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-    let certs: Vec<_> = rustls_pemfile::certs(&mut std::io::BufReader::new(f))
+    use rustls::pki_types::pem::PemObject;
+    let pem = std::fs::read(path).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+    let certs: Vec<_> = CertificateDer::pem_slice_iter(&pem)
         .collect::<Result<_, _>>()
         .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
     if certs.is_empty() {
@@ -33,10 +34,12 @@ fn load_certs(path: &str) -> anyhow::Result<Vec<CertificateDer<'static>>> {
 }
 
 fn load_key(path: &str) -> anyhow::Result<PrivateKeyDer<'static>> {
-    let f = std::fs::File::open(path).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
-    rustls_pemfile::private_key(&mut std::io::BufReader::new(f))
-        .map_err(|e| anyhow::anyhow!("{path}: {e}"))?
-        .ok_or_else(|| anyhow::anyhow!("{path}: no private key"))
+    use rustls::pki_types::pem::{self, PemObject};
+    let pem_bytes = std::fs::read(path).map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+    PrivateKeyDer::from_pem_slice(&pem_bytes).map_err(|e| match e {
+        pem::Error::NoItemsFound => anyhow::anyhow!("{path}: no private key"),
+        e => anyhow::anyhow!("{path}: {e}"),
+    })
 }
 
 fn roots(path: &str) -> anyhow::Result<rustls::RootCertStore> {

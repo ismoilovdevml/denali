@@ -108,7 +108,7 @@ fn unzip(data: &[u8]) -> std::collections::BTreeMap<String, String> {
         let mut f = z.by_index(i).unwrap();
         let mut s = String::new();
         if f.read_to_string(&mut s).is_ok() {
-            out.insert(f.name().to_string(), s);
+            out.insert(f.name().unwrap().to_string(), s);
         }
     }
     out
