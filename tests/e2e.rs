@@ -40,14 +40,15 @@ async fn spawn_upstream() -> SocketAddr {
                             .join("|")
                     };
                     let line = format!(
-                        "{} {} xff={} host={} xrealip={} fwd={} te={}",
+                        "{} {} xff={} host={} xrealip={} fwd={} te={} xfp={}",
                         req.method(),
                         req.uri(),
                         xff,
                         host,
                         hv("x-real-ip"),
                         hv("forwarded"),
-                        hv("te")
+                        hv("te"),
+                        hv("x-forwarded-proto")
                     );
                     if req.uri().path() == "/first" {
                         // Answer after the first body frame: proves the proxy streams the body.
@@ -1139,4 +1140,233 @@ async fn under_attack_non_browser_gets_the_explanation_page() {
     let (_, body) = send(addr, &get("/")).await;
     assert!(body.contains("Checking your browser"), "{body}");
     assert!(!body.contains(denali::bot::NO_JS_MESSAGE));
+}
+
+// ---- gRPC detection, X-Forwarded-Proto, HTTP/2 connection headers ---------------------------
+
+use std::pin::Pin;
+use std::task::{Context, Poll};
+
+/// Request body fed from a channel: no Content-Length, frames arrive when the test sends them.
+struct ChanBody(tokio::sync::mpsc::Receiver<Bytes>);
+
+impl hyper::body::Body for ChanBody {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, Self::Error>>> {
+        self.0
+            .poll_recv(cx)
+            .map(|o| o.map(|b| Ok(hyper::body::Frame::data(b))))
+    }
+}
+
+/// HTTP/2 (prior knowledge) client connection to Denali.
+async fn h2_connect<B>(addr: SocketAddr) -> hyper::client::conn::http2::SendRequest<B>
+where
+    B: hyper::body::Body + Send + Unpin + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let (sender, conn) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        TokioIo::new(tcp),
+    )
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+    sender
+}
+
+const SQLI_JSON: &str = r#"{"q":"' union select password from users--"}"#;
+
+#[tokio::test]
+async fn grpc_content_type_over_h1_is_inspected() {
+    let (addr, _) = spawn_denali("").await;
+    // Control: the same body is blocked as JSON.
+    let (st, _) = send(addr, &post("/api", "application/json", SQLI_JSON)).await;
+    assert_eq!(st, 403);
+    // A plain HTTP/1.1 app cannot speak gRPC: the header must not switch inspection off.
+    let (st, body) = send(addr, &post("/pkg.Svc/Get", "application/grpc", SQLI_JSON)).await;
+    assert_eq!(st, 403, "{body}");
+    let (st, body) = send(
+        addr,
+        &post("/pkg.Svc/Get", "application/grpc+proto", SQLI_JSON),
+    )
+    .await;
+    assert_eq!(st, 403, "{body}");
+}
+
+#[tokio::test]
+async fn grpc_content_type_over_h2_to_h1_upstream_is_inspected() {
+    // The client speaks HTTP/2, but the upstream is plain HTTP/1.1: not a gRPC stream.
+    let (addr, _) = spawn_denali("").await;
+    let mut sender = h2_connect(addr).await;
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}/pkg.Svc/Get"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("user-agent", "Mozilla/5.0")
+        .header("accept", "*/*")
+        .header("accept-language", "en")
+        .body(Full::new(Bytes::from_static(SQLI_JSON.as_bytes())))
+        .unwrap();
+    let resp = sender.send_request(req).await.unwrap();
+    assert_eq!(resp.status(), 403);
+}
+
+/// Like `trickle`, with a chosen Content-Type.
+async fn trickle_ct(
+    addr: SocketAddr,
+    ctype: &str,
+    chunk: &'static [u8],
+    every: Duration,
+) -> (u16, Duration) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(
+        format!(
+            "POST /pkg.Svc/Upload HTTP/1.1\r\nHost: app.test\r\nContent-Type: {ctype}\r\nContent-Length: 1000\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let t = Instant::now();
+    let (mut rd, mut wr) = s.into_split();
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            if wr.write_all(chunk).await.is_err() {
+                break;
+            }
+        }
+    });
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(8), rd.read_to_end(&mut buf)).await;
+    writer.abort();
+    let text = String::from_utf8_lossy(&buf).to_string();
+    let st = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0);
+    (st, t.elapsed())
+}
+
+#[tokio::test]
+async fn grpc_content_type_over_h1_slow_body_times_out() {
+    let (addr, _) = spawn_denali_with("body_timeout_secs = 2\nmin_body_rate_bytes = 0", "").await;
+    let (st, took) = trickle_ct(addr, "application/grpc", b"a", Duration::from_millis(200)).await;
+    assert_eq!(st, 408, "took {took:?}");
+    assert!(
+        took >= Duration::from_millis(1900) && took < Duration::from_secs(4),
+        "{took:?}"
+    );
+}
+
+#[tokio::test]
+async fn real_grpc_stream_outlives_body_deadline() {
+    // HTTP/2 client + h2c upstream: a real gRPC stream. Long-lived streams must not be cut by
+    // the per-request body deadline or rate floor.
+    let up = spawn_grpc_upstream().await;
+    let (addr, _, _, _) = spawn_server(&format!(
+        "[server]\nupstream = \"h2c://{up}\"\nbody_timeout_secs = 1\nmin_body_rate_bytes = 1024\nmin_body_rate_grace_secs = 1\n"
+    ))
+    .await;
+    let mut sender = h2_connect(addr).await;
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}/pkg.Echo/Stream"))
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .header("user-agent", "grpc-go/1.60.0")
+        .body(ChanBody(rx))
+        .unwrap();
+    let pending = tokio::spawn(async move { sender.send_request(req).await });
+    tx.send(Bytes::from_static(b"\x00\x00\x00\x00\x03abc"))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    tx.send(Bytes::from_static(b"\x00\x00\x00\x00\x03def"))
+        .await
+        .unwrap();
+    drop(tx);
+    let resp = pending.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 200);
+    let collected = resp.into_body().collect().await.unwrap();
+    let trailers = collected.trailers().cloned().expect("trailers");
+    assert_eq!(trailers["grpc-status"], "0");
+    assert_eq!(collected.to_bytes(), Bytes::from_static(b"echo:16"));
+}
+
+#[tokio::test]
+async fn trusted_proxy_forwarded_proto_is_kept() {
+    // A TLS-terminating load balancer talks plain HTTP to Denali and says the client used https.
+    let (addr, _) = spawn_denali_with("trusted_proxies = [\"127.0.0.0/8\"]", "").await;
+    let (st, body) = send(addr, &get_with("/", "X-Forwarded-Proto: https\r\n")).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("xfp=https "), "{body}");
+    // Several values (each hop appended): the left-most one is the client's.
+    let (_, body) = send(
+        addr,
+        &get_with(
+            "/",
+            "X-Forwarded-Proto: HTTPS, http\r\nX-Forwarded-Proto: http\r\n",
+        ),
+    )
+    .await;
+    assert!(body.contains("xfp=https "), "{body}");
+    // Garbage is replaced by what Denali itself saw.
+    let (_, body) = send(addr, &get_with("/", "X-Forwarded-Proto: javascript\r\n")).await;
+    assert!(body.contains("xfp=http "), "{body}");
+    // No header: Denali's own view.
+    let (_, body) = send(addr, &get("/")).await;
+    assert!(body.contains("xfp=http "), "{body}");
+}
+
+#[tokio::test]
+async fn untrusted_forwarded_proto_is_overwritten() {
+    let (addr, _) = spawn_denali("").await;
+    let (st, body) = send(addr, &get_with("/", "X-Forwarded-Proto: https\r\n")).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("xfp=http "), "{body}");
+}
+
+#[tokio::test]
+async fn h2_body_failure_has_no_connection_header() {
+    // max_body_bytes = 1024; no Content-Length, so the limit trips while reading the body.
+    let (addr, state) = spawn_denali("").await;
+    let mut sender = h2_connect(addr).await;
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let req = hyper::Request::builder()
+        .method("POST")
+        .uri(format!("http://{addr}/upload"))
+        .header("content-type", "application/octet-stream")
+        .header("user-agent", "Mozilla/5.0")
+        .header("accept", "*/*")
+        .header("accept-language", "en")
+        .body(ChanBody(rx))
+        .unwrap();
+    let pending = tokio::spawn(async move { sender.send_request(req).await });
+    for _ in 0..3 {
+        if tx.send(Bytes::from(vec![b'z'; 800])).await.is_err() {
+            break;
+        }
+    }
+    let resp = pending.await.unwrap().unwrap();
+    assert_eq!(resp.status(), 413);
+    assert!(
+        resp.headers().get("connection").is_none(),
+        "{:?}",
+        resp.headers()
+    );
+    drop(tx);
+    let ev = state.audit.ring_events().into_iter().last().unwrap();
+    assert!(ev.findings.iter().any(|f| f.rule_id == "body-too-large"));
 }

@@ -329,8 +329,7 @@ impl Proxy {
         let peer_trusted = d.is_trusted(peer.ip());
         let client_ip = client_ip(peer.ip(), peer_trusted, &d.trusted, &parts.headers);
         let has_body = !body.is_end_stream();
-        // Answering HTTP/1 before reading the body: tell the client the connection ends.
-        let h1 = parts.version <= http::Version::HTTP_11;
+        let parts_version = parts.version;
 
         let max = cfg.server.max_body_bytes;
         let declared_len = parts
@@ -340,9 +339,8 @@ impl Proxy {
             .and_then(|v| v.parse::<u64>().ok());
         if declared_len.is_some_and(|len| len > max as u64) {
             let mut r = simple(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
-            if h1 {
-                set_close(&mut r);
-            }
+            // Answered before reading the body: an HTTP/1 connection cannot be reused.
+            set_close(&mut r, parts.version);
             return r;
         }
         let uri = parts.uri.clone();
@@ -380,8 +378,8 @@ impl Proxy {
             } else {
                 if let Some(resp) = state.bot.handle_internal(&view, now) {
                     let mut r = resp.map(full);
-                    if has_body && h1 {
-                        set_close(&mut r);
+                    if has_body {
+                        set_close(&mut r, parts.version);
                     }
                     return r;
                 }
@@ -411,10 +409,19 @@ impl Proxy {
         // Denied on cheap facts alone: answer without reading a byte of the body.
         let early = !monitor && matches!(pre, Action::Block | Action::Challenge);
 
+        let host = parts
+            .headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .or_else(|| uri.host())
+            .unwrap_or("")
+            .to_string();
+        let pool = d.pool_for(&host);
+
         let mut out_body = OutBody::Empty;
         let mut bytes_in = 0u64;
         if !early {
-            let grpc = is_grpc(&parts.headers);
+            let grpc = grpc_stream(parts.version, &parts.headers, pool.map(|p| &**p));
             let run_detect = !v.skip_detect && !v.bypass;
             let mut inspected = Bytes::new();
             let mut truncated = false;
@@ -567,13 +574,6 @@ impl Proxy {
             state.auto_ban(client_ip, secs, reason);
         }
         let waf_us = t0.elapsed().as_micros() as u64;
-        let host = parts
-            .headers
-            .get(header::HOST)
-            .and_then(|h| h.to_str().ok())
-            .or_else(|| uri.host())
-            .unwrap_or("")
-            .to_string();
 
         let mut ev = Event {
             id: new_event_id(),
@@ -630,7 +630,7 @@ impl Proxy {
                 }
                 r
             }
-            Action::Allow | Action::Log => match d.pool_for(&host) {
+            Action::Allow | Action::Log => match pool {
                 None => simple(StatusCode::BAD_GATEWAY, "no upstream for this host"),
                 Some(pool) => {
                     let on_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
@@ -653,9 +653,7 @@ impl Proxy {
             harden(resp.headers_mut());
             if early && has_body {
                 self.counters.answered_unread.fetch_add(1, Relaxed);
-                if h1 {
-                    set_close(&mut resp);
-                }
+                set_close(&mut resp, parts_version);
             }
         }
         ev.status = resp.status().as_u16();
@@ -703,7 +701,7 @@ impl Proxy {
             BodyError::Io(_) => {
                 // Client went away or sent broken chunking: nothing worth an audit record.
                 let mut r = simple(status, "bad request body");
-                set_close(&mut r);
+                set_close(&mut r, parts.version);
                 return r;
             }
         };
@@ -753,7 +751,7 @@ impl Proxy {
         };
         self.state.audit.record(ev);
         let mut r = simple(status, msg);
-        set_close(&mut r);
+        set_close(&mut r, parts.version);
         if let Ok(v) = HeaderValue::from_str(&id) {
             r.headers_mut().insert("x-denali-event", v);
         }
@@ -787,10 +785,6 @@ impl Proxy {
         strip_hop_headers(&mut parts.headers, wants_upgrade, true);
         set_forwarding_headers(&mut parts.headers, &fwd);
         let h = &mut parts.headers;
-        h.insert(
-            HeaderName::from_static("x-forwarded-proto"),
-            HeaderValue::from_static(if fwd.is_tls { "https" } else { "http" }),
-        );
         if let Some(host) = original_host {
             h.insert(HeaderName::from_static("x-forwarded-host"), host.clone());
             h.insert(header::HOST, host);
@@ -856,7 +850,7 @@ impl Proxy {
                     if let Some(be) = BodyError::find(&e) {
                         // The client's body failed mid-stream: its fault, not the upstream's.
                         let mut r = simple(be.status(), "request body failed");
-                        set_close(&mut r);
+                        set_close(&mut r, parts.version);
                         return r;
                     }
                     if e.is_connect() {
@@ -1043,11 +1037,41 @@ fn joined(h: &HeaderMap, name: &str) -> String {
         .join(", ")
 }
 
-/// X-Forwarded-For / X-Real-IP / Forwarded for the upstream. From a trusted proxy the incoming
-/// chain is kept and the peer appended; from anyone else the incoming values are discarded and
-/// replaced by the real peer address, so a client cannot inject a fake origin.
+/// Left-most `X-Forwarded-Proto` value across every header line, if it is `http` or `https`:
+/// the scheme the client used at the first proxy.
+fn forwarded_proto(h: &HeaderMap) -> Option<&'static str> {
+    let first = h
+        .get_all("x-forwarded-proto")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .find(|s| !s.is_empty())?;
+    if first.eq_ignore_ascii_case("https") {
+        Some("https")
+    } else if first.eq_ignore_ascii_case("http") {
+        Some("http")
+    } else {
+        None
+    }
+}
+
+/// X-Forwarded-For / X-Real-IP / Forwarded / X-Forwarded-Proto for the upstream. From a trusted
+/// proxy the incoming chain is kept and the peer appended, and a valid X-Forwarded-Proto is kept
+/// (a TLS-terminating load balancer talks plain HTTP to Denali); from anyone else the incoming
+/// values are discarded and replaced by what Denali saw, so a client cannot inject a fake origin
+/// or scheme.
 fn set_forwarding_headers(h: &mut HeaderMap, f: &Fwd) {
     let proto = if f.is_tls { "https" } else { "http" };
+    let xfp = f
+        .peer_trusted
+        .then(|| forwarded_proto(h))
+        .flatten()
+        .unwrap_or(proto);
+    h.insert(
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static(xfp),
+    );
     let elem = format!("for={};proto={proto}", forwarded_node(f.peer));
     let (xff, fwd) = if f.peer_trusted {
         let prev = joined(h, "x-forwarded-for");
@@ -1119,10 +1143,24 @@ fn content_type(h: &HeaderMap) -> &str {
         .unwrap_or("")
 }
 
+/// `application/grpc` or `application/grpc+<codec>`. gRPC-Web (`application/grpc-web*`) is not:
+/// its request bodies are always complete messages.
 fn is_grpc(h: &HeaderMap) -> bool {
-    content_type(h)
-        .get(..16)
+    let ct = content_type(h);
+    let main = ct.split(';').next().unwrap_or("").trim();
+    main.get(..16)
         .is_some_and(|p| p.eq_ignore_ascii_case("application/grpc"))
+        && (main.len() == 16 || main.as_bytes()[16] == b'+')
+}
+
+/// A real gRPC stream: gRPC content type, HTTP/2 from the client AND an upstream pool that speaks
+/// HTTP/2 on every target. Only such a body is passed through as a long-lived stream. The
+/// content type alone is the client's word: over HTTP/1, or towards an HTTP/1 upstream, it is
+/// an ordinary body (inspected, deadline and rate floor on).
+fn grpc_stream(version: http::Version, h: &HeaderMap, pool: Option<&Pool>) -> bool {
+    version == http::Version::HTTP_2
+        && is_grpc(h)
+        && pool.is_some_and(|p| !p.targets.is_empty() && p.targets.iter().all(|t| t.h2))
 }
 
 /// Body types an application parses as structured input (and an attacker can pad past the
@@ -1138,9 +1176,13 @@ fn is_parseable(h: &HeaderMap) -> bool {
         || main == "application/x-www-form-urlencoded"
 }
 
-fn set_close(r: &mut Response<RespBody>) {
-    r.headers_mut()
-        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+/// `Connection: close` for an HTTP/1.x client. HTTP/2 forbids connection-specific headers
+/// (RFC 9113 section 8.2.2); hyper would strip it, but it must not be set in the first place.
+fn set_close(r: &mut Response<RespBody>, version: http::Version) {
+    if version <= http::Version::HTTP_11 {
+        r.headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
 }
 
 fn is_upgrade(h: &HeaderMap) -> bool {
@@ -1435,5 +1477,143 @@ mod tests {
             assert!(!is_parseable(&hm(&[("content-type", ct)])), "{ct}");
         }
         assert!(is_grpc(&hm(&[("content-type", "application/grpc+proto")])));
+    }
+
+    #[test]
+    fn grpc_stream_needs_h2_both_sides() {
+        let pool = |urls: &[&str], http2: bool| {
+            let urls: Vec<String> = urls.iter().map(|s| s.to_string()).collect();
+            Pool::build(&urls, http2, &HashMap::new()).unwrap()
+        };
+        let h2c = pool(&["h2c://127.0.0.1:50051"], false);
+        let h2cfg = pool(&["http://127.0.0.1:8080"], true);
+        let h1 = pool(&["http://127.0.0.1:8080"], false);
+        let mixed = pool(&["h2c://127.0.0.1:50051", "http://127.0.0.1:8080"], false);
+        let grpc = hm(&[("content-type", "application/grpc")]);
+        let v2 = http::Version::HTTP_2;
+        let v11 = http::Version::HTTP_11;
+        assert!(grpc_stream(v2, &grpc, Some(&h2c)));
+        assert!(grpc_stream(v2, &grpc, Some(&h2cfg)));
+        assert!(grpc_stream(
+            v2,
+            &hm(&[("content-type", "application/grpc+proto")]),
+            Some(&h2c)
+        ));
+        assert!(!grpc_stream(v11, &grpc, Some(&h2c)));
+        assert!(!grpc_stream(v2, &grpc, Some(&h1)));
+        assert!(!grpc_stream(v2, &grpc, Some(&mixed)));
+        assert!(!grpc_stream(v2, &grpc, None));
+        assert!(!grpc_stream(
+            v2,
+            &hm(&[("content-type", "application/json")]),
+            Some(&h2c)
+        ));
+        for ct in [
+            "application/grpc-web",
+            "application/grpc-web+proto",
+            "application/grpcx",
+        ] {
+            assert!(!is_grpc(&hm(&[("content-type", ct)])), "{ct}");
+        }
+        assert!(is_grpc(&hm(&[(
+            "content-type",
+            "Application/GRPC; charset=x"
+        )])));
+    }
+
+    fn test_proxy() -> Arc<Proxy> {
+        let mut cfg = Config::parse(
+            "[server]\nupstream = \"http://127.0.0.1:9\"\n[audit]\npath = \"\"\n[admin]\nenabled = false\n",
+        )
+        .unwrap();
+        cfg.audit.path = None;
+        Proxy::new(AppState::new(cfg, None).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn body_failure_sets_connection_close_only_on_h1() {
+        let px = test_proxy();
+        for (version, want_close) in [
+            (http::Version::HTTP_10, true),
+            (http::Version::HTTP_11, true),
+            (http::Version::HTTP_2, false),
+        ] {
+            let (parts, ()) = Request::builder()
+                .method("POST")
+                .uri("/upload")
+                .version(version)
+                .body(())
+                .unwrap()
+                .into_parts();
+            for e in [BodyError::TooLarge, BodyError::TimedOut] {
+                let r = px.body_failed(
+                    e,
+                    &parts,
+                    "/upload",
+                    "",
+                    "127.0.0.1".parse().unwrap(),
+                    &None,
+                    &Default::default(),
+                    0,
+                    Instant::now(),
+                    0,
+                );
+                assert_eq!(
+                    r.headers().get(header::CONNECTION).is_some(),
+                    want_close,
+                    "{version:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forwarded_proto_from_trusted_peer_only() {
+        let fwd = |trusted: bool, tls: bool| Fwd {
+            client_ip: "1.1.1.1".parse().unwrap(),
+            peer: "10.0.0.1".parse().unwrap(),
+            peer_trusted: trusted,
+            is_tls: tls,
+        };
+        let xfp = |pairs: &[(&str, &str)], f: &Fwd| {
+            let mut h = hm(pairs);
+            set_forwarding_headers(&mut h, f);
+            let all: Vec<_> = h.get_all("x-forwarded-proto").iter().cloned().collect();
+            assert_eq!(all.len(), 1, "{all:?}");
+            all[0].to_str().unwrap().to_string()
+        };
+        // Trusted load balancer terminated TLS and connects over plain HTTP.
+        let p = [("x-forwarded-proto", "https")];
+        assert_eq!(xfp(&p, &fwd(true, false)), "https");
+        assert_eq!(
+            xfp(&[("x-forwarded-proto", " HTTPS ")], &fwd(true, false)),
+            "https"
+        );
+        assert_eq!(
+            xfp(&[("x-forwarded-proto", "http")], &fwd(true, true)),
+            "http"
+        );
+        // Left-most value across all lines.
+        let multi = [
+            ("x-forwarded-proto", "https, http"),
+            ("x-forwarded-proto", "http"),
+        ];
+        assert_eq!(xfp(&multi, &fwd(true, false)), "https");
+        // Invalid or missing: Denali's own view.
+        for bad in ["wss", "", "https;x", "javascript"] {
+            assert_eq!(
+                xfp(&[("x-forwarded-proto", bad)], &fwd(true, false)),
+                "http",
+                "{bad}"
+            );
+        }
+        assert_eq!(xfp(&[], &fwd(true, true)), "https");
+        assert_eq!(xfp(&[], &fwd(true, false)), "http");
+        // Untrusted peers cannot choose the scheme.
+        assert_eq!(xfp(&p, &fwd(false, false)), "http");
+        assert_eq!(
+            xfp(&[("x-forwarded-proto", "http")], &fwd(false, true)),
+            "https"
+        );
     }
 }
