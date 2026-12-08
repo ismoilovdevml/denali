@@ -550,6 +550,46 @@ async fn uninspected_body_log_policy() {
 }
 
 #[tokio::test]
+async fn body_override_per_path() {
+    let (addr, state) = spawn_denali_with(
+        "inspect_body_bytes = 32\n[[server.body_override]]\npaths = [\"/sign/*\"]\nuninspected_body = \"log\"\n[[server.body_override]]\npaths = [\"/big/*\"]\ninspect_body_bytes = 512\n",
+        "",
+    )
+    .await;
+    // ring_events() is newest first.
+    let json = format!("{{\"pkcs7\":\"{}\"}}", "QUJD".repeat(50));
+    // Log policy on the signing path only; other paths and other spellings keep "block".
+    let (st, _) = send(addr, &post("/sign/doc", "application/json", &json)).await;
+    assert_eq!(st, 200);
+    let ev = state.audit.ring_events().into_iter().next().unwrap();
+    assert!(
+        ev.findings
+            .iter()
+            .any(|f| f.rule_id == "body-uninspected" && f.score == 0)
+    );
+    for p in ["/api", "/SIGN/doc"] {
+        let (st, _) = send(addr, &post(p, "application/json", &json)).await;
+        assert_eq!(st, 403, "{p}");
+    }
+    // A raised limit inspects the whole body: no uninspected tail, and the tail attack is seen.
+    let (st, body) = send(addr, &post("/big/save", "application/json", &json)).await;
+    assert_eq!(st, 200, "{body}");
+    let tail = format!(
+        "{{\"doc\":\"{}\",\"q\":\"1' union select password from users-- -\"}}",
+        "x".repeat(100)
+    );
+    let (st, _) = send(addr, &post("/big/save", "application/json", &tail)).await;
+    assert_eq!(st, 403);
+    let ev = state.audit.ring_events().into_iter().next().unwrap();
+    assert!(
+        ev.findings.iter().any(|f| f.rule_id.starts_with("sqli")),
+        "{:?}",
+        ev.findings
+    );
+    assert!(ev.findings.iter().all(|f| f.rule_id != "body-uninspected"));
+}
+
+#[tokio::test]
 async fn large_body_tail_is_streamed_to_upstream() {
     let (addr, _) = spawn_denali_with("inspect_body_bytes = 64", "").await;
     let mut s = TcpStream::connect(addr).await.unwrap();

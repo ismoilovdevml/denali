@@ -1,5 +1,5 @@
 //! Request body preparation before extraction: `Content-Encoding` decoding (gzip, deflate, br,
-//! stacked) behind a zip-bomb guard, content sniffing for spoofed `Content-Type`s, and the path
+//! zstd, stacked) behind a zip-bomb guard, content sniffing for spoofed `Content-Type`s, and the path
 //! normalizer used for `llm_paths` and exclusions.
 
 use super::rules::Rule;
@@ -9,6 +9,27 @@ use std::io::Read;
 
 /// The ratio cap only applies once the output is past this size: small bodies compress well.
 const RATIO_FLOOR: usize = 64 * 1024;
+
+/// Largest zstd window accepted. RFC 9659 caps the window of the `zstd` HTTP content coding at
+/// 8 MiB; the decoder reserves the declared window up front, so a larger one is refused before
+/// any memory is taken (a 6-byte header could otherwise ask for 128 MiB).
+const ZSTD_MAX_WINDOW: u64 = 8 * 1024 * 1024;
+
+/// Frames (data or skippable) accepted in one zstd body. Real encoders emit one, parallel ones a
+/// few per MiB; thousands of empty frames would only burn CPU on decoder set-up.
+const ZSTD_MAX_FRAMES: u32 = 256;
+
+/// Error payload for [`ZSTD_MAX_FRAMES`]: corrupt even when the body was cut short.
+#[derive(Debug)]
+struct TooManyFrames;
+
+impl std::fmt::Display for TooManyFrames {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "more than {ZSTD_MAX_FRAMES} zstd frames")
+    }
+}
+
+impl std::error::Error for TooManyFrames {}
 
 pub struct Body<'a> {
     pub bytes: Cow<'a, [u8]>,
@@ -47,6 +68,55 @@ fn is_zlib(b: &[u8]) -> bool {
         && (u16::from(b[0]) << 8 | u16::from(b[1])) % 31 == 0
 }
 
+/// zstd body as a `Read`: every frame in turn (RFC 8878 allows several, like multi-member gzip),
+/// skippable frames skipped. The single-frame `StreamingDecoder` alone would stop after the first
+/// frame and leave the rest of the body uninspected.
+struct ZstdFrames<'a> {
+    rest: &'a [u8],
+    frames: u32,
+    cur: Option<ruzstd::decoding::StreamingDecoder<&'a [u8], ruzstd::decoding::FrameDecoder>>,
+}
+
+impl Read for ZstdFrames<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
+        loop {
+            if let Some(d) = &mut self.cur {
+                let n = d.read(buf)?;
+                if n > 0 || buf.is_empty() {
+                    return Ok(n);
+                }
+                // Frame done: carry on after the bytes it consumed.
+                self.rest = self.cur.take().map(|d| d.into_inner()).unwrap_or_default();
+            }
+            if self.rest.is_empty() {
+                return Ok(0);
+            }
+            self.frames += 1;
+            if self.frames > ZSTD_MAX_FRAMES {
+                return Err(std::io::Error::other(TooManyFrames));
+            }
+            match ruzstd::decoding::StreamingDecoder::new_with_max_window_size(
+                self.rest,
+                ZSTD_MAX_WINDOW,
+            ) {
+                Ok(d) => self.cur = Some(d),
+                Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
+                    length,
+                    ..
+                })) => {
+                    let skip = 8usize.saturating_add(length as usize);
+                    if skip > self.rest.len() {
+                        return Err(std::io::Error::other("truncated skippable zstd frame"));
+                    }
+                    self.rest = &self.rest[skip..];
+                }
+                Err(e) => return Err(std::io::Error::other(e)),
+            }
+        }
+    }
+}
+
 /// Decode one layer, reading at most `limit + 1` bytes of output.
 fn decode_one(
     coding: &str,
@@ -59,6 +129,11 @@ fn decode_one(
         "deflate" if is_zlib(input) => Box::new(flate2::read::ZlibDecoder::new(input)),
         "deflate" => Box::new(flate2::read::DeflateDecoder::new(input)),
         "br" => Box::new(brotli_decompressor::Decompressor::new(input, 8192)),
+        "zstd" => Box::new(ZstdFrames {
+            rest: input,
+            frames: 0,
+            cur: None,
+        }),
         _ => return Err((Fail::Unsupported, Vec::new())),
     };
     let mut out = Vec::with_capacity(input.len().saturating_mul(4).min(limit + 1));
@@ -70,7 +145,7 @@ fn decode_one(
     match res {
         Ok(_) => Ok(out),
         // A body cut at the inspect limit ends mid-stream: keep what decoded.
-        Err(_) if truncated => Ok(out),
+        Err(e) if truncated && !e.get_ref().is_some_and(|x| x.is::<TooManyFrames>()) => Ok(out),
         Err(_) => Err((Fail::Corrupt, out)),
     }
 }

@@ -4,6 +4,9 @@ use crate::core::Mode;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Default `server.inspect_body_bytes`, also the decompression cap when neither is configured.
+pub const DEFAULT_INSPECT_BODY_BYTES: usize = 1024 * 1024;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -32,9 +35,25 @@ impl Config {
     }
 
     pub fn parse(text: &str) -> anyhow::Result<Self> {
-        let cfg: Config = toml::from_str(text)?;
+        let mut cfg: Config = toml::from_str(text)?;
+        cfg.resolve();
         cfg.validate()?;
         Ok(cfg)
+    }
+
+    /// Fill settings derived from others when they are not set explicitly.
+    fn resolve(&mut self) {
+        // A compressed body gets the same room as the same body sent plain: a 600 KiB JSON must
+        // not pass plain and fail with proto-009 when gzip-encoded.
+        if self.detect.max_decompressed_bytes.is_none() {
+            let largest = self
+                .server
+                .body_override
+                .iter()
+                .filter_map(|o| o.inspect_body_bytes)
+                .fold(self.server.inspect_body_bytes, usize::max);
+            self.detect.max_decompressed_bytes = Some(largest);
+        }
     }
 
     fn validate(&self) -> anyhow::Result<()> {
@@ -56,6 +75,19 @@ impl Config {
             .map_err(|e| anyhow::anyhow!("server.trusted_proxies: {e}"))?;
         if let Some(t) = &self.tls {
             t.entries()?;
+        }
+        for o in &self.server.body_override {
+            if o.paths.is_empty() || o.paths.iter().any(|p| !p.starts_with(['/', '*'])) {
+                anyhow::bail!(
+                    "server.body_override: paths must be non-empty globs starting with '/' or '*'"
+                );
+            }
+            if o.inspect_body_bytes.is_none() && o.uninspected_body.is_none() {
+                anyhow::bail!(
+                    "server.body_override {:?}: set inspect_body_bytes and/or uninspected_body",
+                    o.paths
+                );
+            }
         }
         if let Some(p) = &self.server.health_path
             && !p.starts_with('/')
@@ -166,6 +198,22 @@ pub enum UninspectedPolicy {
     Allow,
 }
 
+/// Per-path body inspection settings: `[[server.body_override]]`. The first entry whose `paths`
+/// glob matches the normalized request path wins; unset fields keep the `[server]` values.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BodyOverride {
+    /// `*` globs on the normalized path, matched case-sensitively (a spelling that misses gets
+    /// the `[server]` values).
+    pub paths: Vec<String>,
+    /// Replaces `server.inspect_body_bytes` on these paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inspect_body_bytes: Option<usize>,
+    /// Replaces `server.uninspected_body` on these paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uninspected_body: Option<UninspectedPolicy>,
+}
+
 /// What to do when the blocking inspection pool and its queue are full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -198,6 +246,8 @@ pub struct ServerConfig {
     pub inspect_overload: OverloadPolicy,
     /// Parseable body (JSON, form, XML, text) larger than `inspect_body_bytes`.
     pub uninspected_body: UninspectedPolicy,
+    /// Per-path `inspect_body_bytes` / `uninspected_body`: `[[server.body_override]]` tables.
+    pub body_override: Vec<BodyOverride>,
     /// CIDRs whose X-Forwarded-For / X-Real-IP we trust for the client address.
     pub trusted_proxies: Vec<String>,
     /// Time to the upstream's response headers.
@@ -216,7 +266,8 @@ pub struct ServerConfig {
     pub upstream_eject_after_5xx: u32,
     /// Set the Server header on WAF-generated pages to this value.
     pub server_header: String,
-    /// Time allowed for the whole request body.
+    /// Time allowed for the whole request body; 0 = no limit. Slow-drip clients are cut off by
+    /// `min_body_rate_bytes` long before this, so it only has to bound a legitimate slow upload.
     pub body_timeout_secs: u64,
     /// Minimum average body upload rate (bytes/s) once the grace period has passed; 0 = off.
     pub min_body_rate_bytes: u64,
@@ -242,12 +293,13 @@ impl Default for ServerConfig {
             listen: Some("0.0.0.0:8080".into()),
             upstream: Upstreams::default(),
             max_body_bytes: 16 * 1024 * 1024,
-            inspect_body_bytes: 1024 * 1024,
+            inspect_body_bytes: DEFAULT_INSPECT_BODY_BYTES,
             inline_inspect_bytes: 16 * 1024,
             inspect_workers: 0,
             inspect_queue: 256,
             inspect_overload: OverloadPolicy::Block,
             uninspected_body: UninspectedPolicy::Block,
+            body_override: vec![],
             trusted_proxies: vec![],
             upstream_timeout_secs: 60,
             upstream_total_timeout_secs: 0,
@@ -258,7 +310,7 @@ impl Default for ServerConfig {
             upstream_eject_secs: 10,
             upstream_eject_after_5xx: 5,
             server_header: "denali".into(),
-            body_timeout_secs: 30,
+            body_timeout_secs: 120,
             min_body_rate_bytes: 1024,
             min_body_rate_grace_secs: 5,
             header_timeout_secs: 15,
@@ -270,6 +322,22 @@ impl Default for ServerConfig {
             h2_max_header_list_bytes: 64 * 1024,
             h2_keepalive_timeout_secs: 20,
         }
+    }
+}
+
+impl ServerConfig {
+    /// Effective `(inspect_body_bytes, uninspected_body)` for a normalized request path.
+    pub fn body_policy(&self, norm_path: &str) -> (usize, UninspectedPolicy) {
+        let o = self
+            .body_override
+            .iter()
+            .find(|o| o.paths.iter().any(|p| crate::detect::glob(p, norm_path)));
+        (
+            o.and_then(|o| o.inspect_body_bytes)
+                .unwrap_or(self.inspect_body_bytes),
+            o.and_then(|o| o.uninspected_body)
+                .unwrap_or(self.uninspected_body),
+        )
     }
 }
 
@@ -405,6 +473,74 @@ mod tests {
             .is_err(),
             "key required"
         );
+    }
+
+    #[test]
+    fn decompression_cap_follows_inspect_limit() {
+        let c = Config::parse("[server]\nupstream = \"http://d:1\"\n").unwrap();
+        assert_eq!(
+            c.detect.max_decompressed_bytes,
+            Some(c.server.inspect_body_bytes)
+        );
+        assert_eq!(c.server.inspect_body_bytes, DEFAULT_INSPECT_BODY_BYTES);
+        let c =
+            Config::parse("[server]\nupstream = \"http://d:1\"\ninspect_body_bytes = 2097152\n")
+                .unwrap();
+        assert_eq!(c.detect.max_decompressed_bytes, Some(2 << 20));
+        // A per-path override raises it too.
+        let c = Config::parse(
+            "[server]\nupstream = \"http://d:1\"\n[[server.body_override]]\npaths = [\"/sign\"]\ninspect_body_bytes = 4194304\n",
+        )
+        .unwrap();
+        assert_eq!(c.detect.max_decompressed_bytes, Some(4 << 20));
+        // An explicit value wins.
+        let c = Config::parse(
+            "[server]\nupstream = \"http://d:1\"\ninspect_body_bytes = 2097152\n[detect]\nmax_decompressed_bytes = 65536\n",
+        )
+        .unwrap();
+        assert_eq!(c.detect.max_decompressed_bytes, Some(65536));
+    }
+
+    #[test]
+    fn body_override_per_path() {
+        let c = Config::parse(
+            "[server]\nupstream = \"http://d:1\"\n[[server.body_override]]\npaths = [\"/api/sign/*\"]\ninspect_body_bytes = 4194304\n[[server.body_override]]\npaths = [\"/docs/*/save\"]\nuninspected_body = \"log\"\n",
+        )
+        .unwrap();
+        let s = &c.server;
+        assert_eq!(
+            s.body_policy("/api/sign/pkcs7"),
+            (4 << 20, UninspectedPolicy::Block)
+        );
+        assert_eq!(
+            s.body_policy("/docs/42/save"),
+            (DEFAULT_INSPECT_BODY_BYTES, UninspectedPolicy::Log)
+        );
+        // Case-sensitive: another spelling gets the strict [server] values.
+        assert_eq!(
+            s.body_policy("/API/sign/pkcs7"),
+            (DEFAULT_INSPECT_BODY_BYTES, UninspectedPolicy::Block)
+        );
+        assert_eq!(
+            s.body_policy("/other"),
+            (DEFAULT_INSPECT_BODY_BYTES, UninspectedPolicy::Block)
+        );
+        for bad in [
+            "[[server.body_override]]\npaths = []\nuninspected_body = \"log\"\n",
+            "[[server.body_override]]\npaths = [\"api\"]\nuninspected_body = \"log\"\n",
+            "[[server.body_override]]\npaths = [\"/api\"]\n",
+        ] {
+            let text = format!("[server]\nupstream = \"http://d:1\"\n{bad}");
+            assert!(Config::parse(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn defaults_for_slow_uploads() {
+        let s = ServerConfig::default();
+        assert_eq!(s.body_timeout_secs, 120);
+        assert!(s.min_body_rate_bytes > 0, "slowloris floor stays on");
+        assert_eq!(s.uninspected_body, UninspectedPolicy::Block);
     }
 
     #[test]

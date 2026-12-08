@@ -418,6 +418,8 @@ impl Proxy {
             let run_detect = !v.skip_detect && !v.bypass;
             let mut inspected = Bytes::new();
             let mut truncated = false;
+            // `[[server.body_override]]` may change both per path.
+            let (inspect_limit, uninspected) = cfg.server.body_policy(&norm_path);
             if has_body {
                 let limits = BodyLimits {
                     max_bytes: max as u64,
@@ -433,7 +435,7 @@ impl Proxy {
                 };
                 let mut g = GuardedBody::new(body, limits);
                 if run_detect && !grpc {
-                    match read_prefix(&mut g, cfg.server.inspect_body_bytes).await {
+                    match read_prefix(&mut g, inspect_limit).await {
                         Ok(p) => {
                             bytes_in = p.data.len() as u64;
                             inspected = p.data.clone();
@@ -466,11 +468,11 @@ impl Proxy {
                 }
             }
             if run_detect {
-                let limit = cfg.server.inspect_body_bytes;
+                let limit = inspect_limit;
                 let ilen = inspected.len().min(limit);
                 truncated |= inspected.len() > limit;
                 if truncated && is_parseable(&parts.headers) {
-                    let score = match cfg.server.uninspected_body {
+                    let score = match uninspected {
                         UninspectedPolicy::Block => Some(cfg.waf.block_threshold),
                         UninspectedPolicy::Log => Some(0),
                         UninspectedPolicy::Allow => None,
