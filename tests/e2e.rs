@@ -1410,3 +1410,106 @@ async fn h2_body_failure_has_no_connection_header() {
     let ev = state.audit.ring_events().into_iter().last().unwrap();
     assert!(ev.findings.iter().any(|f| f.rule_id == "body-too-large"));
 }
+
+/// `[[bot.service_clients]]` is matched on the client IP resolved through `trusted_proxies`. A
+/// service client skips the automation heuristics and the challenge (here: under-attack mode,
+/// which refuses non-browser requests), but attack detection still blocks it. Events and
+/// statistics carry the "internal service" class.
+#[tokio::test]
+async fn service_clients_skip_bot_heuristics_but_not_attack_detection() {
+    let (addr, state) = spawn_denali_with(
+        "trusted_proxies = [\"127.0.0.0/8\"]",
+        r#"
+[bot]
+challenge_all = true
+[[bot.service_clients]]
+name = "backend"
+networks = ["198.51.100.0/24"]
+"#,
+    )
+    .await;
+    let req = |xff: &str, path: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: app.test\r\nUser-Agent: okhttp/4.12.0\r\nAccept: */*\r\nX-Forwarded-For: {xff}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    // From the service network (behind the trusted proxy): forwarded despite under-attack mode.
+    let (st, body) = send(addr, &req("198.51.100.7", "/orders")).await;
+    assert_eq!(st, 200, "{body}");
+    // The same client from elsewhere is refused (cannot run the browser check).
+    let (st, _) = send(addr, &req("203.0.113.9", "/orders")).await;
+    assert_eq!(st, 403);
+    // Attack detection still applies to the service client.
+    let (st, _) = send(
+        addr,
+        &req(
+            "198.51.100.7",
+            "/q?id=1%27%20union%20select%20password%20from%20users--",
+        ),
+    )
+    .await;
+    assert_eq!(st, 403);
+
+    let evs = state.audit.ring_events();
+    let svc = evs
+        .iter()
+        .find(|e| e.path == "/orders" && e.status == 200)
+        .unwrap();
+    assert_eq!(svc.service.as_deref(), Some("backend"));
+    assert_eq!(svc.client_ip.to_string(), "198.51.100.7");
+    assert!(svc.findings.is_empty(), "{:?}", svc.findings);
+    let other = evs
+        .iter()
+        .find(|e| e.path == "/orders" && e.status == 403)
+        .unwrap();
+    assert_eq!(other.service, None);
+    let attack = evs.iter().find(|e| e.path == "/q").unwrap();
+    assert_eq!(attack.service.as_deref(), Some("backend"));
+    assert!(
+        attack
+            .findings
+            .iter()
+            .any(|f| f.category == denali::core::Category::Sqli)
+    );
+    let s = state.audit.stats();
+    assert_eq!(s["totals"]["service_requests"], 2);
+    assert_eq!(s["service_clients"]["top"][0]["key"], "backend");
+    assert_eq!(s["service_clients"]["top"][0]["count"], 2);
+}
+
+/// Monitor mode: the would-block count is exposed per time bucket, and low-signal bot hints on
+/// allowed requests stay out of findings and categories.
+#[tokio::test]
+async fn monitor_mode_series_and_low_signal_hints() {
+    let (addr, state) = spawn_denali("").await;
+    state.set_mode(Mode::Monitor);
+    let lib = "GET /items HTTP/1.1\r\nHost: app.test\r\nUser-Agent: python-requests/2.32\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+    for _ in 0..3 {
+        let (st, _) = send(addr, lib).await;
+        assert_eq!(st, 200);
+    }
+    // An attack from the same library client: the bot notice next to it is still only a hint.
+    let (st, _) = send(
+        addr,
+        &lib.replace(
+            "/items",
+            "/q?id=1%27%20union%20select%20password%20from%20users--",
+        ),
+    )
+    .await;
+    assert_eq!(st, 200, "monitor mode lets it through");
+    let s = state.audit.stats();
+    assert_eq!(s["totals"]["monitored"], 1);
+    assert_eq!(s["totals"]["hints"], 4, "{}", s["totals"]);
+    assert!(s["categories"].get("bot").is_none(), "{}", s["categories"]);
+    assert!(s["categories"]["sqli"].as_u64().unwrap() >= 1);
+    for k in ["10s", "1m", "1h", "1d"] {
+        let m: u64 = s["series"][k]["monitored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_u64().unwrap())
+            .sum();
+        assert_eq!(m, 1, "series {k}");
+    }
+}

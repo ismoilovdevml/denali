@@ -34,6 +34,7 @@ fn ev(i: u64, action: Action, score: u32) -> Event {
         country: Some("DE".into()),
         asn: None,
         as_org: None,
+        service: None,
     }
 }
 
@@ -75,6 +76,7 @@ fn sample(n_events: u64) -> Report {
         attacks: vec![("sqli".into(), 10), ("=cmd|' /C calc'!A0".into(), 3)],
         countries: vec![("DE".into(), 7)],
         bots: vec![("GPTBot".into(), 4)],
+        services: vec![("backend".into(), 6)],
         ips: vec![("203.0.113.5".into(), 9)],
         events: top.into_rows(),
         events_source: "events in memory".into(),
@@ -126,6 +128,7 @@ fn xlsx_has_every_sheet_and_no_live_formulas() {
         "Countries",
         "Bots",
         "Top IPs",
+        "Services",
         "Top events",
     ] {
         assert!(wb.contains(&format!("name=\"{name}\"")), "sheet {name}");
@@ -190,6 +193,8 @@ fn pdf_is_well_formed() {
     assert!(text.contains(&format!("/Count {pages}")));
     assert!(text.contains(&format!("(Page {pages} of {pages})")));
     assert!(text.contains("(Denali security report)"));
+    assert!(text.contains("(Internal services \\(service clients\\))"));
+    assert!(text.contains("(backend)"));
     assert!(text.contains("\\(with parentheses\\)") && text.contains("backslash \\\\ in"));
     assert!(text.contains("Z\\374rich"), "Latin-1 as WinAnsi octal");
 }

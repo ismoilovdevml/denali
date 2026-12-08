@@ -99,6 +99,7 @@ fn sample_event(action: Action) -> Event {
         country: None,
         asn: None,
         as_org: None,
+        service: None,
     }
 }
 

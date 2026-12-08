@@ -16,20 +16,20 @@ const sum = (a) => a.reduce((x, y) => x + y, 0);
 /** Totals for the selected range and, when the process has been up long enough, the previous one. */
 function rangeTotals(st) {
   const ser = st.series[RANGES[range].key];
-  const req = sum(ser.requests), blk = sum(ser.blocked), chl = sum(ser.challenged);
+  const req = sum(ser.requests), blk = sum(ser.blocked), chl = sum(ser.challenged), mon = sum(ser.monitored || []);
   let prev = null;
   const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 }[range];
   const covered = st.now_ms - st.since_ms >= 2 * span;
   if (covered && range === '1h') {
     const m = st.series['1m'];
     const n = m.requests.length;
-    prev = { req: sum(m.requests.slice(n - 120, n - 60)), blk: sum(m.blocked.slice(n - 120, n - 60)) };
+    prev = { req: sum(m.requests.slice(n - 120, n - 60)), blk: sum(m.blocked.slice(n - 120, n - 60)), mon: sum((m.monitored || []).slice(n - 120, n - 60)) };
   } else if (covered && range === '24h') {
     const m = st.series['1h'];
     const n = m.requests.length;
-    prev = { req: sum(m.requests.slice(n - 48, n - 24)), blk: sum(m.blocked.slice(n - 48, n - 24)) };
+    prev = { req: sum(m.requests.slice(n - 48, n - 24)), blk: sum(m.blocked.slice(n - 48, n - 24)), mon: sum((m.monitored || []).slice(n - 48, n - 24)) };
   }
-  return { ser, req, blk, chl, prev };
+  return { ser, req, blk, chl, mon, prev };
 }
 
 function delta(cur, prev) {
@@ -71,8 +71,9 @@ export function render(root, ctx) {
     const chip = h('span');
     const spark = h('div');
     const note = h('span', { class: 'note' });
-    const el = h('div', { class: 'kpi glass card-in' }, h('div', { class: 'row between' }, h('span', { class: 'lbl', text: label }), chip), val, spark, note);
-    return { el, val, chip, spark, note };
+    const lbl = h('span', { class: 'lbl', text: label });
+    const el = h('div', { class: 'kpi glass card-in' }, h('div', { class: 'row between' }, lbl, chip), val, spark, note);
+    return { el, lbl, val, chip, spark, note };
   };
   parts.k = [kpi('Requests inspected'), kpi('Threats blocked'), kpi('Challenged · AI bots'), kpi('Added latency · p95')];
 
@@ -81,7 +82,7 @@ export function render(root, ctx) {
   parts.chartSub = h('p', { class: 'card-sub' });
   const traffic = h('section', { class: 'glass card card-in wide' },
     h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Traffic & mitigations' }), parts.chartSub),
-      h('div', { class: 'legend' }, h('span', null, h('i', { class: 'sw c-pri' }), 'Allowed'), h('span', null, h('i', { class: 'sw c-acc' }), 'Blocked'), h('span', null, h('i', { class: 'sw c-acc2' }), 'Challenged'))),
+      parts.legend = h('div', { class: 'legend' })),
     parts.chart, parts.axis = h('div', { class: 'axis-x' }));
   parts.posture = h('div', { class: 'col gap12' });
   const posture = h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Protection posture' }), h('p', { class: 'card-sub', text: 'What is switched on right now' })), parts.posture);
@@ -113,7 +114,7 @@ export function render(root, ctx) {
     h('div', { class: 'grid g-2-1' }, traffic, posture),
     h('div', { class: 'grid g-2-1' }, mapCard, feedCard),
     h('div', { class: 'grid g-3' },
-      h('section', { class: 'glass card card-in' }, h('h2', { text: 'Top attack types' }), parts.types),
+      h('section', { class: 'glass card card-in' }, h('h2', { text: 'Top attack types' }), parts.types, parts.hints = h('p', { class: 'small muted' })),
       h('section', { class: 'glass card card-in' }, h('div', { class: 'row between' }, h('h2', { text: 'AI agents right now' }), h('a', { href: '#bots', class: 'small', text: 'Bot Shield →' })), parts.bots),
       h('section', { class: 'glass card card-in' }, h('div', { class: 'row wrap between' }, h('h2', { text: 'Top sources' }), geoTabs), parts.geo)),
     h('section', { class: 'glass card card-in' },
@@ -138,11 +139,18 @@ export function render(root, ctx) {
     k1.val.textContent = fmtInt(t.req);
     mount(k1.chip, t.prev ? delta(t.req, t.prev.req) : null);
     mount(k1.spark, sparkline(ds(t.ser.requests), 'var(--pri)'));
-    k1.note.textContent = `${R.label} · ${fmtNum(st.totals.requests)} since start`;
-    k2.val.textContent = fmtInt(t.blk);
-    mount(k2.chip, t.prev ? delta(t.blk, t.prev.blk) : null);
-    mount(k2.spark, sparkline(ds(t.ser.blocked), 'var(--acc)'));
-    k2.note.textContent = t.req ? `${fmtPct(t.blk / t.req)} of traffic in range` : 'No traffic in range';
+    const svc = st.totals.service_requests || 0;
+    k1.note.textContent = `${R.label} · ${fmtNum(st.totals.requests)} since start${svc ? ` · ${fmtNum(svc)} from internal services` : ''}`;
+    k1.note.title = svc ? 'Requests from configured service clients ([[bot.service_clients]]) are counted as internal services, not as automation.' : '';
+    // Monitor mode blocks nothing: show what block mode would have stopped instead of a flat zero.
+    const monitor = st.mode === 'monitor';
+    const k2v = monitor ? t.mon : t.blk;
+    k2.lbl.textContent = monitor ? 'Would have blocked' : 'Threats blocked';
+    k2.val.textContent = fmtInt(k2v);
+    mount(k2.chip, t.prev ? delta(k2v, monitor ? t.prev.mon : t.prev.blk) : null);
+    mount(k2.spark, sparkline(ds(monitor ? t.ser.monitored || [] : t.ser.blocked), monitor ? 'var(--c-block)' : 'var(--acc)'));
+    k2.note.textContent = t.req ? `${fmtPct(k2v / t.req)} of traffic in range${monitor ? ' · monitor mode let them through' : ''}` : 'No traffic in range';
+    k2.note.title = monitor ? 'Requests that block mode would have blocked or challenged. Monitor mode logs them and lets them through.' : '';
     k3.val.textContent = fmtInt(t.chl);
     mount(k3.spark, sparkline(ds(t.ser.challenged), 'var(--c-ai)'));
     const aiHits = Object.values((st.bot && st.bot.ai_crawlers) || {}).reduce((a, b) => a + b, 0);
@@ -158,7 +166,11 @@ export function render(root, ctx) {
     const factor = range === '24h' ? 5 : 1;
     const dsF = (v) => (factor > 1 ? downsample(v, Math.ceil(v.length / factor)).values : v);
     const reqs = dsF(t.ser.requests), blk = dsF(t.ser.blocked), chl = dsF(t.ser.challenged);
-    const allowed = reqs.map((v, i) => Math.max(0, v - blk[i] - chl[i]));
+    const showMon = monitor || t.mon > 0;
+    const mon = showMon ? dsF(t.ser.monitored || reqs.map(() => 0)) : null;
+    const allowed = reqs.map((v, i) => Math.max(0, v - blk[i] - chl[i] - (mon ? mon[i] : 0)));
+    const sw = (cls, label) => h('span', null, h('i', { class: 'sw ' + cls }), label);
+    mount(parts.legend, sw('c-pri', 'Allowed'), sw('c-acc', 'Blocked'), sw('c-acc2', 'Challenged'), showMon ? sw('c-block', 'Would block (monitor)') : null);
     const step = t.ser.step_ms * factor;
     parts.chartSub.textContent = `${R.label} · requests per ${step >= 86400e3 ? 'day' : step >= 3600e3 ? 'hour' : step >= 60e3 ? step / 60e3 + ' min' : step / 1e3 + ' s'}${st.since_ms > t.ser.start_ms ? ' · data since ' + fmtAgo(st.since_ms) : ''}`;
     disposeChart();
@@ -167,7 +179,8 @@ export function render(root, ctx) {
         { label: 'Allowed', values: allowed, color: 'var(--pri)', area: true },
         { label: 'Blocked', values: blk, color: 'var(--acc)', area: true },
         { label: 'Challenged', values: chl, color: 'var(--acc2)', dashed: true },
-      ],
+        mon ? { label: 'Would block', values: mon, color: 'var(--c-block)', dashed: true } : null,
+      ].filter(Boolean),
       startMs: t.ser.start_ms, stepMs: step, height: 240,
     });
     const labels = [];
@@ -209,10 +222,13 @@ export function render(root, ctx) {
   }
 
   function renderTypes(st) {
-    const cats = Object.entries(st.categories || {}).filter(([, v]) => v > 0).slice(0, 6);
+    const cats = Object.entries(st.categories || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, 6);
     const max = Math.max(1, ...cats.map(([, v]) => v));
     mount(parts.types, cats.length ? cats.map(([k, v]) => barRow(catLabel(k), v, max, { cls: 'fill hot' }))
       : h('p', { class: 'empty', text: 'No attacks detected since start.' }));
+    const hints = (st.totals && st.totals.hints) || 0;
+    parts.hints.textContent = hints ? `Not counted: ${fmtNum(hints)} low-signal bot hints (a missing or library user agent that did not decide the outcome).` : '';
+    parts.hints.hidden = !hints;
   }
 
   function renderBots(st) {

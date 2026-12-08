@@ -22,6 +22,8 @@ struct Slot {
     blocked: AtomicU64,
     challenged: AtomicU64,
     logged: AtomicU64,
+    /// Would have been blocked or challenged; let through by monitor mode (also in `logged`).
+    monitored: AtomicU64,
 }
 
 impl Slot {
@@ -32,6 +34,7 @@ impl Slot {
             blocked: AtomicU64::new(0),
             challenged: AtomicU64::new(0),
             logged: AtomicU64::new(0),
+            monitored: AtomicU64::new(0),
         }
     }
 }
@@ -63,11 +66,17 @@ impl Series {
             s.blocked.store(0, Relaxed);
             s.challenged.store(0, Relaxed);
             s.logged.store(0, Relaxed);
+            s.monitored.store(0, Relaxed);
         }
         s
     }
 
     pub fn add(&self, ts_ms: u64, action: Action) {
+        self.add_event(ts_ms, action, false);
+    }
+
+    /// One request; `monitored` = monitor mode let through what block mode would have stopped.
+    pub fn add_event(&self, ts_ms: u64, action: Action, monitored: bool) {
         let s = self.slot(ts_ms);
         if s.epoch.load(Relaxed) != ts_ms / self.step_ms {
             return; // event older than the window
@@ -79,6 +88,9 @@ impl Series {
             Action::Log => s.logged.fetch_add(1, Relaxed),
             Action::Allow => 0,
         };
+        if monitored {
+            s.monitored.fetch_add(1, Relaxed);
+        }
     }
 
     pub fn step_ms(&self) -> u64 {
@@ -107,6 +119,37 @@ impl Series {
             })
             .filter(|(_, v)| v.iter().any(|x| *x > 0))
             .collect()
+    }
+
+    /// Monitored counts per slot inside the window ending at `now_ms`: (epoch, monitored), non-zero
+    /// only. Kept apart from [`Series::export`] so snapshots written before it still load.
+    pub fn export_monitored(&self, now_ms: u64) -> Vec<(u64, u64)> {
+        let n = self.slots.len() as u64;
+        let last = now_ms / self.step_ms;
+        let first = last + 1 - n.min(last + 1);
+        (first..=last)
+            .filter_map(|e| {
+                let s = &self.slots[(e % n) as usize];
+                let m = s.monitored.load(Relaxed);
+                (s.epoch.load(Relaxed) == e && m > 0).then_some((e, m))
+            })
+            .collect()
+    }
+
+    /// Put exported monitored counts back (call after [`Series::import`] of the same snapshot).
+    pub fn import_monitored(&self, slots: &[(u64, u64)], now_ms: u64) {
+        let n = self.slots.len() as u64;
+        let last = now_ms / self.step_ms;
+        let first = last + 1 - n.min(last + 1);
+        for (e, m) in slots {
+            if *e < first || *e > last {
+                continue;
+            }
+            let s = self.slot(*e * self.step_ms);
+            if s.epoch.load(Relaxed) == *e {
+                s.monitored.fetch_add(*m, Relaxed);
+            }
+        }
     }
 
     /// Put exported slots back (only those still inside the window ending at `now_ms`).
@@ -141,6 +184,7 @@ impl Series {
             Vec::with_capacity(len),
             Vec::with_capacity(len),
         );
+        let mut mon = Vec::with_capacity(len);
         for e in first..=last {
             let s = &self.slots[(e % n) as usize];
             if s.epoch.load(Relaxed) == e {
@@ -148,17 +192,21 @@ impl Series {
                 blk.push(s.blocked.load(Relaxed));
                 chl.push(s.challenged.load(Relaxed));
                 lg.push(s.logged.load(Relaxed));
+                mon.push(s.monitored.load(Relaxed));
             } else {
                 req.push(0);
                 blk.push(0);
                 chl.push(0);
                 lg.push(0);
+                mon.push(0);
             }
         }
         json!({
             "step_ms": self.step_ms,
             "start_ms": first * self.step_ms,
             "requests": req, "blocked": blk, "challenged": chl, "logged": lg,
+            // Would have been blocked or challenged (monitor mode); a subset of `logged`.
+            "monitored": mon,
         })
     }
 }
@@ -581,6 +629,23 @@ impl TopK {
 // ---------------------------------------------------------------------------------------------
 // Aggregate
 
+/// Every finding on the event is a low-signal `bot-suspicion` notice.
+fn hints_only(ev: &Event) -> bool {
+    ev.findings.iter().all(crate::proxy::is_low_signal)
+}
+
+/// A low-signal bot hint: a `bot-suspicion` notice (missing or library user agent, header or TLS
+/// mismatch) that did not decide the outcome. It is a real bot finding only when it was the only
+/// signal on a request that was blocked, challenged or would have been (monitor mode); next to
+/// an attack finding, or on a request that went through, it is a hint.
+pub fn is_hint(ev: &Event, f: &crate::core::Finding, hint_only: bool) -> bool {
+    if !crate::proxy::is_low_signal(f) {
+        return false;
+    }
+    let stopped = ev.monitored || matches!(ev.action, Action::Block | Action::Challenge);
+    !(stopped && hint_only)
+}
+
 pub const WAF_BOUNDS: &[f64] = &[
     10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 50000.0,
 ];
@@ -594,6 +659,13 @@ pub struct Stats {
     /// Allowed requests whose only signal was a low bot-suspicion score (counted by the proxy
     /// through `Auditor::count_low_signal`, usually without an event).
     low_signal: AtomicU64,
+    /// Low-signal bot hints (see [`is_hint`]). Kept out of `findings` and `categories`: they are
+    /// not attacks.
+    hints: AtomicU64,
+    /// Requests from configured service clients (`[[bot.service_clients]]`).
+    service: AtomicU64,
+    /// Service-client requests by entry name.
+    pub services: TopK,
     actions: [AtomicU64; 4],
     monitored: AtomicU64,
     findings: AtomicU64,
@@ -626,6 +698,9 @@ impl Stats {
         Self {
             started_ms: AtomicU64::new(crate::core::now_ms()),
             low_signal: AtomicU64::new(0),
+            hints: AtomicU64::new(0),
+            service: AtomicU64::new(0),
+            services: TopK::new(256),
             actions: Default::default(),
             monitored: AtomicU64::new(0),
             findings: AtomicU64::new(0),
@@ -659,17 +734,26 @@ impl Stats {
         }
         self.status[(ev.status as usize / 100).min(5)].fetch_add(1, Relaxed);
         self.bytes_in.fetch_add(ev.bytes_in, Relaxed);
-        self.s10.add(now, ev.action);
-        self.m1.add(now, ev.action);
-        self.h1.add(now, ev.action);
-        self.d1.add(now, ev.action);
+        self.s10.add_event(now, ev.action, ev.monitored);
+        self.m1.add_event(now, ev.action, ev.monitored);
+        self.h1.add_event(now, ev.action, ev.monitored);
+        self.d1.add_event(now, ev.action, ev.monitored);
+        if let Some(name) = &ev.service {
+            self.service.fetch_add(1, Relaxed);
+            self.services.add(name, now);
+        }
         self.waf.observe(ev.waf_us as f64, now);
         if let Some(ms) = ev.upstream_ms {
             self.upstream.observe(ms, now);
         }
         if !ev.findings.is_empty() {
-            self.findings.fetch_add(ev.findings.len() as u64, Relaxed);
+            let hint_only = hints_only(ev);
             for f in &ev.findings {
+                if is_hint(ev, f, hint_only) {
+                    self.hints.fetch_add(1, Relaxed);
+                    continue;
+                }
+                self.findings.fetch_add(1, Relaxed);
                 let i = f.category as usize;
                 if let Some(c) = self.categories.get(i) {
                     c.fetch_add(1, Relaxed);
@@ -715,6 +799,16 @@ impl Stats {
 
     pub fn low_signal(&self) -> u64 {
         self.low_signal.load(Relaxed)
+    }
+
+    /// Low-signal bot hints (not counted as findings).
+    pub fn hints(&self) -> u64 {
+        self.hints.load(Relaxed)
+    }
+
+    /// Requests from configured service clients.
+    pub fn service_requests(&self) -> u64 {
+        self.service.load(Relaxed)
     }
 
     pub fn since_ms(&self) -> u64 {
@@ -767,9 +861,13 @@ impl Stats {
                 "findings": self.findings.load(Relaxed),
                 "bytes_in": self.bytes_in.load(Relaxed),
                 "low_signal_allowed": self.low_signal(),
+                // Low-signal bot hints, kept out of `findings` and `categories`.
+                "hints": self.hints(),
+                "service_requests": self.service_requests(),
                 "block_rate": if total > 0 { blocked as f64 / total as f64 } else { 0.0 },
             },
             "categories": cats,
+            "service_clients": { "requests": self.service_requests(), "top": self.services.json(top_n) },
             "status": status,
             "series": {
                 "10s": self.s10.snapshot(now_ms),
@@ -812,6 +910,16 @@ impl Stats {
         out.push_str("# HELP denali_low_signal_allowed_total Allowed requests whose only signal was a low bot-suspicion score.\n");
         out.push_str("# TYPE denali_low_signal_allowed_total counter\n");
         let _ = writeln!(out, "denali_low_signal_allowed_total {}", self.low_signal());
+        out.push_str("# HELP denali_bot_hints_total Low-signal bot-suspicion notices that did not decide the outcome (not counted in denali_findings_total).\n");
+        out.push_str("# TYPE denali_bot_hints_total counter\n");
+        let _ = writeln!(out, "denali_bot_hints_total {}", self.hints());
+        out.push_str("# HELP denali_service_client_requests_total Requests from configured service clients ([[bot.service_clients]]).\n");
+        out.push_str("# TYPE denali_service_client_requests_total counter\n");
+        let _ = writeln!(
+            out,
+            "denali_service_client_requests_total {}",
+            self.service_requests()
+        );
         out.push_str("# HELP denali_findings_total Detection findings, by category.\n");
         out.push_str("# TYPE denali_findings_total counter\n");
         for (k, v) in self.categories() {
@@ -856,6 +964,12 @@ pub struct StatsSnap {
     pub monitored: u64,
     pub findings: u64,
     pub low_signal: u64,
+    pub hints: u64,
+    pub service: u64,
+    /// Service-client requests by name -> (name, count, last_ms).
+    pub services: Vec<(String, u64, u64)>,
+    /// Monitored counts by series step -> (epoch, monitored).
+    pub series_monitored: std::collections::BTreeMap<String, Vec<(u64, u64)>>,
     pub categories: std::collections::BTreeMap<String, u64>,
     pub status: [u64; 6],
     pub bytes_in: u64,
@@ -898,6 +1012,15 @@ impl Stats {
             monitored: self.monitored.load(Relaxed),
             findings: self.findings.load(Relaxed),
             low_signal: self.low_signal(),
+            hints: self.hints(),
+            service: self.service_requests(),
+            services: self.services.top(SNAP_TOP),
+            series_monitored: self
+                .series_all()
+                .iter()
+                .map(|(k, s)| (k.to_string(), s.export_monitored(now_ms)))
+                .filter(|(_, v)| !v.is_empty())
+                .collect(),
             categories: self
                 .categories()
                 .into_iter()
@@ -933,6 +1056,11 @@ impl Stats {
         self.monitored.fetch_add(s.monitored, Relaxed);
         self.findings.fetch_add(s.findings, Relaxed);
         self.low_signal.fetch_add(s.low_signal, Relaxed);
+        self.hints.fetch_add(s.hints, Relaxed);
+        self.service.fetch_add(s.service, Relaxed);
+        for (k, c, l) in &s.services {
+            self.services.restore(k, *c, *l);
+        }
         for (name, v) in &s.categories {
             let Ok(cat) = serde_json::from_value::<crate::core::Category>(json!(name)) else {
                 continue;
@@ -950,6 +1078,9 @@ impl Stats {
         for (k, series) in self.series_all() {
             if let Some(v) = s.series.get(k) {
                 series.import(v, now_ms);
+            }
+            if let Some(v) = s.series_monitored.get(k) {
+                series.import_monitored(v, now_ms);
             }
         }
         for (k, t) in self.tables() {

@@ -518,7 +518,11 @@ pub fn render(r: &Report) -> Vec<u8> {
             .collect()
     };
     for (title, head, data) in [
-        ("Top attack types", ["Category", "Findings"], &r.attacks),
+        (
+            "Top attack types (low-signal bot hints excluded)",
+            ["Category", "Findings"],
+            &r.attacks,
+        ),
         (
             "Top source countries",
             ["Country", "Hostile requests"],
@@ -530,7 +534,16 @@ pub fn render(r: &Report) -> Vec<u8> {
             ["Client IP", "Hostile requests"],
             &r.ips,
         ),
+        (
+            "Internal services (service clients)",
+            ["Service client", "Requests"],
+            &r.services,
+        ),
     ] {
+        // Only deployments that configure service clients get that table.
+        if title.starts_with("Internal services") && data.is_empty() {
+            continue;
+        }
         l.heading(title);
         l.table(
             &[(head[0], full - 120.0, false), (head[1], 120.0, true)],

@@ -2,7 +2,7 @@
 import { h, mount, fmtInt, fmtNum, fmtPct, fmtUs, fmtMs, fmtAgo, catLabel, radioGroup, userBusy, applyCoverage } from '../lib.js';
 import { areaChart, donut, downsample, CAT_COLORS } from '../charts.js';
 
-const METRICS = [['requests', 'Requests'], ['blocked', 'Blocked'], ['challenged', 'Challenged'], ['logged', 'Logged']];
+const METRICS = [['requests', 'Requests'], ['blocked', 'Blocked'], ['challenged', 'Challenged'], ['logged', 'Logged'], ['monitored', 'Would block']];
 let metric = 'requests', range = '24h', compare = false;
 const sum = (a) => a.reduce((x, y) => x + y, 0);
 
@@ -15,6 +15,7 @@ export function render(root, ctx) {
   const cmpWrap = h('label', { class: 'row small', style: { color: '#fff', 'font-weight': '700' } });
   const cats = h('div', { class: 'row top wrap gap16' });
   const heat = h('div', { class: 'col gap12' });
+  const heatSub = h('p', { class: 'card-sub', text: 'Blocked and challenged requests per hour, last 7 days (local time)' });
   const codes = h('div');
   const lat = h('div', { class: 'col gap12' });
   const paths = h('div', { class: 'table-wrap' });
@@ -22,6 +23,8 @@ export function render(root, ctx) {
   let selCell = null;
 
   const metricSeg = radioGroup(METRICS, metric, (v) => { metric = v; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Metric' });
+  const monBtn = metricSeg.querySelector('button[data-v="monitored"]');
+  if (monBtn) monBtn.title = 'Requests monitor mode let through that block mode would have blocked or challenged';
   const RANGE = { '24h': ['1m', 10, 'last 24 h'], '7d': ['1h', 1, 'last 7 days'], '30d': ['1d', 1, 'last 30 days'] };
   const rangeSeg = radioGroup([['24h', '24 h'], ['7d', '7 days'], ['30d', '30 days']], range, (v) => { range = v; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Range' });
   const cmp = h('input', { type: 'checkbox', checked: compare });
@@ -32,8 +35,8 @@ export function render(root, ctx) {
     h('div', { class: 'toolbar' }, h('div', { class: 'tools' }, rangeSeg, metricSeg), cmpWrap),
     h('section', { class: 'glass card card-in' }, totals, chart),
     h('div', { class: 'grid g-2-1' },
-      h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Attack categories' }), h('p', { class: 'card-sub', text: 'Findings since start, by Denali detection category' })), cats),
-      h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'Attack intensity by hour' }), h('p', { class: 'card-sub', text: 'Blocked and challenged requests per hour, last 7 days (local time)' })), heat)),
+      h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Attack categories' }), h('p', { class: 'card-sub', text: 'Findings since start, by Denali detection category. Low-signal bot hints are shown apart: they are not attacks.' })), cats),
+      h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'Attack intensity by hour' }), heatSub), heat)),
     h('div', { class: 'grid g-3' },
       h('section', { class: 'glass card card-in' }, h('h2', { text: 'Response codes' }), codes),
       h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Added latency' }), h('p', { class: 'card-sub', text: 'Time spent inside the WAF per request, since start' })), lat),
@@ -43,15 +46,23 @@ export function render(root, ctx) {
     if (!st) return;
     ctx.setHeader('Analytics', headerSub());
     range = applyCoverage(rangeSeg, st, range);
+    // "Would block" only means something once monitor mode has let something through.
+    const anyMon = st.mode === 'monitor' || (st.totals && st.totals.monitored > 0);
+    if (monBtn) monBtn.hidden = !anyMon;
+    if (!anyMon && metric === 'monitored') {
+      metric = 'requests';
+      for (const b of metricSeg.querySelectorAll('button')) b.setAttribute('aria-checked', String(b.dataset.v === 'requests'));
+    }
     const [serKey, factor, rangeText] = RANGE[range];
     const ser = st.series[serKey];
+    if (!ser.monitored) ser.monitored = ser.requests.map(() => 0);
     const key = metric;
     let vals = factor > 1 ? downsample(ser[key], ser[key].length / factor).values : ser[key];
     const step = ser.step_ms * factor;
     const canCompare = range === '24h' && st.now_ms - st.since_ms >= 48 * 3600e3;
     cmp.disabled = !canCompare;
     cmpWrap.title = canCompare ? '' : 'Needs 48 hours of uptime';
-    const series = [{ label: METRICS.find((m) => m[0] === key)[1], values: vals, color: key === 'blocked' ? 'var(--acc)' : key === 'challenged' ? 'var(--acc2)' : 'var(--pri)', area: true }];
+    const series = [{ label: METRICS.find((m) => m[0] === key)[1], values: vals, color: key === 'blocked' ? 'var(--acc)' : key === 'challenged' ? 'var(--acc2)' : key === 'monitored' ? 'var(--c-block)' : 'var(--pri)', area: true }];
     let prevTotal = null;
     if (compare && canCompare) {
       const hrs = st.series['1h'][key];
@@ -72,23 +83,36 @@ export function render(root, ctx) {
       h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: 'Data since' }), h('b', { text: fmtAgo(st.since_ms).replace(' ago', '') + ' ago' })));
 
     // categories donut
-    const entries = Object.entries(st.categories || {}).filter(([, v]) => v > 0);
+    const entries = Object.entries(st.categories || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
     const top = entries.slice(0, 7);
     const rest = entries.slice(7).reduce((a, [, v]) => a + v, 0);
     const partsD = top.map(([k, v], i) => ({ label: catLabel(k), value: v, color: CAT_COLORS[i] }));
     if (rest) partsD.push({ label: 'Other', value: rest, color: CAT_COLORS[7] });
+    // Low-signal bot hints (a missing or library user agent that did not decide the outcome) are not
+    // attacks: a separate greyed row, never part of the donut.
+    const hints = (st.totals && st.totals.hints) || 0;
+    const hintRow = hints ? h('div', { class: 'row between small muted', title: 'A low bot-suspicion score (missing or HTTP-library user agent, header or TLS mismatch) that did not decide the outcome. Not counted as a finding.' },
+      h('span', { class: 'row' }, h('i', { class: 'sw', style: { background: 'transparent', border: '2px solid var(--c-other)' } }), 'Low-signal bot hints (not attacks)'), h('span', { class: 'mono', text: fmtNum(hints) })) : null;
     mount(cats, partsD.length ? [donut(partsD, { label: 'Findings by category' }),
-      h('div', { class: 'col grow' }, partsD.map((p) => h('div', { class: 'row between small' }, h('span', { class: 'row' }, h('i', { class: 'sw', style: { background: p.color } }), p.label), h('span', { class: 'mono', text: fmtNum(p.value) }))))]
-      : h('p', { class: 'empty', text: 'No findings since start.' }));
+      h('div', { class: 'col grow' }, partsD.map((p) => h('div', { class: 'row between small' }, h('span', { class: 'row' }, h('i', { class: 'sw', style: { background: p.color } }), p.label), h('span', { class: 'mono', text: fmtNum(p.value) }))),
+        hintRow ? h('div', { class: 'divider' }) : null, hintRow)]
+      : [h('p', { class: 'empty', text: 'No attack findings since start.' }), hintRow]);
 
     // heatmap (7 x 24, local time) from the hourly series
+    // Monitored requests (would have been blocked or challenged) count too: in monitor mode they
+    // are the whole signal.
     const hs = st.series['1h'];
+    const hmon = hs.monitored || [];
     const cells = new Map();
     hs.requests.forEach((_, i) => {
       const t = hs.start_ms + i * hs.step_ms;
       const d = new Date(t);
-      cells.set(`${d.getDay()}-${d.getHours()}`, { t, v: hs.blocked[i] + hs.challenged[i], before: t + hs.step_ms <= st.since_ms });
+      cells.set(`${d.getDay()}-${d.getHours()}`, { t, v: hs.blocked[i] + hs.challenged[i] + (hmon[i] || 0), m: hmon[i] || 0, before: t + hs.step_ms <= st.since_ms });
     });
+    const monInHeat = hmon.some((x) => x > 0);
+    heatSub.textContent = st.mode === 'monitor'
+      ? 'Requests that would have been blocked or challenged (monitor mode), per hour, last 7 days (local time)'
+      : `Blocked and challenged requests${monInHeat ? ', plus would-block requests from monitor mode,' : ''} per hour, last 7 days (local time)`;
     const hmax = Math.max(1, ...[...cells.values()].map((c) => c.v));
     const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const today = new Date().getDay();
@@ -100,7 +124,7 @@ export function render(root, ctx) {
         const c = cells.get(`${d}-${hr}`);
         if (!c || c.before || c.t > st.now_ms) return h('button', { class: 'na', type: 'button', disabled: true, 'aria-label': `${days[d]} ${hr}:00, no data` });
         const k = c.v / hmax;
-        const label = `${days[d]} ${String(hr).padStart(2, '0')}:00 · ${fmtInt(c.v)} blocked or challenged`;
+        const label = `${days[d]} ${String(hr).padStart(2, '0')}:00 · ${c.m && c.m === c.v ? `${fmtInt(c.v)} would block (monitor)` : `${fmtInt(c.v)} blocked or challenged${c.m ? `, ${fmtInt(c.m)} of them would block (monitor)` : ''}`}`;
         const b = h('button', { type: 'button', 'aria-label': label, title: label, 'aria-pressed': String(selCell === label), style: { background: `color-mix(in srgb, var(--c-block) ${(8 + k * 85).toFixed(0)}%, transparent)` } });
         b.addEventListener('click', () => { selCell = label; info.textContent = label; for (const x of grid.querySelectorAll('button')) x.setAttribute('aria-pressed', String(x === b)); });
         return b;

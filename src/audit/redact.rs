@@ -431,6 +431,7 @@ mod tests {
             country: None,
             asn: None,
             as_org: None,
+            service: None,
         };
         assert!(!off.event(&mut e));
         assert_eq!(e.query, "token=abc");

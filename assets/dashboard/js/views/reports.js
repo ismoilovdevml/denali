@@ -113,28 +113,38 @@ export function render(root, ctx, params) {
     }
     const [label, key, spanMs] = PERIODS[period];
     const ser = st.series[key];
-    const req = sum(ser.requests), blk = sum(ser.blocked), chl = sum(ser.challenged), lg = sum(ser.logged);
+    const req = sum(ser.requests), blk = sum(ser.blocked), chl = sum(ser.challenged), lg = sum(ser.logged), mon = sum(ser.monitored || []);
+    // Monitor mode blocks nothing: the report says what block mode would have stopped.
+    const monitor = st.mode === 'monitor';
+    const svc = (st.totals && st.totals.service_requests) || 0;
     const from = Math.max(st.since_ms, st.now_ms - spanMs);
     const sec = [];
     if (on.has('kpis')) {
       sec.push(h('section', null, h('h3', { text: 'Key figures' }), h('div', { class: 'rep-kpis' },
-        [['Requests', fmtInt(req)], ['Blocked', fmtInt(blk)], ['Challenged', fmtInt(chl)], ['Logged', fmtInt(lg)], ['Block rate', req ? fmtPct(blk / req) : '—'], ['WAF p95', st.latency.waf_us.count ? fmtUs(st.latency.waf_us.p95) : '—']]
-          .map(([k, v]) => h('div', null, h('b', { class: 'num', text: v }), h('span', { text: k }))))));
+        [['Requests', fmtInt(req)], monitor ? ['Would have blocked', fmtInt(mon)] : ['Blocked', fmtInt(blk)], ['Challenged', fmtInt(chl)], ['Logged', fmtInt(lg)],
+          monitor ? ['Would-block rate', req ? fmtPct(mon / req) : '—'] : ['Block rate', req ? fmtPct(blk / req) : '—'], ['WAF p95', st.latency.waf_us.count ? fmtUs(st.latency.waf_us.p95) : '—'],
+          svc ? ['Internal services (since start)', fmtInt(svc)] : null].filter(Boolean)
+          .map(([k, v]) => h('div', null, h('b', { class: 'num', text: v }), h('span', { text: k })))),
+        monitor ? h('p', { class: 'small', style: { color: '#534D66' }, text: 'Monitor mode: nothing was blocked. “Would have blocked” counts the requests block mode would have blocked or challenged.' }) : null));
     }
     if (on.has('traffic')) {
-      const d = downsample(ser.requests, 96).values, db = downsample(ser.blocked, 96).values;
+      const d = downsample(ser.requests, 96).values, db = downsample(monitor ? ser.monitored || ser.blocked : ser.blocked, 96).values;
       const max = Math.max(1, ...d);
       const W = 600, H = 110;
       const pts = (vals) => vals.map((v, i) => `${i ? 'L' : 'M'}${((i / Math.max(1, vals.length - 1)) * W).toFixed(1)} ${(H - (v / max) * (H - 6)).toFixed(1)}`).join('');
       sec.push(h('section', null, h('h3', { text: 'Traffic' }),
-        s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', height: H, role: 'img', 'aria-label': 'Requests and blocked requests over the period' },
+        s('svg', { viewBox: `0 0 ${W} ${H}`, width: '100%', height: H, role: 'img', 'aria-label': `Requests and ${monitor ? 'would-block' : 'blocked'} requests over the period` },
           s('path', { d: pts(d), fill: 'none', 'stroke-width': 2, style: { stroke: '#4A3F8F' } }),
           s('path', { d: pts(db), fill: 'none', 'stroke-width': 2, style: { stroke: '#C2452A' } })),
-        h('p', { class: 'small', style: { color: '#534D66' }, text: 'Purple: all requests · red: blocked' })));
+        h('p', { class: 'small', style: { color: '#534D66' }, text: `Purple: all requests · red: ${monitor ? 'would have been blocked (monitor mode)' : 'blocked'}` })));
     }
     const table = (title, head, rows) => h('section', null, h('h3', { text: title }), rows.length ? h('table', null, h('thead', null, h('tr', null, head.map((t, i) => h('th', { class: i ? 'right' : null, text: t })))),
       h('tbody', null, rows.map((r) => h('tr', null, r.map((c, i) => h('td', { class: i ? 'right num' : null, text: c })))))) : h('p', { class: 'small', text: 'Nothing recorded.' }));
-    if (on.has('attacks')) sec.push(table('Top attack types (since start)', ['Category', 'Findings'], Object.entries(st.categories || {}).slice(0, 8).map(([k, v]) => [catLabel(k), fmtInt(v)])));
+    if (on.has('attacks')) {
+      const hints = (st.totals && st.totals.hints) || 0;
+      sec.push(table('Top attack types (since start)', ['Category', 'Findings'], Object.entries(st.categories || {}).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => [catLabel(k), fmtInt(v)])));
+      if (hints) sec.push(h('p', { class: 'small', style: { color: '#534D66' }, text: `Not counted as attacks: ${fmtInt(hints)} low-signal bot hints (a missing or library user agent that did not decide the outcome).` }));
+    }
     if (on.has('countries')) sec.push(st.system && st.system.geoip ? table('Top source countries (since start)', ['Country', 'Hostile requests'], (st.top.countries || []).slice(0, 8).map((c) => [`${countryName(c.key)} (${c.key})`, fmtInt(c.count)])) : h('section', null, h('h3', { text: 'Top source countries' }), h('p', { class: 'small', text: 'GeoIP is off, so origins are unknown.' })));
     if (on.has('bots')) sec.push(table('AI agents (since start)', ['Agent', 'Requests'], Object.entries((st.bot && st.bot.ai_crawlers) || {}).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => [k, fmtInt(v)])));
     if (on.has('ips')) sec.push(table('Top offending IPs (since start)', ['IP', 'Requests'], (st.top.ips || []).slice(0, 8).map((r) => [r.key, fmtInt(r.count)])));

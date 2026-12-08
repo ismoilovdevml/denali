@@ -192,8 +192,10 @@ pub fn bot(st: &AppState) -> Value {
     let automation =
         n(&s["suspicion"]["low"]) + n(&s["suspicion"]["challenge"]) + n(&s["suspicion"]["block"]);
     let scanners = n(&s["scanner_agents"]) + n(&s["trap_hits"]) + n(&s["scanner_bans"]);
-    let total = st.audit.stats()["totals"]["requests"].as_u64().unwrap_or(0);
     let stats = st.audit.stats();
+    let total = n(&stats["totals"]["requests"]);
+    // Service clients skip the heuristics, so they are never in `automation`.
+    let service = n(&stats["totals"]["service_requests"]);
     let prompt = stats["categories"]["prompt_injection"]
         .as_u64()
         .unwrap_or(0);
@@ -232,7 +234,12 @@ pub fn bot(st: &AppState) -> Value {
             "ai": ai_total,
             "automation": automation,
             "scanners": scanners,
-            "other": total.saturating_sub(ai_total + automation + scanners),
+            "service": service,
+            "other": total.saturating_sub(ai_total + automation + scanners + service),
+        },
+        "service_clients": {
+            "configured": b.service_clients.len(),
+            "top": stats["service_clients"]["top"],
         },
         "ai_default_action": b.ai_default_action,
         "challenge_all": b.challenge_all,

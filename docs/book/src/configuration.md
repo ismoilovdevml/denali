@@ -194,6 +194,7 @@ locations = ["body:content"]
 | `state_dir` | `""` | Where bans and the generated challenge secret are kept. Empty = the audit log's directory (no persistence when the audit log is off). |
 | `auto_ban` | `true` | Master switch for automatic bans (traps, scanner behaviour, rate-limit repeat offenders). |
 | `trusted_networks` | `[]` | CIDRs never banned automatically (still rate limited and blocked per request). |
+| `service_clients` | `[]` | Known machine-to-machine callers, `[[bot.service_clients]]` below: still checked for attacks, rate limited and subject to custom rules, but not scored by the automation heuristics. Reported as "internal service". |
 | `rate_limit_enabled` | `true` | per-client token bucket |
 | `rate_rps` | `50.0` | sustained requests per second per client |
 | `rate_burst` | `200.0` | bucket size |
@@ -249,6 +250,48 @@ locations = ["body:content"]
 | `rps` | `0.2` | Sustained requests per second per client on this path. |
 | `burst` | `10.0` | Burst size per client on this path. |
 | `methods` | `[]` | Only these methods count (empty = all). |
+
+## `[[bot.service_clients]]`
+
+Application servers, cluster nodes and batch jobs calling each other's APIs usually send an empty
+or HTTP-library user agent. Without this section they are scored as "suspected automation" and
+fill the console, the categories and the reports with low bot signals. A request that matches an
+entry is reported as its own class, **internal service** (stats, events, AI Bot Shield, reports,
+CSV/JSON exports), and:
+
+* **still goes through** trap paths, scanner behaviour, rate limits and path limits, attack-tool
+  user agents, AI crawler policy, custom `[[rule]]`s and the whole detection engine (SQLi, XSS, ...);
+* **skips** the automation heuristics (user agent, header consistency, JA4), so it carries no
+  `bot-suspicion` finding;
+* **is never challenged** (proof-of-work page, under-attack mode, `challenge_paths`) when the entry
+  matched by network.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | `"internal service"` | Label in statistics, events and reports. |
+| `networks` | `[]` | CIDRs or addresses, matched against the **resolved** client IP (`X-Forwarded-For` is only honoured from `server.trusted_proxies`). |
+| `user_agents` | `[]` | User-Agent substrings, case-insensitive. With `networks` set, **both** must match. |
+
+The first matching entry wins. An entry whose `networks` are all invalid is ignored (it never
+widens to "any IP with this user agent").
+
+A user agent is chosen by the client, so an entry with only `user_agents` is a **label and a
+heuristics exemption** (like `allow_agents`): it does not lift challenges, and anyone can claim
+it. Prefer `networks`, or `networks` together with `user_agents`:
+
+```toml
+[[bot.service_clients]]
+name = "backend"
+networks = ["10.20.0.0/16"]            # application servers
+user_agents = ["okhttp/", "Go-http-client/"]
+
+[[bot.service_clients]]
+name = "batch jobs"
+networks = ["10.30.4.0/24"]
+```
+
+Service clients are not exempt from automatic bans; list their networks in `trusted_networks` as
+well if a ban must never hit them.
 
 ## `[audit]`
 

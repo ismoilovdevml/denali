@@ -104,6 +104,16 @@ overflow_burst = 200.0
 block_scanner_agents = true             # sqlmap, nikto, nuclei, ... user agents
 # ja4_db = "/etc/denali/ja4plus-mapping.csv"   # extra JA4 table (FoxIO ja4plus-mapping.csv format)
 
+# Server-to-server callers (application servers, cluster nodes, jobs): still checked for attacks,
+# rate limited and subject to [[rule]]s, but not scored as "suspected automation" and, when matched
+# by network, never challenged. Reported as "internal service". `networks` is matched against the
+# client IP resolved through server.trusted_proxies; with `user_agents` too, both must match. A user
+# agent alone is the client's claim: it only labels the request and skips the heuristics.
+# [[bot.service_clients]]
+# name = "backend"
+# networks = ["10.20.0.0/16"]
+# user_agents = ["okhttp/", "Go-http-client/"]
+
 [bot.verified_agents]                   # Web Bot Auth: action for agents whose request signature verifies
 # "https://chatgpt.com" = "allow"       # key directory fetched from this URL (HTTPS, public IPs, cached)
 

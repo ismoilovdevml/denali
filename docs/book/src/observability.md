@@ -118,7 +118,9 @@ in the Helm values); the cluster log agent picks up stdout.
 | `denali_requests_total{action}` | counter | Requests by final decision: `allow`, `log`, `challenge`, `block` |
 | `denali_monitored_total` | counter | Would have been blocked or challenged; let through by monitor mode |
 | `denali_low_signal_allowed_total` | counter | Allowed; only signal was a low bot-suspicion score |
-| `denali_findings_total{category}` | counter | Detection findings by category (`sqli`, `xss`, `rce`, `lfi`, `ssrf`, `bot`, ...) |
+| `denali_bot_hints_total` | counter | Low-signal bot hints: `bot-suspicion` notices that did not decide the outcome (next to an attack finding, or on a request that went through). Not in `denali_findings_total` |
+| `denali_service_client_requests_total` | counter | Requests from `[[bot.service_clients]]` (the "internal service" class) |
+| `denali_findings_total{category}` | counter | Detection findings by category (`sqli`, `xss`, `rce`, `lfi`, `ssrf`, `bot`, ...). `bot` counts a suspicion score only when it alone blocked or challenged the request (or would have, in monitor mode) |
 | `denali_responses_total{class}` | counter | Responses by status class (`2xx` ... `5xx`); includes Denali's own 403/429/502/503/504 |
 | `denali_waf_latency_microseconds` | histogram | Time spent inside the WAF per request (excludes the upstream) |
 | `denali_upstream_latency_milliseconds` | histogram | Upstream round trip per forwarded request |

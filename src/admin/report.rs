@@ -69,6 +69,9 @@ fn build(st: &AppState, period: Period, now: u64) -> Report {
     let blk = series_sum(ser, "blocked", from);
     let chl = series_sum(ser, "challenged", from);
     let lg = series_sum(ser, "logged", from);
+    // Would have been blocked or challenged; monitor mode let them through.
+    let mon = series_sum(ser, "monitored", from);
+    let monitor = st.mode() == crate::core::Mode::Monitor;
     let since = s["since_ms"].as_u64().unwrap_or(now);
     let waf = &s["latency"]["waf_us"];
     let p95 = if waf["recent"]["count"].as_u64().unwrap_or(0) > 0 {
@@ -123,6 +126,16 @@ fn build(st: &AppState, period: Period, now: u64) -> Report {
     if !st.geo.load().enabled() {
         notes.push("GeoIP is off, so source countries are unknown.".into());
     }
+    if monitor {
+        notes.push("Monitor mode: nothing was blocked or challenged. \"Would have blocked\" counts the requests that block mode would have blocked or challenged.".into());
+    }
+    let hints = s["totals"]["hints"].as_u64().unwrap_or(0);
+    notes.push(format!(
+        "Attack types exclude {} low-signal bot hints (a missing or HTTP-library user agent that did not decide the outcome): they are not attacks.",
+        fmt_int(hints)
+    ));
+    let services = top_pairs(&s["service_clients"]["top"], 20);
+    let service_total = s["totals"]["service_requests"].as_u64().unwrap_or(0);
     Report {
         title: "Denali security report".into(),
         instance,
@@ -138,15 +151,30 @@ fn build(st: &AppState, period: Period, now: u64) -> Report {
                 fmt_int(req),
                 period.label().into(),
             ),
-            (
-                "Threats blocked".into(),
-                fmt_int(blk),
-                if req > 0 {
-                    format!("{:.2}% of requests", blk as f64 * 100.0 / req as f64)
-                } else {
-                    "no traffic".into()
-                },
-            ),
+            if monitor {
+                (
+                    "Would have blocked".into(),
+                    fmt_int(mon),
+                    if req > 0 {
+                        format!(
+                            "{:.2}% of requests · monitor mode let them through",
+                            mon as f64 * 100.0 / req as f64
+                        )
+                    } else {
+                        "no traffic".into()
+                    },
+                )
+            } else {
+                (
+                    "Threats blocked".into(),
+                    fmt_int(blk),
+                    if req > 0 {
+                        format!("{:.2}% of requests", blk as f64 * 100.0 / req as f64)
+                    } else {
+                        "no traffic".into()
+                    },
+                )
+            },
             (
                 "Challenged".into(),
                 fmt_int(chl),
@@ -165,12 +193,24 @@ fn build(st: &AppState, period: Period, now: u64) -> Report {
             (
                 "Allowed, low bot signal".into(),
                 fmt_int(st.audit.low_signal()),
-                format!("since {since_txt}"),
+                format!("since {since_txt} · bot hints, not counted as attacks"),
             ),
-        ],
+        ]
+        .into_iter()
+        .chain(
+            (service_total > 0 || !cfg.bot.service_clients.is_empty()).then(|| {
+                (
+                    "Internal service requests".into(),
+                    fmt_int(service_total),
+                    format!("[[bot.service_clients]] · since {since_txt}"),
+                )
+            }),
+        )
+        .collect(),
         attacks,
         countries: top_pairs(&s["top"]["countries"], 20),
         bots,
+        services,
         ips: top_pairs(&s["top"]["ips"], 20),
         events: vec![],
         events_source: String::new(),
