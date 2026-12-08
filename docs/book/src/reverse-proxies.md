@@ -22,10 +22,12 @@ Consequences:
   Cloudflare ranges **and** your nginx), but never a range that clients can send from.
 - A client cannot spoof its address by sending its own `X-Forwarded-For`, as long as your proxy
   *appends* to the header (the spoofed values end up left of the real client IP).
-- Denali reads one header line. Proxies that add a *second* `X-Forwarded-For` line instead of
-  appending to the existing one (HAProxy's `option forwardfor` does this) must delete the incoming
-  header first, or a client can choose its IP. The HAProxy example below does that.
-- `trusted_proxies` is read at start-up: change it with a restart, not a reload.
+- Denali reads every `X-Forwarded-For` line, in order, as one list. A proxy that adds a *second*
+  line instead of appending (HAProxy's `option forwardfor` does this) still works, but deleting the
+  incoming header at the edge is the simplest way to make sure a client cannot choose its IP. The
+  HAProxy example below does that.
+- `trusted_proxies` is reloaded with the rest of the config (`systemctl reload denali` / SIGHUP).
+  The admin listener uses the same list unless `admin.trusted_proxies` is set.
 
 Denali itself sends `X-Forwarded-For` (appended), `X-Real-IP`, `X-Forwarded-Proto` and
 `X-Forwarded-Host` to the upstream.
