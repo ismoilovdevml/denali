@@ -84,17 +84,17 @@ pub fn run(path: &Path, host: &Host, r: &mut Report) -> Option<Config> {
                 false
             }
             Ok(_) => match crate::rules::RuleSet::compile(&cfg.rules, &cfg.access) {
-            Err(e) => {
-                r.error(
-                    "rules-invalid",
-                    "rule",
-                    e.to_string(),
-                    "fix the [[rule]] or [access] entry named in the message",
-                );
-                false
-            }
-            Ok(_) => true,
-        },
+                Err(e) => {
+                    r.error(
+                        "rules-invalid",
+                        "rule",
+                        e.to_string(),
+                        "fix the [[rule]] or [access] entry named in the message",
+                    );
+                    false
+                }
+                Ok(_) => true,
+            },
         },
     };
     if valid {
