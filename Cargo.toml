@@ -1,6 +1,6 @@
 [package]
 name = "denali"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Fast, lightweight, self-hosted web application firewall with built-in AI-bot defense, live dashboard and tamper-evident audit log"
 license = "Apache-2.0"
