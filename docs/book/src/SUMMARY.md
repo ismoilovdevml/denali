@@ -23,6 +23,7 @@
 - [GeoIP](geoip.md)
 - [Audit log verification](audit.md)
 - [SIEM sinks](siem.md)
+- [Observability: logs, metrics, alerts](observability.md)
 - [SSO](sso.md)
 
 # Reference

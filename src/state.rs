@@ -128,7 +128,16 @@ impl AppState {
 
     /// Re-read the config file and swap the engine, rules and bot settings in place.
     /// Listeners and the audit sink are not restarted.
+    /// A failure counts as `denali_errors_total{kind="config_reload"}`; the caller logs it.
     pub fn reload(&self) -> anyhow::Result<()> {
+        let r = self.reload_inner();
+        if r.is_err() {
+            crate::metrics::error(crate::metrics::ErrorKind::ConfigReload);
+        }
+        r
+    }
+
+    fn reload_inner(&self) -> anyhow::Result<()> {
         let path = self
             .cfg_path
             .as_ref()

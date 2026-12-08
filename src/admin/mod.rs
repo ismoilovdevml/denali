@@ -451,6 +451,7 @@ impl Admin {
                         json_ok(&json!({ "ok": true, "mode": st.mode() }))
                     }
                     Ok(Err(e)) => {
+                        tracing::error!(error = %e, %actor, "config reload failed; keeping old config");
                         st.audit
                             .record_admin(
                                 &actor,
@@ -699,6 +700,7 @@ impl Admin {
         let st = &self.state;
         let mut out = String::with_capacity(8192);
         st.audit.prometheus(&mut out);
+        crate::metrics::prometheus(&mut out);
         let mode = st.mode();
         out.push_str(&format!(
             "# HELP denali_bans_active IP bans currently in force.\n# TYPE denali_bans_active gauge\ndenali_bans_active {}\n\

@@ -399,7 +399,7 @@ pub fn start(cfg: &SinkConfig, index: usize) -> anyhow::Result<SinkHandle> {
             };
             rt.block_on(worker.run(rx));
         })?;
-    tracing::info!(sink = %name, kind = cfg.kind.as_str(), %target, "audit sink started");
+    tracing::info!(sink = %name, kind = cfg.kind.as_str(), endpoint = %target, "audit sink started");
     Ok(SinkHandle {
         name,
         kind: cfg.kind,

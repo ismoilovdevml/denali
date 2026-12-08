@@ -9,6 +9,8 @@ pub mod config;
 pub mod core;
 pub mod detect;
 pub mod geo;
+pub mod logging;
+pub mod metrics;
 pub mod net;
 pub mod persist;
 pub mod proxy;

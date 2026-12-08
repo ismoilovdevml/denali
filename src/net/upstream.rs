@@ -148,6 +148,7 @@ impl Pool {
     }
 
     pub fn report_connect_error(&self, i: usize, now_ms: u64, p: EjectPolicy) {
+        crate::metrics::error(crate::metrics::ErrorKind::UpstreamConnect);
         self.eject(i, now_ms, p);
     }
 
