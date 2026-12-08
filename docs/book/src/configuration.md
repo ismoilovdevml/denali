@@ -15,7 +15,7 @@ meaning column is the field's documentation in the source (`src/config.rs`, `src
 **What a reload changes.** `SIGHUP`, `systemctl reload denali` or `POST /api/reload` re-read the file
 and swap: `[waf]`, `[access]`, `[[rule]]`, `[detect]`, `[bot]` (rate limits divided by the live
 node count when `cluster.rate_scale = "divide"`), `[geoip]`, `[[route]]` and `server.upstream`
-targets, `server.trusted_proxies`, `[tls]` certificate files (on `SIGHUP` only), and the `[auth]` providers and role maps (sessions are kept; sessions of a removed
+targets, `server.trusted_proxies`, `[tls]` and `[cluster]` certificate files (on `SIGHUP` only), and the `[auth]` providers and role maps (sessions are kept; sessions of a removed
 provider end). Everything else needs a **restart**: listener addresses and connection limits in
 `[server]`, `[admin]`, `[audit]` (log file, sinks, redaction, statistics), `[cluster]`, and the
 session limits in `[auth]`.
@@ -355,7 +355,8 @@ the console state file and layered over this file at start-up and on every reloa
 | `token_file` | unset | File holding the shared cluster token (16+ characters, same on every node). |
 | `token` | unset | The token inline (prefer `token_file`). |
 | `listen` | unset | Own listener for cluster traffic, e.g. "0.0.0.0:9444". Unset = the endpoints are only served on the admin listener. |
-| `tls_cert` | unset | Certificate and key: server identity on `listen`, client identity towards peers. |
+| `max_connections` | `128` | Open connections accepted on `listen` at once; more are closed right after accept. |
+| `tls_cert` | unset | Certificate and key: server identity on `listen`, client identity towards peers. Re-read on SIGHUP. |
 | `tls_key` | unset | PEM key for `tls_cert`. |
 | `tls_ca` | unset | CA that signs peer certificates. Unset = public web roots. |
 | `tls_server_name` | unset | Name to verify in peer certificates instead of the host in the peer URL. |

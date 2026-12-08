@@ -698,3 +698,430 @@ async fn dropped_pushes_are_repaired_by_anti_entropy() {
     })
     .await;
 }
+
+/// A keep-alive HTTP/1.1 test server that answers 200 `{}` and counts accepted TCP connections.
+async fn counting_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let n = accepts.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = l.accept().await else {
+                continue;
+            };
+            n.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let svc = hyper::service::service_fn(|_req| async {
+                    Ok::<_, std::convert::Infallible>(::http::Response::new(
+                        http_body_util::Full::new(bytes::Bytes::from_static(b"{}")),
+                    ))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, accepts)
+}
+
+/// Peer calls reuse one pooled keep-alive connection instead of a new TCP connection per call.
+#[tokio::test]
+async fn peer_calls_reuse_one_connection() {
+    let (addr, accepts) = counting_server().await;
+    let peer = PeerUrl::parse(&format!("http://{addr}")).unwrap();
+    let cfg = base_cfg("ka", vec![]).cluster;
+    let cl = transport::Client::new(&cfg, TOKEN.into(), false).unwrap();
+    for _ in 0..20 {
+        cl.call(&peer, ::http::Method::GET, "/cluster/v1/digest", None)
+            .await
+            .unwrap();
+        cl.call(
+            &peer,
+            ::http::Method::POST,
+            "/cluster/v1/changes",
+            Some(b"{}".to_vec()),
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "40 sequential calls must share one TCP connection"
+    );
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A node with its own plain `cluster.listen` and one unreachable peer (no traffic of its own on
+/// the listener).
+async fn listening_node(
+    name: &str,
+    edit: impl FnOnce(&mut Config),
+) -> (Arc<AppState>, Arc<Cluster>, SocketAddr) {
+    let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+    let mut cfg = base_cfg(name, vec!["http://127.0.0.1:1".into()]);
+    cfg.cluster.listen = Some(addr.to_string());
+    edit(&mut cfg);
+    let st = AppState::new(cfg, None).unwrap();
+    let c = Cluster::start(st.clone()).await.unwrap().unwrap();
+    (st, c, addr)
+}
+
+/// An authenticated `GET /cluster/v1/status` on a new keep-alive connection; the connection
+/// stays open (holding a listener slot) while the returned sender lives.
+async fn open_status_conn(
+    addr: SocketAddr,
+) -> anyhow::Result<hyper::client::conn::http1::SendRequest<http_body_util::Full<bytes::Bytes>>> {
+    let tcp = TcpStream::connect(addr).await?;
+    let (mut tx, conn) =
+        hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(tcp)).await?;
+    tokio::spawn(conn);
+    let req = ::http::Request::builder()
+        .uri("/cluster/v1/status")
+        .header("host", addr.to_string())
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(http_body_util::Full::new(bytes::Bytes::new()))?;
+    let r = tokio::time::timeout(Duration::from_secs(2), tx.send_request(req)).await??;
+    anyhow::ensure!(r.status() == 200, "status {}", r.status());
+    http_body_util::BodyExt::collect(r.into_body()).await?;
+    Ok(tx)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cluster_listener_caps_open_connections() {
+    let (_st, _c, addr) = listening_node("cap", |c| c.cluster.max_connections = 2).await;
+    let a = open_status_conn(addr).await.unwrap();
+    let _b = open_status_conn(addr).await.unwrap();
+    // Third connection: accepted by the kernel, closed by the listener before any request.
+    let mut third = TcpStream::connect(addr).await.unwrap();
+    let mut buf = [0u8; 16];
+    let r = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::io::AsyncReadExt::read(&mut third, &mut buf),
+    )
+    .await
+    .expect("an over-cap connection must be closed at once, not left waiting");
+    assert!(matches!(r, Ok(0) | Err(_)), "{r:?}");
+    assert!(open_status_conn(addr).await.is_err());
+    // Closing one held connection frees its slot.
+    drop(a);
+    let t = Instant::now();
+    loop {
+        if open_status_conn(addr).await.is_ok() {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "slot never freed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Shutdown closes `cluster.listen` at once, lets a push that is still uploading finish with 200,
+/// stops every replication task and saves the state file, all within the grace period.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drains_in_flight_push_and_saves_state() {
+    let dir = std::env::temp_dir().join(format!(
+        "denali-cl-shutdown-{}-{}",
+        std::process::id(),
+        rand::random::<u32>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_file = dir.join("cluster.json");
+    let sf = state_file.display().to_string();
+    let (_st, c, addr) = listening_node("drain", |c| c.cluster.state_file = Some(sf)).await;
+    c.record_ban("192.0.2.77".parse().unwrap(), 0, "trap");
+
+    let body = json!({ "from": "other", "instance": "other-instance", "changes": [] }).to_string();
+    let (head, tail) = body.split_at(body.len() / 2);
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST /cluster/v1/changes HTTP/1.1\r\nhost: x\r\nauthorization: Bearer {TOKEN}\r\n\
+         content-type: application/json\r\ncontent-length: {}\r\n\r\n{head}",
+        body.len()
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut s, req.as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let t0 = Instant::now();
+    let grace = Duration::from_secs(5);
+    let stopping = {
+        let c = c.clone();
+        tokio::spawn(async move { c.shutdown(tokio::time::Instant::now() + grace).await })
+    };
+    // The listener goes away immediately...
+    loop {
+        if TcpStream::connect(addr).await.is_err() {
+            break;
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "listener still accepting"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // ...while the push in flight keeps shutdown waiting.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !stopping.is_finished(),
+        "shutdown must wait for the request in flight"
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut s, tail.as_bytes())
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::io::AsyncReadExt::read_to_end(&mut s, &mut resp),
+    )
+    .await
+    .expect("connection closed after the response")
+    .unwrap();
+    let resp = String::from_utf8_lossy(&resp);
+    assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
+    assert!(resp.contains("\"applied\":0"), "{resp}");
+
+    tokio::time::timeout(Duration::from_secs(3), stopping)
+        .await
+        .expect("shutdown finished after the drain")
+        .unwrap();
+    assert!(t0.elapsed() < grace, "{:?}", t0.elapsed());
+    assert!(
+        c.tasks.is_empty(),
+        "{} cluster tasks still running",
+        c.tasks.len()
+    );
+    let saved = std::fs::read_to_string(&state_file).unwrap();
+    assert!(saved.contains("ban/192.0.2.77"), "{saved}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Test PKI made with rcgen: one CA, leaves for 127.0.0.1 usable as server and client.
+struct Pki {
+    dir: std::path::PathBuf,
+    ca: rcgen::CertifiedIssuer<'static, rcgen::KeyPair>,
+}
+
+struct Leaf {
+    cert_pem: String,
+    key_pem: String,
+    der: Vec<u8>,
+}
+
+impl Pki {
+    fn new() -> Self {
+        use rcgen::{BasicConstraints, CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+        let dir = std::env::temp_dir().join(format!(
+            "denali-cl-pki-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca = CertifiedIssuer::self_signed(p, KeyPair::generate().unwrap()).unwrap();
+        std::fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
+        Self { dir, ca }
+    }
+
+    fn leaf(&self) -> Leaf {
+        use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
+        let key = KeyPair::generate().unwrap();
+        let mut p =
+            CertificateParams::new(vec!["127.0.0.1".to_string(), "denali-cluster".to_string()])
+                .unwrap();
+        p.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        let cert = p.signed_by(&key, &self.ca).unwrap();
+        Leaf {
+            cert_pem: cert.pem(),
+            key_pem: key.serialize_pem(),
+            der: cert.der().to_vec(),
+        }
+    }
+
+    fn path(&self, f: &str) -> String {
+        self.dir.join(f).display().to_string()
+    }
+
+    fn install(&self, leaf: &Leaf, cert: &str, key: &str) {
+        std::fs::write(self.path(cert), &leaf.cert_pem).unwrap();
+        std::fs::write(self.path(key), &leaf.key_pem).unwrap();
+    }
+
+    fn roots(&self) -> rustls::RootCertStore {
+        use rustls::pki_types::pem::PemObject;
+        let mut r = rustls::RootCertStore::empty();
+        r.add(rustls::pki_types::CertificateDer::from_pem_slice(self.ca.pem().as_bytes()).unwrap())
+            .unwrap();
+        r
+    }
+
+    fn certified(
+        leaf: &Leaf,
+    ) -> (
+        Vec<rustls::pki_types::CertificateDer<'static>>,
+        rustls::pki_types::PrivateKeyDer<'static>,
+    ) {
+        use rustls::pki_types::pem::PemObject;
+        (
+            vec![rustls::pki_types::CertificateDer::from(leaf.der.clone())],
+            rustls::pki_types::PrivateKeyDer::from_pem_slice(leaf.key_pem.as_bytes()).unwrap(),
+        )
+    }
+}
+
+#[allow(deprecated)]
+fn ring() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// A mutual-TLS peer stand-in: answers 200 `{}`, counts TCP accepts and records the client
+/// certificate of every connection.
+async fn counting_mtls_server(
+    pki: &Pki,
+    leaf: &Leaf,
+) -> (SocketAddr, Arc<AtomicUsize>, Arc<Mutex<Vec<Vec<u8>>>>) {
+    let v =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(pki.roots()), ring())
+            .build()
+            .unwrap();
+    let (certs, key) = Pki::certified(leaf);
+    let sc = rustls::ServerConfig::builder_with_provider(ring())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_client_cert_verifier(v)
+        .with_single_cert(certs, key)
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let client_certs = Arc::new(Mutex::new(Vec::new()));
+    let (n, seen) = (accepts.clone(), client_certs.clone());
+    tokio::spawn(async move {
+        loop {
+            let Ok((s, _)) = l.accept().await else {
+                continue;
+            };
+            n.fetch_add(1, Ordering::SeqCst);
+            let (acceptor, seen) = (acceptor.clone(), seen.clone());
+            tokio::spawn(async move {
+                let Ok(s) = acceptor.accept(s).await else {
+                    return;
+                };
+                if let Some(c) = s.get_ref().1.peer_certificates().and_then(|c| c.first()) {
+                    seen.lock().push(c.as_ref().to_vec());
+                }
+                let svc = hyper::service::service_fn(|_req| async {
+                    Ok::<_, std::convert::Infallible>(::http::Response::new(
+                        http_body_util::Full::new(bytes::Bytes::from_static(b"{}")),
+                    ))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(hyper_util::rt::TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, accepts, client_certs)
+}
+
+/// The certificate `cluster.listen` presents to a client with a valid client certificate.
+async fn listener_cert(pki: &Pki, client: &Leaf, addr: SocketAddr) -> Vec<u8> {
+    let (certs, key) = Pki::certified(client);
+    let cc = rustls::ClientConfig::builder_with_provider(ring())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(pki.roots())
+        .with_client_auth_cert(certs, key)
+        .unwrap();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let s = tokio_rustls::TlsConnector::from(Arc::new(cc))
+        .connect(
+            rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap(),
+            tcp,
+        )
+        .await
+        .unwrap();
+    s.get_ref().1.peer_certificates().unwrap()[0]
+        .as_ref()
+        .to_vec()
+}
+
+/// Pooled mTLS peer calls reuse one TLS connection; a TLS reload swaps the certificate of
+/// `cluster.listen` and the client certificate sent to peers; a failed reload changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_reload_swaps_listener_and_client_certificates() {
+    let pki = Pki::new();
+    let (a, b, peer_leaf) = (pki.leaf(), pki.leaf(), pki.leaf());
+    pki.install(&a, "node.pem", "node.key");
+    let (peer_addr, accepts, client_certs) = counting_mtls_server(&pki, &peer_leaf).await;
+    let port = free_port();
+    // The configured peer is unreachable, so the only calls to the counting server are ours.
+    let mut cfg = base_cfg("tls", vec!["https://127.0.0.1:1".into()]);
+    cfg.cluster.listen = Some(format!("127.0.0.1:{port}"));
+    cfg.cluster.tls_cert = Some(pki.path("node.pem"));
+    cfg.cluster.tls_key = Some(pki.path("node.key"));
+    cfg.cluster.tls_ca = Some(pki.path("ca.pem"));
+    cfg.cluster.require_client_cert = true;
+    let st = AppState::new(cfg, None).unwrap();
+    let c = Cluster::start(st.clone()).await.unwrap().unwrap();
+    let listen: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let peer = PeerUrl::parse(&format!("https://{peer_addr}")).unwrap();
+    let call = || {
+        c.client
+            .call(&peer, ::http::Method::GET, "/cluster/v1/digest", None)
+    };
+
+    for _ in 0..10 {
+        call().await.unwrap();
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "10 mTLS calls, one connection"
+    );
+    assert_eq!(client_certs.lock().as_slice(), std::slice::from_ref(&a.der));
+    assert_eq!(listener_cert(&pki, &peer_leaf, listen).await, a.der);
+
+    // Renewal: new files in place, then the SIGHUP reload.
+    pki.install(&b, "node.pem", "node.key");
+    assert!(c.reload_tls().unwrap());
+    assert_eq!(listener_cert(&pki, &peer_leaf, listen).await, b.der);
+    for _ in 0..5 {
+        call().await.unwrap();
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        2,
+        "one new connection after the reload"
+    );
+    assert_eq!(client_certs.lock().last(), Some(&b.der));
+
+    // A broken key: the reload fails and both sides keep B.
+    std::fs::write(pki.path("node.key"), "not a key").unwrap();
+    assert!(c.reload_tls().is_err());
+    assert_eq!(listener_cert(&pki, &peer_leaf, listen).await, b.der);
+    call().await.unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    let _ = std::fs::remove_dir_all(&pki.dir);
+}
+
+/// Without any TLS there is nothing to reload.
+#[tokio::test]
+async fn tls_reload_without_tls_is_a_no_op() {
+    let (_st, c, _) = listening_node("plain", |_| {}).await;
+    assert!(!c.reload_tls().unwrap());
+}

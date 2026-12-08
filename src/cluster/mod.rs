@@ -39,6 +39,7 @@ use crate::admin::overrides::Overrides;
 use crate::bot::BotConfig;
 use crate::config::Config;
 use crate::core::now_ms;
+use crate::net::tls::TlsReloader;
 use crate::state::AppState;
 use hlc::{Clock, Hlc};
 use parking_lot::{Mutex, RwLock};
@@ -52,6 +53,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use store::{Change, Store};
 use tokio::sync::{Notify, mpsc};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use transport::PeerUrl;
 
 pub const PROTOCOL: u32 = 1;
@@ -81,7 +84,10 @@ pub struct ClusterConfig {
     /// Own listener for cluster traffic, e.g. "0.0.0.0:9444". Unset = the endpoints are only
     /// served on the admin listener.
     pub listen: Option<String>,
+    /// Open connections accepted on `listen` at once; more are closed right after accept.
+    pub max_connections: usize,
     /// Certificate and key: server identity on `listen`, client identity towards peers.
+    /// Re-read on SIGHUP.
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
     /// CA that signs peer certificates. Unset = public web roots.
@@ -121,6 +127,7 @@ impl Default for ClusterConfig {
             token_file: None,
             token: None,
             listen: None,
+            max_connections: 128,
             tls_cert: None,
             tls_key: None,
             tls_ca: None,
@@ -222,8 +229,8 @@ pub fn validate(cfg: &Config) -> anyhow::Result<()> {
     if c.peer_timeout_secs < 2.0 * c.sync_interval_secs {
         anyhow::bail!("cluster.peer_timeout_secs must be at least 2 x sync_interval_secs");
     }
-    if c.queue_size == 0 || c.batch_size == 0 {
-        anyhow::bail!("cluster.queue_size and batch_size must be > 0");
+    if c.queue_size == 0 || c.batch_size == 0 || c.max_connections == 0 {
+        anyhow::bail!("cluster.queue_size, batch_size and max_connections must be > 0");
     }
     if c.require_client_cert
         && (transport::non_empty(&c.listen).is_none()
@@ -366,6 +373,12 @@ pub struct Cluster {
     outbound_rx: Mutex<Option<mpsc::Receiver<Change>>>,
     peers: RwLock<BTreeMap<String, Arc<Peer>>>,
     client: transport::Client,
+    /// TLS on `cluster.listen` (None = plain HTTP); swapped by `reload_tls`.
+    server_tls: Option<Arc<TlsReloader>>,
+    /// Cancelled by `shutdown`: the listener stops accepting, the loops stop after their round.
+    stop: CancellationToken,
+    /// The listener, the sync loop, the fan-out and every peer sender.
+    tasks: TaskTracker,
     stats: Stats,
     errors: Mutex<VecDeque<ReplError>>,
     live_nodes: AtomicUsize,
@@ -398,6 +411,27 @@ pub async fn start(state: &Arc<AppState>) -> anyhow::Result<()> {
             tracing::error!(error = %e, "cluster start-up failed");
             Err(e)
         }
+    }
+}
+
+/// SIGHUP: re-read the cluster certificate files (listener and peer client). Logs the outcome;
+/// a failure keeps the old certificates. A no-op when the cluster is off or uses no TLS.
+pub fn reload_tls() {
+    let Some(c) = get() else { return };
+    match c.reload_tls() {
+        Ok(true) => tracing::info!("cluster TLS certificates reloaded"),
+        Ok(false) => {}
+        Err(e) => tracing::error!(
+            error = %e,
+            "cluster TLS reload failed; keeping the old certificates"
+        ),
+    }
+}
+
+/// Graceful shutdown of the process-wide cluster (see [`Cluster::shutdown`]); a no-op when off.
+pub async fn shutdown(deadline: tokio::time::Instant) {
+    if let Some(c) = get() {
+        c.shutdown(deadline).await;
     }
 }
 
@@ -499,7 +533,7 @@ impl Cluster {
         };
         let (tx, rx) = mpsc::channel(cfg.queue_size);
         let listen = transport::non_empty(&cfg.listen).map(String::from);
-        let acceptor = transport::server_tls(&cfg)?;
+        let server_tls = transport::server_tls(&cfg)?.map(TlsReloader::from_config);
         let c = Arc::new(Self {
             clock: Clock::new(&node),
             node,
@@ -511,6 +545,9 @@ impl Cluster {
             outbound_rx: Mutex::new(Some(rx)),
             peers: RwLock::new(BTreeMap::new()),
             client,
+            server_tls,
+            stop: CancellationToken::new(),
+            tasks: TaskTracker::new(),
             stats: Stats::default(),
             errors: Mutex::new(VecDeque::new()),
             live_nodes: AtomicUsize::new(1),
@@ -530,16 +567,16 @@ impl Cluster {
                 .await
                 .map_err(|e| anyhow::anyhow!("cluster.listen {addr}: {e}"))?;
             let local = l.local_addr()?;
-            if acceptor.is_none() && !local.ip().is_loopback() {
+            if c.server_tls.is_none() && !local.ip().is_loopback() {
                 tracing::warn!(%local, "cluster.listen without tls_cert/tls_key: cluster traffic is not encrypted");
             }
-            tokio::spawn(c.clone().serve(l, acceptor));
+            c.tasks.spawn(c.clone().serve(l));
         }
         let rx = c.outbound_rx.lock().take();
         if let Some(rx) = rx {
-            tokio::spawn(c.clone().fan_out(rx));
+            c.tasks.spawn(c.clone().fan_out(rx));
         }
-        tokio::spawn(c.clone().sync_loop());
+        c.tasks.spawn(c.clone().sync_loop());
         tracing::info!(
             node = %c.node,
             peers = c.cfg.peers.len(),
@@ -550,6 +587,43 @@ impl Cluster {
             "cluster replication started"
         );
         Ok(Some(c))
+    }
+
+    /// Re-read `tls_cert`, `tls_key` and `tls_ca` (paths from start-up) for the listener and the
+    /// peer client. Both are built first and swapped together, so an error changes nothing.
+    /// New connections use the new files; established ones finish on the old. Ok(false) when this
+    /// node uses no TLS at all.
+    pub fn reload_tls(&self) -> anyhow::Result<bool> {
+        let server = match &self.server_tls {
+            Some(_) => transport::server_tls(&self.cfg)?,
+            None => None,
+        };
+        let client = self.client.rebuild(&self.cfg)?;
+        let changed = server.is_some() || client.is_some();
+        if let (Some(r), Some(sc)) = (&self.server_tls, server) {
+            r.replace(sc);
+        }
+        if let Some(pool) = client {
+            self.client.install(pool);
+        }
+        Ok(changed)
+    }
+
+    /// Graceful stop: close `cluster.listen` and let the requests on it finish, finish the sync
+    /// round in progress, push what the outboxes still hold, then save the state file. Waits until
+    /// `deadline` at most (the main server's shutdown grace period).
+    pub async fn shutdown(&self, deadline: tokio::time::Instant) {
+        self.stop.cancel();
+        self.tasks.close();
+        if tokio::time::timeout_at(deadline, self.tasks.wait())
+            .await
+            .is_err()
+        {
+            tracing::warn!("cluster: shutdown grace period over with replication still in flight");
+        }
+        if let Err(e) = self.save_state() {
+            tracing::error!(error = %e, "cluster: saving state at shutdown failed");
+        }
     }
 
     pub fn node(&self) -> &str {
@@ -832,7 +906,7 @@ impl Cluster {
             removed: AtomicBool::new(false),
         });
         peers.insert(url, p.clone());
-        tokio::spawn(self.clone().sender(p));
+        self.tasks.spawn(self.clone().sender(p));
     }
 
     fn peer_list(&self) -> Vec<Arc<Peer>> {
@@ -871,42 +945,62 @@ impl Cluster {
         }
     }
 
-    /// Copy every local change into each peer's bounded outbox.
+    /// Copy every local change into each peer's bounded outbox. On shutdown the changes already
+    /// queued are handed to the senders once more, then it stops.
     async fn fan_out(self: Arc<Self>, mut rx: mpsc::Receiver<Change>) {
         let cap = self.cfg.queue_size;
-        while let Some(first) = rx.recv().await {
-            let mut batch = vec![first];
+        loop {
+            let (first, last_round) = tokio::select! {
+                c = rx.recv() => match c {
+                    Some(c) => (Some(c), false),
+                    None => return,
+                },
+                _ = self.stop.cancelled() => (None, true),
+            };
+            let mut batch: Vec<Change> = first.into_iter().collect();
             while batch.len() < cap {
                 match rx.try_recv() {
                     Ok(c) => batch.push(c),
                     Err(_) => break,
                 }
             }
-            let now = now_ms();
-            for p in self.peer_list() {
-                if p.identified() == Some(true) {
-                    continue;
-                }
-                let mut q = p.outbox.lock();
-                for c in &batch {
-                    let seq = p.next_seq.fetch_add(1, Ordering::Relaxed);
-                    q.push_back((seq, c.clone(), now));
-                }
-                let mut dropped = 0;
-                while q.len() > cap {
-                    q.pop_front();
-                    dropped += 1;
-                }
-                drop(q);
-                if dropped > 0 {
-                    self.stats.dropped.fetch_add(dropped, Ordering::Relaxed);
-                }
-                p.notify.notify_one();
+            if !batch.is_empty() {
+                self.distribute(batch);
+            }
+            if last_round {
+                return;
             }
         }
     }
 
-    /// Push one peer's outbox, oldest first, with exponential backoff on failure.
+    fn distribute(&self, batch: Vec<Change>) {
+        let cap = self.cfg.queue_size;
+        let now = now_ms();
+        for p in self.peer_list() {
+            if p.identified() == Some(true) {
+                continue;
+            }
+            let mut q = p.outbox.lock();
+            for c in &batch {
+                let seq = p.next_seq.fetch_add(1, Ordering::Relaxed);
+                q.push_back((seq, c.clone(), now));
+            }
+            let mut dropped = 0;
+            while q.len() > cap {
+                q.pop_front();
+                dropped += 1;
+            }
+            drop(q);
+            if dropped > 0 {
+                self.stats.dropped.fetch_add(dropped, Ordering::Relaxed);
+            }
+            p.notify.notify_one();
+        }
+    }
+
+    /// Push one peer's outbox, oldest first, with exponential backoff on failure. After shutdown
+    /// it keeps pushing while the outbox has changes and the pushes succeed, and stops at the
+    /// first wait (empty outbox, backoff); `shutdown` bounds this by the grace period.
     async fn sender(self: Arc<Self>, p: Arc<Peer>) {
         let interval = Duration::from_secs_f64(self.cfg.sync_interval_secs);
         let mut backoff = Duration::from_millis(250);
@@ -917,12 +1011,21 @@ impl Cluster {
             match p.identified() {
                 None => {
                     // Wait for the first digest exchange to learn whether this URL is us.
-                    let _ = tokio::time::timeout(interval, p.notify.notified()).await;
+                    tokio::select! {
+                        biased;
+                        _ = self.stop.cancelled() => return,
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = p.notify.notified() => {}
+                    }
                     continue;
                 }
                 Some(true) => {
                     p.outbox.lock().clear();
-                    p.notify.notified().await;
+                    tokio::select! {
+                        biased;
+                        _ = self.stop.cancelled() => return,
+                        _ = p.notify.notified() => {}
+                    }
                     continue;
                 }
                 Some(false) => {}
@@ -935,7 +1038,11 @@ impl Cluster {
                 .map(|(s, c, _)| (*s, c.clone()))
                 .collect();
             let Some(last) = batch.last().map(|b| b.0) else {
-                p.notify.notified().await;
+                tokio::select! {
+                    biased;
+                    _ = self.stop.cancelled() => return,
+                    _ = p.notify.notified() => {}
+                }
                 continue;
             };
             let body = json!({
@@ -963,6 +1070,8 @@ impl Cluster {
                 Err(e) => {
                     self.peer_failed(&p, format!("push: {e}"));
                     tokio::select! {
+                        biased;
+                        _ = self.stop.cancelled() => return,
                         _ = tokio::time::sleep(backoff) => {}
                         _ = p.notify.notified() => {}
                     }
@@ -1085,7 +1194,12 @@ impl Cluster {
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let (mut last_save, mut last_gc) = (0u64, now_ms());
         loop {
-            tick.tick().await;
+            // A round in progress finishes; shutdown only prevents the next one.
+            tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => return,
+                _ = tick.tick() => {}
+            }
             self.discover().await;
             let mut set = tokio::task::JoinSet::new();
             for p in self.peer_list() {

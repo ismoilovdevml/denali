@@ -18,13 +18,19 @@ use http::{Method, Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Body;
 use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::server::graceful::GracefulShutdown;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio_rustls::TlsAcceptor;
+use tokio::sync::Semaphore;
 
 const MAX_PUSH_BODY: usize = 16 * 1024 * 1024;
+/// A push body must arrive within this (slow-body guard; peers send it in one go).
+const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Request head timeout, and how long an idle keep-alive connection is kept open.
+pub(super) const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub fn is_cluster_path(path: &str) -> bool {
     path.starts_with("/cluster/")
@@ -102,10 +108,17 @@ impl Cluster {
             }
             (Method::GET, "/cluster/v1/status") => reply(StatusCode::OK, &json!(self.status())),
             (Method::POST, "/cluster/v1/changes") => {
-                let body = match Limited::new(req.into_body(), MAX_PUSH_BODY).collect().await {
-                    Ok(b) => b.to_bytes(),
-                    Err(e) => {
+                let read = Limited::new(req.into_body(), MAX_PUSH_BODY).collect();
+                let body = match tokio::time::timeout(BODY_TIMEOUT, read).await {
+                    Ok(Ok(b)) => b.to_bytes(),
+                    Ok(Err(e)) => {
                         return error(StatusCode::PAYLOAD_TOO_LARGE, &format!("body: {e}"));
+                    }
+                    Err(_) => {
+                        return error(
+                            StatusCode::REQUEST_TIMEOUT,
+                            &format!("body not received within {} s", BODY_TIMEOUT.as_secs()),
+                        );
                     }
                 };
                 let p: PushRequest = match serde_json::from_slice(&body) {
@@ -122,22 +135,42 @@ impl Cluster {
         }
     }
 
-    /// Accept loop for `cluster.listen`.
-    pub(super) async fn serve(self: Arc<Self>, l: TcpListener, tls: Option<TlsAcceptor>) {
+    /// Accept loop for `cluster.listen`: at most `max_connections` open connections, TLS from
+    /// the live (reloadable) config. On shutdown it stops accepting and waits for the open
+    /// connections to finish their request in progress (`Cluster::shutdown` bounds the wait).
+    pub(super) async fn serve(self: Arc<Self>, l: TcpListener) {
+        let tls = self.server_tls.clone();
         let mtls = tls.is_some() && self.cfg.require_client_cert;
-        tracing::info!(addr = ?l.local_addr().ok(), tls = tls.is_some(), mtls, "cluster listener up");
+        let slots = Arc::new(Semaphore::new(self.cfg.max_connections.max(1)));
+        let graceful = GracefulShutdown::new();
+        tracing::info!(addr = ?l.local_addr().ok(), tls = tls.is_some(), mtls, max_connections = self.cfg.max_connections, "cluster listener up");
+        let mut last_refusal_log = None::<tokio::time::Instant>;
         loop {
-            let (stream, peer) = match l.accept().await {
-                Ok(x) => x,
-                Err(e) => {
-                    tracing::warn!(error = %e, "cluster accept failed");
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
+            let (stream, peer) = tokio::select! {
+                biased;
+                _ = self.stop.cancelled() => break,
+                r = l.accept() => match r {
+                    Ok(x) => x,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cluster accept failed");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                },
             };
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                drop(stream);
+                if last_refusal_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(10)) {
+                    last_refusal_log = Some(tokio::time::Instant::now());
+                    tracing::warn!(%peer, max_connections = self.cfg.max_connections, "cluster.listen: connection refused, cluster.max_connections reached");
+                }
+                continue;
+            };
+            let acceptor = tls.as_ref().map(|t| t.acceptor());
+            let watcher = graceful.watcher();
             let me = self.clone();
-            let tls = tls.clone();
             tokio::spawn(async move {
+                let _slot = slot;
                 let svc = {
                     let me = me.clone();
                     hyper::service::service_fn(move |req| {
@@ -146,14 +179,17 @@ impl Cluster {
                     })
                 };
                 let mut b = hyper::server::conn::http1::Builder::new();
-                b.timer(TokioTimer::new())
-                    .header_read_timeout(Duration::from_secs(10));
-                let r = match tls {
+                // Also the idle limit between keep-alive requests (the timer starts when hyper
+                // waits for the next request head).
+                b.timer(TokioTimer::new()).header_read_timeout(IDLE_TIMEOUT);
+                let r = match acceptor {
                     Some(acc) => {
-                        match tokio::time::timeout(Duration::from_secs(10), acc.accept(stream))
-                            .await
-                        {
-                            Ok(Ok(s)) => b.serve_connection(TokioIo::new(s), svc).await,
+                        match tokio::time::timeout(HANDSHAKE_TIMEOUT, acc.accept(stream)).await {
+                            Ok(Ok(s)) => {
+                                watcher
+                                    .watch(b.serve_connection(TokioIo::new(s), svc))
+                                    .await
+                            }
                             Ok(Err(e)) => {
                                 tracing::debug!(error = %e, %peer, "cluster TLS handshake failed");
                                 return;
@@ -161,13 +197,23 @@ impl Cluster {
                             Err(_) => return,
                         }
                     }
-                    None => b.serve_connection(TokioIo::new(stream), svc).await,
+                    None => {
+                        watcher
+                            .watch(b.serve_connection(TokioIo::new(stream), svc))
+                            .await
+                    }
                 };
                 if let Err(e) = r {
                     tracing::debug!(error = %e, %peer, "cluster connection error");
                 }
             });
         }
+        drop(l);
+        let open = graceful.count();
+        if open > 0 {
+            tracing::info!(open, "cluster listener closed, draining connections");
+        }
+        graceful.shutdown().await;
     }
 }
 

@@ -1,19 +1,28 @@
-//! Node-to-node HTTP: a small client (one HTTP/1.1 connection per call, plain or TLS, optional
-//! client certificate) and the TLS acceptor for `cluster.listen`.
+//! Node-to-node HTTP: a pooled keep-alive HTTP/1.1 client (plain or TLS, optional client
+//! certificate) and the TLS server config for `cluster.listen`. Both re-read their certificate
+//! files on [`super::Cluster::reload_tls`].
 
 use super::ClusterConfig;
+use arc_swap::ArcSwap;
 use bytes::Bytes;
 use http::{Method, Request, header};
 use http_body_util::{BodyExt, Full, Limited};
-use hyper_util::rt::TokioIo;
+use hyper_rustls::{FixedServerNameResolver, HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::client::legacy::Client as PoolClient;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::{TokioExecutor, TokioTimer};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::TcpStream;
-use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// Largest response a peer may send (a full snapshot of a large ban table).
 const MAX_RESPONSE: usize = 64 * 1024 * 1024;
+/// Idle pooled connections are closed after this. Shorter than the listener's idle limit
+/// (`http::IDLE_TIMEOUT`, 10 s) so the client never picks a connection the peer is closing; the
+/// default 5 s sync interval keeps one connection per peer busy.
+const POOL_IDLE: Duration = Duration::from_secs(8);
+/// Idle connections kept per peer (the push sender and the sync round may overlap).
+const POOL_MAX_IDLE_PER_PEER: usize = 4;
 
 // The ring provider without post-quantum key exchange, as in main.rs.
 #[allow(deprecated)]
@@ -103,7 +112,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerify {
 
 /// TLS client config for calls to peers: `tls_ca` (else public web roots) or no verification,
 /// plus `tls_cert`/`tls_key` as the client certificate when both are set.
-pub fn client_tls(cfg: &ClusterConfig) -> anyhow::Result<TlsConnector> {
+pub fn client_tls(cfg: &ClusterConfig) -> anyhow::Result<rustls::ClientConfig> {
     use hyper_rustls::ConfigBuilderExt;
     let b = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()?;
@@ -119,12 +128,12 @@ pub fn client_tls(cfg: &ClusterConfig) -> anyhow::Result<TlsConnector> {
         (Some(c), Some(k)) => b.with_client_auth_cert(load_certs(c)?, load_key(k)?)?,
         _ => b.with_no_client_auth(),
     };
-    Ok(TlsConnector::from(Arc::new(cc)))
+    Ok(cc)
 }
 
-/// TLS acceptor for `cluster.listen` (None = plain HTTP). With `require_client_cert`, peers must
-/// present a certificate issued by `tls_ca`.
-pub fn server_tls(cfg: &ClusterConfig) -> anyhow::Result<Option<TlsAcceptor>> {
+/// TLS server config for `cluster.listen` (None = plain HTTP). With `require_client_cert`, peers
+/// must present a certificate issued by `tls_ca`.
+pub fn server_tls(cfg: &ClusterConfig) -> anyhow::Result<Option<rustls::ServerConfig>> {
     let (Some(cert), Some(key)) = (non_empty(&cfg.tls_cert), non_empty(&cfg.tls_key)) else {
         if cfg.require_client_cert {
             anyhow::bail!(
@@ -150,7 +159,7 @@ pub fn server_tls(cfg: &ClusterConfig) -> anyhow::Result<Option<TlsAcceptor>> {
     };
     let mut sc = b.with_single_cert(load_certs(cert)?, load_key(key)?)?;
     sc.alpn_protocols = vec![b"http/1.1".to_vec()];
-    Ok(Some(TlsAcceptor::from(Arc::new(sc))))
+    Ok(Some(sc))
 }
 
 pub fn non_empty(s: &Option<String>) -> Option<&str> {
@@ -210,25 +219,41 @@ impl PeerUrl {
     }
 }
 
+pub type Pool = PoolClient<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// Client for peer calls. Connections are pooled and reused (HTTP/1.1 keep-alive), so a sync
+/// round costs no TCP or TLS handshake once a peer connection exists.
 pub struct Client {
-    tls: Option<TlsConnector>,
-    server_name: Option<String>,
+    pool: ArcSwap<Pool>,
+    tls: bool,
     token: String,
     timeout: Duration,
 }
 
 impl Client {
     pub fn new(cfg: &ClusterConfig, token: String, needs_tls: bool) -> anyhow::Result<Self> {
+        let timeout = Duration::from_secs_f64(cfg.request_timeout_secs.max(0.1));
         Ok(Self {
-            tls: if needs_tls {
-                Some(client_tls(cfg)?)
-            } else {
-                None
-            },
-            server_name: non_empty(&cfg.tls_server_name).map(String::from),
+            pool: ArcSwap::from_pointee(build_pool(cfg, needs_tls, timeout)?),
+            tls: needs_tls,
             token,
-            timeout: Duration::from_secs_f64(cfg.request_timeout_secs.max(0.1)),
+            timeout,
         })
+    }
+
+    /// A new pool with the certificate files re-read (`tls_ca`, `tls_cert`, `tls_key`), to be
+    /// installed with [`Client::install`]. None when peers are plain HTTP.
+    pub fn rebuild(&self, cfg: &ClusterConfig) -> anyhow::Result<Option<Pool>> {
+        if !self.tls {
+            return Ok(None);
+        }
+        build_pool(cfg, true, self.timeout).map(Some)
+    }
+
+    /// New calls use `pool`; calls in flight finish on the old one, whose idle connections close
+    /// when it is dropped.
+    pub fn install(&self, pool: Pool) {
+        self.pool.store(Arc::new(pool));
     }
 
     /// One request; non-2xx answers are errors carrying the status and the start of the body.
@@ -251,12 +276,18 @@ impl Client {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> anyhow::Result<Bytes> {
-        let tcp = TcpStream::connect((peer.host.as_str(), peer.port)).await?;
-        let _ = tcp.set_nodelay(true);
+        if peer.https && !self.tls {
+            anyhow::bail!("TLS client not configured");
+        }
+        let scheme = if peer.https { "https" } else { "http" };
         let req = Request::builder()
             .method(method)
-            .uri(format!("{}{}", peer.prefix, path))
-            .header(header::HOST, peer.authority())
+            .uri(format!(
+                "{scheme}://{}{}{}",
+                peer.authority(),
+                peer.prefix,
+                path
+            ))
             .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
             .header(header::CONTENT_TYPE, "application/json")
             .header(
@@ -264,45 +295,72 @@ impl Client {
                 concat!("denali-cluster/", env!("CARGO_PKG_VERSION")),
             )
             .body(Full::new(Bytes::from(body.unwrap_or_default())))?;
-        if peer.https {
-            let tls = self
-                .tls
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("TLS client not configured"))?;
-            let name = self
-                .server_name
-                .clone()
-                .unwrap_or_else(|| peer.host.clone());
-            let sn = ServerName::try_from(name.clone())
-                .map_err(|e| anyhow::anyhow!("TLS server name {name:?}: {e}"))?;
-            let s = tls.connect(sn, tcp).await?;
-            send(s, req).await
-        } else {
-            send(tcp, req).await
+        let pool = self.pool.load_full();
+        let resp = pool
+            .request(req)
+            .await
+            .map_err(|e| anyhow::anyhow!("{}", chain(&e)))?;
+        let status = resp.status();
+        let body = Limited::new(resp.into_body(), MAX_RESPONSE)
+            .collect()
+            .await
+            .map_err(|e| anyhow::anyhow!("reading response: {e}"))?
+            .to_bytes();
+        if !status.is_success() {
+            let msg = String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned();
+            anyhow::bail!("HTTP {status}: {msg}");
         }
+        Ok(body)
     }
 }
 
-async fn send<IO>(io: IO, req: Request<Full<Bytes>>) -> anyhow::Result<Bytes>
-where
-    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io)).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    let resp = sender.send_request(req).await?;
-    let status = resp.status();
-    let body = Limited::new(resp.into_body(), MAX_RESPONSE)
-        .collect()
-        .await
-        .map_err(|e| anyhow::anyhow!("reading response: {e}"))?
-        .to_bytes();
-    if !status.is_success() {
-        let msg = String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned();
-        anyhow::bail!("HTTP {status}: {msg}");
+/// The pooled client. Without TLS peers the TLS config is an empty one that is never used
+/// (`call` refuses `https://` peers then), so a bad `tls_ca` path only matters when TLS is used.
+fn build_pool(cfg: &ClusterConfig, tls: bool, timeout: Duration) -> anyhow::Result<Pool> {
+    let cc = if tls {
+        client_tls(cfg)?
+    } else {
+        rustls::ClientConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth()
+    };
+    let mut tcp = HttpConnector::new();
+    tcp.enforce_http(false);
+    tcp.set_nodelay(true);
+    tcp.set_connect_timeout(Some(timeout));
+    let b = HttpsConnectorBuilder::new()
+        .with_tls_config(cc)
+        .https_or_http();
+    let b = match non_empty(&cfg.tls_server_name) {
+        Some(name) => {
+            let sn = ServerName::try_from(name.to_string())
+                .map_err(|e| anyhow::anyhow!("cluster.tls_server_name {name:?}: {e}"))?;
+            b.with_server_name_resolver(FixedServerNameResolver::new(sn))
+        }
+        None => b,
+    };
+    let connector = b.enable_http1().wrap_connector(tcp);
+    Ok(PoolClient::builder(TokioExecutor::new())
+        .pool_idle_timeout(POOL_IDLE)
+        .pool_max_idle_per_host(POOL_MAX_IDLE_PER_PEER)
+        .pool_timer(TokioTimer::new())
+        .build(connector))
+}
+
+/// An error with its causes: "client error (Connect): invalid peer certificate: UnknownIssuer".
+fn chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut s = e.to_string();
+    let mut cur = e.source();
+    while let Some(c) = cur {
+        let m = c.to_string();
+        if !s.contains(&m) {
+            s.push_str(": ");
+            s.push_str(&m);
+        }
+        cur = c.source();
     }
-    Ok(body)
+    s
 }
 
 #[cfg(test)]

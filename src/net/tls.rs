@@ -43,12 +43,17 @@ fn load_key(e: &SniCert, provider: &CryptoProvider) -> anyhow::Result<Arc<Certif
     Ok(Arc::new(ck))
 }
 
-/// Picks a certificate by SNI: exact host, then the longest matching `*.suffix`, then the default.
+/// Picks a certificate by SNI: exact host, then a `*.base` wildcard, then the default.
+///
+/// A wildcard covers exactly one left-most label (RFC 6125 6.4.3, as certificate verifiers do):
+/// `*.example.com` matches `a.example.com` but neither `a.b.example.com` nor `example.com`. So at
+/// most one wildcard can match a name, the one for the name minus its first label: that is also
+/// the longest matching suffix.
 #[derive(Debug)]
 pub struct SniResolver {
     exact: HashMap<String, Arc<CertifiedKey>>,
-    /// (".example.com", key), longest suffix first.
-    wildcard: Vec<(String, Arc<CertifiedKey>)>,
+    /// "example.com" (from `*.example.com`) -> key.
+    wildcard: HashMap<String, Arc<CertifiedKey>>,
     default: Arc<CertifiedKey>,
 }
 
@@ -59,7 +64,7 @@ impl SniResolver {
         }
         let provider = provider();
         let mut exact = HashMap::new();
-        let mut wildcard = Vec::new();
+        let mut wildcard = HashMap::new();
         let mut default = None;
         for e in entries {
             let ck = load_key(e, &provider)?;
@@ -68,14 +73,22 @@ impl SniResolver {
             }
             for h in &e.hosts {
                 let h = h.trim().trim_end_matches('.').to_ascii_lowercase();
-                if let Some(suffix) = h.strip_prefix('*') {
-                    wildcard.push((suffix.to_string(), ck.clone()));
+                if let Some(base) = h.strip_prefix("*.") {
+                    if base.is_empty() || base.contains('*') {
+                        anyhow::bail!("tls: host {h:?}: a wildcard must be \"*.\" plus a name");
+                    }
+                    wildcard
+                        .entry(base.to_string())
+                        .or_insert_with(|| ck.clone());
+                } else if h.contains('*') {
+                    anyhow::bail!(
+                        "tls: host {h:?}: a wildcard must be the whole left-most label, e.g. \"*.example.com\""
+                    );
                 } else {
                     exact.entry(h).or_insert_with(|| ck.clone());
                 }
             }
         }
-        wildcard.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
         let default = match default {
             Some(d) => d,
             None => load_key(&entries[0], &provider)?,
@@ -93,10 +106,12 @@ impl SniResolver {
             if let Some(k) = self.exact.get(&name) {
                 return k.clone();
             }
-            for (suffix, k) in &self.wildcard {
-                if name.len() > suffix.len() && name.ends_with(suffix.as_str()) {
-                    return k.clone();
-                }
+            // One label (non-empty) replaced by the wildcard: "a.example.com" -> "example.com".
+            if let Some((label, base)) = name.split_once('.')
+                && !label.is_empty()
+                && let Some(k) = self.wildcard.get(base)
+            {
+                return k.clone();
             }
         }
         self.default.clone()
@@ -120,22 +135,32 @@ pub fn build_server_config(cfg: &TlsConfig) -> anyhow::Result<rustls::ServerConf
 }
 
 /// The live TLS server config. `reload` swaps it atomically; a failed reload keeps the old one.
+/// Connections already established keep the config they were accepted with.
 pub struct TlsReloader {
     current: ArcSwap<rustls::ServerConfig>,
 }
 
 impl TlsReloader {
     pub fn new(cfg: &TlsConfig) -> anyhow::Result<Arc<Self>> {
-        Ok(Arc::new(Self {
-            current: ArcSwap::from_pointee(build_server_config(cfg)?),
-        }))
+        Ok(Self::from_config(build_server_config(cfg)?))
+    }
+
+    /// A reloader around a config built elsewhere (the cluster listener's mutual-TLS config).
+    pub fn from_config(sc: rustls::ServerConfig) -> Arc<Self> {
+        Arc::new(Self {
+            current: ArcSwap::from_pointee(sc),
+        })
     }
 
     /// Re-read every certificate and key. On error nothing changes and the error is returned.
     pub fn reload(&self, cfg: &TlsConfig) -> anyhow::Result<()> {
-        let sc = build_server_config(cfg)?;
-        self.current.store(Arc::new(sc));
+        self.replace(build_server_config(cfg)?);
         Ok(())
+    }
+
+    /// Serve new handshakes with `sc`.
+    pub fn replace(&self, sc: rustls::ServerConfig) {
+        self.current.store(Arc::new(sc));
     }
 
     pub fn acceptor(&self) -> TlsAcceptor {
@@ -310,6 +335,92 @@ mod tests {
         assert!(matches!(hello_state(&two[..11]), Hello::NeedMore));
         assert!(matches!(hello_state(&two), Hello::Complete));
         assert!(matches!(hello_state(b"GET / HTTP/1.1\r\n"), Hello::NotTls));
+    }
+
+    /// Writes one self-signed certificate per entry and loads them into a resolver.
+    fn resolver(entries: &[(&str, &[&str])]) -> (SniResolver, HashMap<String, Vec<u8>>) {
+        let (r, ders) = try_resolver(entries);
+        (r.unwrap(), ders)
+    }
+
+    fn try_resolver(
+        entries: &[(&str, &[&str])],
+    ) -> (anyhow::Result<SniResolver>, HashMap<String, Vec<u8>>) {
+        let dir = std::env::temp_dir().join(format!(
+            "denali-sni-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut list = Vec::new();
+        let mut ders = HashMap::new();
+        for (label, hosts) in entries {
+            let ck = rcgen::generate_simple_self_signed(vec![format!("{label}.test")]).unwrap();
+            let (c, k) = (
+                dir.join(format!("{label}.pem")),
+                dir.join(format!("{label}.key")),
+            );
+            std::fs::write(&c, ck.cert.pem()).unwrap();
+            std::fs::write(&k, ck.signing_key.serialize_pem()).unwrap();
+            ders.insert(label.to_string(), ck.cert.der().to_vec());
+            list.push(SniCert {
+                hosts: hosts.iter().map(|h| h.to_string()).collect(),
+                cert: c.display().to_string(),
+                key: k.display().to_string(),
+            });
+        }
+        let r = SniResolver::load(&list);
+        let _ = std::fs::remove_dir_all(&dir);
+        (r, ders)
+    }
+
+    #[test]
+    fn sni_partial_label_wildcards_are_refused() {
+        for bad in [
+            "*foo.example.com",
+            "a.*.example.com",
+            "*.",
+            "*.*.example.com",
+        ] {
+            let e = try_resolver(&[("x", &[bad])]).0.unwrap_err().to_string();
+            assert!(e.contains("wildcard"), "{bad}: {e}");
+        }
+    }
+
+    /// RFC 6125 6.4.3: `*.example.com` covers exactly one left-most label.
+    #[test]
+    fn sni_wildcard_covers_exactly_one_label() {
+        let (r, ders) = resolver(&[
+            ("default", &[]),
+            ("wild", &["*.example.com"]),
+            ("deep", &["*.b.example.com"]),
+            ("exact", &["api.example.com"]),
+        ]);
+        let picked = |sni: &str| {
+            let k = r.pick(Some(sni));
+            ders.iter()
+                .find(|(_, d)| k.cert[0].as_ref() == d.as_slice())
+                .map(|(l, _)| l.clone())
+                .unwrap()
+        };
+        assert_eq!(picked("a.example.com"), "wild");
+        assert_eq!(picked("A.Example.COM."), "wild");
+        assert_eq!(picked("api.example.com"), "exact");
+        // Longest suffix: a name under b.example.com gets the deeper wildcard.
+        assert_eq!(picked("x.b.example.com"), "deep");
+        // Two labels below the wildcard's base: not covered.
+        assert_eq!(picked("a.b.c.example.com"), "default");
+        assert_eq!(picked("a.x.example.com"), "default");
+        // The base name itself and an empty left-most label: not covered.
+        assert_eq!(picked("example.com"), "default");
+        assert_eq!(picked(".example.com"), "default");
+        assert_eq!(picked("b.example.com"), "wild");
+        assert_eq!(picked("other.test"), "default");
+        assert_eq!(
+            ders["default"],
+            r.pick(None).cert[0].as_ref().to_vec(),
+            "no SNI: the default certificate"
+        );
     }
 
     #[tokio::test]

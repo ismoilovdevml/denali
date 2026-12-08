@@ -167,6 +167,7 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
                         ),
                     }
                 }
+                denali::cluster::reload_tls();
             }
         });
     }
@@ -205,10 +206,12 @@ async fn run(path: PathBuf) -> anyhow::Result<()> {
         "shutting down: no new connections, draining"
     );
     shutdown.cancel();
-    let _ = tokio::time::timeout_at(deadline + std::time::Duration::from_secs(1), async {
-        while listeners.join_next().await.is_some() {}
-    })
-    .await;
+    let listeners_drained =
+        tokio::time::timeout_at(deadline + std::time::Duration::from_secs(1), async {
+            while listeners.join_next().await.is_some() {}
+        });
+    // The cluster listener and replication drain in the same grace period.
+    let _ = tokio::join!(listeners_drained, denali::cluster::shutdown(deadline));
     px.drain_upgrades(deadline).await;
     state.audit.flush().await;
     tracing::info!("stopped");
