@@ -37,6 +37,7 @@ the console state file and layered over this file at start-up and on every reloa
 | `inspect_queue` | `256` | Large-body inspections allowed to wait for a worker before `inspect_overload` applies. |
 | `inspect_overload` | `"block"` | When the inspection pool and its queue are full: `"block"` (answer 503) or `"allow"` (forward without body inspection, logged with an `inspect-overload` finding). |
 | `uninspected_body` | `"block"` | Parseable body (JSON, form, XML, text) larger than `inspect_body_bytes`: `"block"`, `"log"` (forward, logged) or `"allow"`. |
+| `body_override` | `[]` | Per-path `inspect_body_bytes` / `uninspected_body`, see `[[server.body_override]]`. |
 | `trusted_proxies` | `[]` | CIDRs whose X-Forwarded-For / X-Real-IP we trust for the client address. |
 | `upstream_timeout_secs` | `60` | Time to the upstream's response headers. |
 | `upstream_total_timeout_secs` | `0` | Whole upstream exchange including the response body; 0 = no limit (streams, downloads). |
@@ -47,7 +48,7 @@ the console state file and layered over this file at start-up and on every reloa
 | `upstream_eject_secs` | `10` | Passive health: how long a failing target stays out of rotation. |
 | `upstream_eject_after_5xx` | `5` | Consecutive 5xx responses that eject a target; 0 = only connect errors eject. |
 | `server_header` | `"denali"` | Set the Server header on WAF-generated pages to this value. |
-| `body_timeout_secs` | `30` | Time allowed for the whole request body. |
+| `body_timeout_secs` | `120` | Time allowed for the whole request body; 0 = no limit. Slow-drip (slowloris) clients are cut off by `min_body_rate_bytes` long before this, so it only has to bound a legitimate slow upload: 120 s carries 16 MiB (the default `max_body_bytes`) at about 1.1 Mbit/s. Raise it with `max_body_bytes` for big uploads over mobile links. |
 | `min_body_rate_bytes` | `1024` | Minimum average body upload rate (bytes/s) once the grace period has passed; 0 = off. |
 | `min_body_rate_grace_secs` | `5` | Seconds before `min_body_rate_bytes` is enforced. |
 | `header_timeout_secs` | `15` | Time allowed for an HTTP/1 client to send the request headers. |
@@ -58,6 +59,36 @@ the console state file and layered over this file at start-up and on every reloa
 | `h2_max_concurrent_streams` | `256` | HTTP/2: concurrent streams per client connection. |
 | `h2_max_header_list_bytes` | `65536` | HTTP/2: largest header list a client may send. |
 | `h2_keepalive_timeout_secs` | `20` | HTTP/2: close a connection whose keepalive ping is not answered within this time. |
+
+## `[[server.body_override]]`
+
+Per-path body inspection limits. `uninspected_body = "block"` stays the secure default; an endpoint
+that legitimately receives a large parseable body (a signing service taking ~2 MiB of base64
+PKCS#7 in JSON, a document editor saving whole documents) gets its own limit or policy here
+instead of weakening every path. The first entry whose `paths` match wins; a key left out keeps
+the `[server]` value.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `paths` | required | `*` globs on the normalized path (percent-decoded, `//`, `.` and `..` resolved). Matched **case-sensitively**: another spelling (`/API/sign`) misses and gets the strict `[server]` values. |
+| `inspect_body_bytes` | unset | Replaces `server.inspect_body_bytes` on these paths. |
+| `uninspected_body` | unset | Replaces `server.uninspected_body` on these paths. |
+
+```toml
+[[server.body_override]]
+paths = ["/api/sign/*"]              # ~2 MiB base64 PKCS#7 JSON: inspect all of it
+inspect_body_bytes = 4194304
+
+[[server.body_override]]
+paths = ["/api/documents/*/save"]    # inspect the first 1 MiB, forward the rest (logged)
+uninspected_body = "log"
+```
+
+Raising `inspect_body_bytes` raises the inspection work for those requests: a dense 2 MiB body
+needs roughly twice the 38-55 ms measured for 1 MiB on one Xeon Silver 4316 core, so raise
+`detect.cpu_budget_ms` with it or the request stops with `proto-011`. `uninspected_body = "log"`
+costs nothing extra but leaves the tail unchecked. When `detect.max_decompressed_bytes` is unset
+it follows the largest `inspect_body_bytes` here, so compressed bodies get the same room.
 
 ## `[tls]`
 
@@ -120,8 +151,32 @@ the console state file and layered over this file at start-up and on every reloa
 | `enabled` | `true` | detection engine on/off |
 | `paranoia` | `1` | 1 (fewest false positives) .. 4 (most aggressive). |
 | `disabled_rules` | `[]` | Rule ids to switch off. |
-| `llm_paths` | `[]` | Path prefixes that front an LLM; prompt-injection checks run only there. |
+| `llm_paths` | `[]` | Path prefixes that front an LLM; prompt-injection checks run only there. Matched on the normalized path ignoring ASCII case, so `/API/Chat` cannot dodge them on a backend that routes case-insensitively. |
 | `max_findings` | `32` | Upper bound on findings returned per request. |
+| `overflow` | `"block"` | What an inspection-limit finding (too many parameters, JSON too deep, CPU budget spent) does: `block` (scores like a critical rule) or `log` (recorded with score 0). |
+| `cpu_budget_ms` | `100.0` | Wall-clock budget for inspecting one request, in milliseconds; 0 disables it. When it runs out, inspection stops with a `proto-011` finding whose action follows `overflow`. |
+| `max_decompressed_bytes` | unset | Largest decompressed body inspected (`Content-Encoding` gzip, deflate, br, zstd). Unset = the largest `server.inspect_body_bytes` (including `[[server.body_override]]` values), so a compressed body gets the same room as the same body sent plain. A body that inflates past it is flagged (`proto-009`). An explicit value wins. |
+| `max_decompress_ratio` | `100` | Largest decompression ratio accepted once the output passes 64 KiB (zip-bomb guard). zstd frames must also keep the RFC 9659 window limit (8 MiB) and at most 256 frames per body; otherwise `proto-008`. |
+| `exclusion` | `[]` | Per-path false-positive tuning, see `[[detect.exclusion]]`. |
+| `upload_block_extensions` | `["php", "php3", "php4", "php5", "php6", "php7", "php8", "phtml", "phar", "pht", "phps", "pgif", "shtml", "htaccess", "jsp", "jspx", "jspf", "jsw", "jsv", "asp", "aspx", "ashx", "asmx", "asa", "cer", "cdx", "cgi", "pl", "war"]` | Multipart file names with any of these extensions are blocked (`upload-001`); double extensions (`x.php.jpg`) and NUL / `;` / `::$DATA` / trailing-dot tricks are unwrapped. The default lists types a web server runs from an upload directory. `py`, `sh` and `jar` are not in it (ordinary attachments on developer, LMS and support portals); to block them again, repeat the list with them added, e.g. `upload_block_extensions = ["php", ..., "war", "py", "sh", "jar"]`. Web-shell content in an upload (`rce-*`) is checked whatever the extension. |
+| `upload_dirs` | `["/uploads/", "/upload/", "/files/", "/images/", "/static/", "/media/", "/wp-content/uploads/"]` | Directories that hold user files: requesting a server-side script there is blocked (`upload-002`). |
+
+## `[[detect.exclusion]]`
+
+Drops findings of some rules on some paths, instead of disabling a rule everywhere.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `paths` | `[]` | `*` globs on the normalized path. Matched **case-sensitively** (`/Admin` is not `/admin`): an exclusion switches checks off, so it must not widen to other spellings. If your backend routes case-insensitively, list each spelling you need. |
+| `rules` | `[]` | Rule ids, `*` globs allowed (`xss-*`). |
+| `locations` | `[]` | Optional: `body:content`, `query:q`, `header:x-note`, `cookie:theme`, `path`; a bare `body` means every body parameter. Empty = every location. |
+
+```toml
+[[detect.exclusion]]
+paths = ["/api/posts*"]
+rules = ["xss-*"]
+locations = ["body:content"]
+```
 
 ## `[bot]`
 

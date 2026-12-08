@@ -8,11 +8,14 @@ use super::rules::Rule;
 use aho_corasick::AhoCorasick;
 use std::sync::LazyLock;
 
-/// Default `detect.upload_block_extensions`.
+/// Default `detect.upload_block_extensions`: types a web server runs from wherever the upload
+/// lands (PHP, SSI, JSP, ASP/IIS handlers, CGI, Apache `.htaccess`, Tomcat `.war`). `py`, `sh` and
+/// `jar` are left out: they are ordinary attachments on developer, LMS and support portals and no
+/// web server executes them from an upload directory; add them back in the config where needed.
 pub const DEFAULT_BLOCK_EXTENSIONS: &[&str] = &[
     "php", "php3", "php4", "php5", "php6", "php7", "php8", "phtml", "phar", "pht", "phps", "pgif",
     "shtml", "htaccess", "jsp", "jspx", "jspf", "jsw", "jsv", "asp", "aspx", "ashx", "asmx", "asa",
-    "cer", "cdx", "cgi", "pl", "py", "sh", "war", "jar",
+    "cer", "cdx", "cgi", "pl", "war",
 ];
 
 /// Default `detect.upload_dirs`: places that hold user files and should never run code.
@@ -311,6 +314,38 @@ mod tests {
             ("README", vec![]),
         ] {
             assert_eq!(extensions(f), e, "{f:?}");
+        }
+    }
+
+    #[test]
+    fn default_block_list() {
+        let list: Vec<String> = DEFAULT_BLOCK_EXTENSIONS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let u = Uploads::new(&list, &[]);
+        for f in [
+            "shell.php",
+            "x.phtml",
+            "a.jsp",
+            "a.aspx",
+            "x.cgi",
+            "x.pl",
+            "app.war",
+            ".htaccess",
+        ] {
+            assert!(u.blocked_filename(f).is_some(), "{f}");
+        }
+        // Ordinary attachments on dev / LMS / support portals.
+        for f in ["homework.py", "install.sh", "plugin.jar", "notes.txt"] {
+            assert_eq!(u.blocked_filename(f), None, "{f}");
+        }
+        // Operators add them back by listing them.
+        let mut more = list.clone();
+        more.extend(["py", ".sh", "JAR"].map(String::from));
+        let u = Uploads::new(&more, &[]);
+        for f in ["homework.py", "install.sh", "plugin.jar"] {
+            assert!(u.blocked_filename(f).is_some(), "{f}");
         }
     }
 

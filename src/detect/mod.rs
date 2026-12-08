@@ -36,7 +36,9 @@ pub struct DetectConfig {
     pub paranoia: u8,
     /// Rule ids to switch off.
     pub disabled_rules: Vec<String>,
-    /// Path prefixes that front an LLM; prompt-injection checks run only there.
+    /// Path prefixes that front an LLM; prompt-injection checks run only there. Matched on the
+    /// normalized path ignoring ASCII case, so `/API/Chat` cannot dodge them on a backend that
+    /// routes case-insensitively.
     pub llm_paths: Vec<String>,
     /// Upper bound on findings returned per request.
     pub max_findings: usize,
@@ -49,12 +51,16 @@ pub struct DetectConfig {
     /// measured at 38-55 ms on one Xeon Silver 4316 core; typical requests take 5-50 µs. It is
     /// wall-clock, so keep 2x headroom for a loaded host.
     pub cpu_budget_ms: f64,
-    /// Largest decompressed body inspected (`Content-Encoding` gzip/deflate/br); keep it equal to
-    /// `server.inspect_body_bytes`. A body that inflates past it is flagged (`proto-009`).
-    pub max_decompressed_bytes: usize,
+    /// Largest decompressed body inspected (`Content-Encoding` gzip/deflate/br/zstd). Unset = the
+    /// largest `server.inspect_body_bytes` (including `[[server.body_override]]` values), so a
+    /// compressed body gets the same room as the same body sent plain. A body that inflates past
+    /// it is flagged (`proto-009`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_decompressed_bytes: Option<usize>,
     /// Largest decompression ratio accepted once the output passes 64 KiB (zip-bomb guard).
     pub max_decompress_ratio: u32,
-    /// Per-path false-positive tuning: `[[detect.exclusion]]` tables.
+    /// Per-path false-positive tuning: `[[detect.exclusion]]` tables. Paths match exactly
+    /// (case-sensitive): an exclusion switches checks off, so it must not widen to other spellings.
     pub exclusion: Vec<Exclusion>,
     /// Multipart file names with any of these extensions are blocked (`upload-001`); double
     /// extensions (`x.php.jpg`) and NUL / `;` / `::$DATA` / trailing-dot tricks are unwrapped.
@@ -73,7 +79,7 @@ pub enum Overflow {
 }
 
 /// Drop findings of `rules` (ids, `*` globs allowed) on requests whose normalized path matches one
-/// of `paths` (`*` globs). `locations` (optional) narrows it to parameters: `body:content`,
+/// of `paths` (`*` globs, case-sensitive: `/Admin` is not `/admin`). `locations` (optional) narrows it to parameters: `body:content`,
 /// `query:q`, `header:x-note`, `cookie:theme`, `path`; a bare `body` means every body parameter.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -93,7 +99,7 @@ impl Default for DetectConfig {
             max_findings: 32,
             overflow: Overflow::Block,
             cpu_budget_ms: 100.0,
-            max_decompressed_bytes: 512 * 1024,
+            max_decompressed_bytes: None,
             max_decompress_ratio: 100,
             exclusion: vec![],
             upload_block_extensions: upload::DEFAULT_BLOCK_EXTENSIONS
@@ -390,7 +396,7 @@ fn binaryish(s: &str) -> bool {
 const LONG_VALUE: usize = 8 * 1024;
 
 /// `*` / `?` glob over bytes (iterative, linear in practice: one backtrack point).
-fn glob(pat: &str, s: &str) -> bool {
+pub(crate) fn glob(pat: &str, s: &str) -> bool {
     let (p, s) = (pat.as_bytes(), s.as_bytes());
     let (mut pi, mut si) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
@@ -573,7 +579,7 @@ impl Engine {
                 .iter()
                 .filter(|p| !p.is_empty())
                 .map(|p| {
-                    let n = body::normalize_path(p);
+                    let n = body::normalize_path(p).to_ascii_lowercase();
                     // Keep a configured trailing slash out of the prefix test.
                     if n.len() > 1 {
                         n.trim_end_matches('/').to_string()
@@ -616,7 +622,10 @@ impl Engine {
             .then(|| Instant::now() + Duration::from_secs_f64(self.cfg.cpu_budget_ms / 1000.0));
         let path = body::normalize_path(req.path);
         let mut ctx = Ctx {
-            llm: self.llm_paths.iter().any(|p| path.starts_with(p.as_str())),
+            llm: self.llm_paths.iter().any(|p| {
+                path.len() >= p.len()
+                    && path.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
+            }),
             deadline,
             excl: self
                 .exclusions
@@ -649,7 +658,9 @@ impl Engine {
         }
         let decoded = body::decode(
             req,
-            self.cfg.max_decompressed_bytes,
+            self.cfg
+                .max_decompressed_bytes
+                .unwrap_or(crate::config::DEFAULT_INSPECT_BODY_BYTES),
             self.cfg.max_decompress_ratio,
         );
         if let Some((rule, evidence)) = &decoded.issue {

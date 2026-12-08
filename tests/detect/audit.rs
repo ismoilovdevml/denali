@@ -164,15 +164,23 @@ fn undecodable_or_bomb_is_flagged() {
         assert!(f.iter().any(|x| x.rule_id == "proto-008"), "{enc}: {f:?}");
         assert!(score(&f) >= 5, "{enc}");
     }
-    // 64 MiB of zeros: a few KB compressed, far above both caps.
+    // 64 MiB of zeros: a few KB compressed, far above both caps. The capped prefix is still
+    // inspected, so the debug-build time bound is calibrated for a 512 KiB cap (the default cap
+    // now follows inspect_body_bytes, 1 MiB).
     let bomb = gzip(&vec![0u8; 64 << 20]);
     assert!(bomb.len() < 128 * 1024);
     let r = Req::post("/api/login", "application/json", bomb).header("content-encoding", "gzip");
+    let capped = Engine::new(&DetectConfig {
+        max_decompressed_bytes: Some(512 * 1024),
+        ..no_budget()
+    });
     let t = Instant::now();
-    let f = inspect(&e, &r);
+    let f = inspect(&capped, &r);
     assert!(f.iter().any(|x| x.rule_id == "proto-009"), "{f:?}");
     assert!(score(&f) >= 5);
     assert!(t.elapsed().as_millis() < 500, "bomb took {:?}", t.elapsed());
+    let f = inspect(&e, &r);
+    assert!(f.iter().any(|x| x.rule_id == "proto-009"), "{f:?}");
     // Operators can switch the rules off by id.
     let off = Engine::new(&DetectConfig {
         disabled_rules: vec!["proto-008".into()],
@@ -739,9 +747,26 @@ fn upload(field: &str, filename: &str, ct: &str, content: &[u8]) -> Req {
     )
 }
 
+/// `py`, `sh` and `jar` left the default `upload_block_extensions` (2026-12-08 review: ordinary
+/// attachments on dev / LMS / support portals). Corpus names with them are checked against a
+/// config that lists them again, so every corpus line is still asserted.
+fn opt_in_extension(name: &str) -> bool {
+    [".py", ".sh", ".jar"].iter().any(|x| name.ends_with(x))
+}
+
+fn opt_in_engine() -> Engine {
+    let mut upload_block_extensions = DetectConfig::default().upload_block_extensions;
+    upload_block_extensions.extend(["py", "sh", "jar"].map(String::from));
+    Engine::new(&DetectConfig {
+        upload_block_extensions,
+        ..no_budget()
+    })
+}
+
 #[test]
 fn web_shell_uploads() {
     let e = engine(1);
+    let opt_in = opt_in_engine();
     let attacks = tsv("uploads/attack_files.txt");
     assert!(attacks.len() >= 15);
     let mut missed = Vec::new();
@@ -766,10 +791,16 @@ fn web_shell_uploads() {
             missed.push(format!("raw {name}: {:?}", ids(&f)));
         }
         // With the real name, the extension alone also blocks.
-        let f = inspect(
-            &e,
-            &upload("file", name, "application/octet-stream", content.as_bytes()),
-        );
+        let req = upload("file", name, "application/octet-stream", content.as_bytes());
+        let f = inspect(&e, &req);
+        if !has_cat(&f, Category::Rce) {
+            missed.push(format!("named {name}: {:?}", ids(&f)));
+        }
+        let f = if opt_in_extension(name) {
+            inspect(&opt_in, &req)
+        } else {
+            f
+        };
         if name.ends_with(".jpg") {
             continue;
         }
@@ -822,9 +853,11 @@ fn benign_uploads_stay_clean() {
 #[test]
 fn dangerous_upload_names() {
     let e = engine(1);
+    let opt_in = opt_in_engine();
     for name in load("uploads/attack_names.txt") {
+        let e = if opt_in_extension(&name) { &opt_in } else { &e };
         let f = inspect(
-            &e,
+            e,
             &upload("file", &name, "image/jpeg", b"\xff\xd8\xff\xe0 jpeg"),
         );
         assert!(
