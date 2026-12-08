@@ -25,6 +25,7 @@
 - [SIEM sinks](siem.md)
 - [Observability: logs, metrics, alerts](observability.md)
 - [SSO](sso.md)
+- [Troubleshooting: check and doctor](troubleshooting.md)
 
 # Reference
 

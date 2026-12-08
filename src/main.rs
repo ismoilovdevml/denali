@@ -24,10 +24,39 @@ enum Cmd {
         #[arg(short, long, default_value = "denali.toml")]
         config: PathBuf,
     },
-    /// Validate a config file and exit.
+    /// Check a config file and everything it references (static, no network; safe in CI).
+    /// Exit 0 = ok, 1 = warnings with --strict, 2 = errors.
     Check {
         #[arg(short, long, default_value = "denali.toml")]
         config: PathBuf,
+        /// Treat warnings as failures (exit 1).
+        #[arg(long)]
+        strict: bool,
+        /// Machine-readable output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Everything `check` does, plus read-only live checks on this host: ports, upstreams,
+    /// sign-in providers, audit sinks, audit chain tail, disk, systemd, clock, running instance.
+    Doctor {
+        #[arg(short, long, default_value = "denali.toml")]
+        config: PathBuf,
+        #[arg(long)]
+        strict: bool,
+        #[arg(long)]
+        json: bool,
+        /// Seconds per network step (DNS, connect, handshake, request).
+        #[arg(long, default_value_t = 3)]
+        timeout: u64,
+        /// Audit records to verify at the end of the log.
+        #[arg(long, default_value_t = 1000)]
+        tail: usize,
+        /// Send one test record to every audit sink.
+        #[arg(long)]
+        send_test_event: bool,
+        /// Compare with the latest GitHub release (the only call to the internet).
+        #[arg(long)]
+        check_update: bool,
     },
     /// Inspect one request offline and print the findings as JSON.
     Inspect {
@@ -59,17 +88,32 @@ async fn main() -> anyhow::Result<()> {
             denali::logging::init(&cfg.log)?;
             run(config, cfg).await
         }
-        Cmd::Check { config } => {
-            // Config::load validates every section, [auth] and [cluster] included.
-            let cfg = Config::load(&config)?;
-            denali::cluster::validate(&cfg)?;
-            cfg.auth.validate()?;
-            cfg.log.validate()?;
-            cfg.log
-                .format_with(std::env::var(denali::logging::FORMAT_ENV).ok().as_deref())?;
-            denali::rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
-            println!("ok: {}", config.display());
-            Ok(())
+        Cmd::Check {
+            config,
+            strict,
+            json,
+        } => {
+            let report = denali::doctor::check(&config);
+            std::process::exit(report.print("check", &config, json, strict));
+        }
+        Cmd::Doctor {
+            config,
+            strict,
+            json,
+            timeout,
+            tail,
+            send_test_event,
+            check_update,
+        } => {
+            let opts = denali::doctor::live::Options {
+                timeout: std::time::Duration::from_secs(timeout.clamp(1, 60)),
+                tail,
+                send_test_event,
+                check_update,
+                token: std::env::var("DENALI_TOKEN").ok().filter(|t| !t.is_empty()),
+            };
+            let report = denali::doctor::doctor(&config, &opts).await;
+            std::process::exit(report.print("doctor", &config, json, strict));
         }
         Cmd::Inspect {
             target,
@@ -91,6 +135,12 @@ async fn main() -> anyhow::Result<()> {
 
 async fn run(path: PathBuf, cfg: Config) -> anyhow::Result<()> {
     use tokio::net::TcpListener;
+    for w in denali::doctor::unknown_key_warnings(&path) {
+        tracing::warn!(
+            "{w} (denali check -c {} lists every finding)",
+            path.display()
+        );
+    }
     let state = AppState::new(cfg.clone(), Some(path))?;
     denali::cluster::start(&state).await?;
     let px = proxy::Proxy::new(state.clone())?;

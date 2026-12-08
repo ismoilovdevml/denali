@@ -2,8 +2,10 @@
 
 Denali reads one TOML file (`denali run -c FILE`, default `denali.toml`). Every key is optional
 except an upstream: set `server.upstream` or at least one `[[route]]`. Check a file with
-`denali check -c FILE`: it validates every section, including `[auth]` providers and `[cluster]`.
-`[auth]` and its providers reject unknown keys; the other sections ignore them.
+`denali check -c FILE`: it validates every section, including `[auth]` providers and `[cluster]`,
+checks every referenced file and reports unknown keys with a suggestion (see
+[Troubleshooting](troubleshooting.md)). `[auth]` and its providers reject unknown keys; the other
+sections ignore them (`denali run` logs a warning for each).
 
 The tables below list **every key of every section** with the default from the source code; the
 meaning column is the field's documentation in the source (`src/config.rs`, `src/rules.rs`,

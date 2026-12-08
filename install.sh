@@ -111,6 +111,11 @@ mkdir -p "$PREFIX"
 # Replace atomically so a running service never sees a half-written file.
 cp "$TMP/denali" "$BIN.new" && chmod 755 "$BIN.new" && mv -f "$BIN.new" "$BIN"
 if [ -n "$CURRENT" ] && [ "$CURRENT" != "v" ]; then say "upgraded $CURRENT -> $VERSION ($BIN)"; else say "installed $VERSION ($BIN)"; fi
+# Check the existing config with the new binary: report problems, never fail the upgrade.
+if [ -r "$CONF_DIR/denali.toml" ]; then
+  say "denali check $CONF_DIR/denali.toml:"
+  "$BIN" check -c "$CONF_DIR/denali.toml" 2>&1 | grep -E ' [!✗] |fix:|^summary:' || true
+fi
 
 if [ "$NO_SERVICE" = 1 ] || [ "$HAS_SYSTEMD" = 0 ] || [ "$IS_ROOT" = 0 ]; then
   [ "$IS_ROOT" = 0 ] && case ":$PATH:" in *":$PREFIX:"*) ;; *) say "add $PREFIX to your PATH" ;; esac
