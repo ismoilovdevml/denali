@@ -52,6 +52,9 @@ impl Default for PathLimit {
     }
 }
 
+/// Built-in limits on credential endpoints. Only `POST` counts: that is where credentials are
+/// submitted, while page loads, token-refresh `GET`s and CORS preflights from services calling an
+/// auth API many times a second are not brute force.
 fn default_path_limits() -> Vec<PathLimit> {
     [
         "/login*",
@@ -64,6 +67,7 @@ fn default_path_limits() -> Vec<PathLimit> {
     .into_iter()
     .map(|p| PathLimit {
         path: p.into(),
+        methods: vec!["POST".into()],
         ..Default::default()
     })
     .collect()
@@ -189,6 +193,9 @@ pub struct BotConfig {
     pub rate_rps: f64,
     pub rate_burst: f64,
     pub path_limits: Vec<PathLimit>,
+    /// CIDRs exempt from `path_limits` (the per-client `rate_rps` limit still applies): service
+    /// networks whose backends call login or token endpoints many times a second from one address.
+    pub path_limit_exempt_networks: Vec<String>,
     /// Ban after this many consecutive rate-limited requests (0 = never).
     pub rate_ban_after: u32,
     pub rate_ban_secs: u64,
@@ -306,6 +313,7 @@ impl Default for BotConfig {
             rate_rps: 50.0,
             rate_burst: 200.0,
             path_limits: default_path_limits(),
+            path_limit_exempt_networks: Vec::new(),
             rate_ban_after: 300,
             rate_ban_secs: 300,
             ai_default_action: Action::Log,
@@ -411,6 +419,7 @@ struct Compiled {
     allow_agents: Option<aho_corasick::AhoCorasick>,
     signer: Signer,
     trusted: Vec<ipnet::IpNet>,
+    path_exempt: Vec<ipnet::IpNet>,
     table: Limits,
     ja4: ja4db::Ja4Db,
     /// Normalized Signature-Agent URL -> action.
@@ -475,19 +484,22 @@ impl Compiled {
         } else {
             cfg.challenge_secret.as_bytes().to_vec()
         };
-        let trusted = cfg
-            .trusted_networks
-            .iter()
-            .filter_map(|n| {
-                let t = n.trim();
-                t.parse::<ipnet::IpNet>()
-                    .or_else(|_| t.parse::<IpAddr>().map(ipnet::IpNet::from))
-                    .map_err(|_| {
-                        tracing::warn!(network = t, "bot.trusted_networks: not a CIDR, ignored")
-                    })
-                    .ok()
-            })
-            .collect();
+        let nets = |list: &[String], key: &str| -> Vec<ipnet::IpNet> {
+            list.iter()
+                .filter_map(|n| {
+                    let t = n.trim();
+                    t.parse::<ipnet::IpNet>()
+                        .or_else(|_| t.parse::<IpAddr>().map(ipnet::IpNet::from))
+                        .map_err(|_| tracing::warn!(network = t, "bot.{key}: not a CIDR, ignored"))
+                        .ok()
+                })
+                .collect()
+        };
+        let trusted = nets(&cfg.trusted_networks, "trusted_networks");
+        let path_exempt = nets(
+            &cfg.path_limit_exempt_networks,
+            "path_limit_exempt_networks",
+        );
         // How long an idle client entry must be kept so dropping it loses no limit or window.
         let long = limits
             .iter()
@@ -533,6 +545,7 @@ impl Compiled {
             allow_agents,
             signer: Signer::new(&secret),
             trusted,
+            path_exempt,
             table,
             ja4: ja4db::Ja4Db::build(&cfg.ja4_db, &cfg.ja4_tools),
             agents,
@@ -599,6 +612,8 @@ struct Stats {
     wba_verified: AtomicU64,
     wba_unverified: AtomicU64,
     ai_hits: DashMap<String, AtomicU64>,
+    /// Requests refused (or, in monitor mode, that would have been) per `path_limits` glob.
+    path_limited: DashMap<String, AtomicU64>,
 }
 
 fn inc(c: &AtomicU64) {
@@ -722,9 +737,12 @@ impl BotGuard {
                 retry: u64,
                 ban: bool,
                 overflow: bool,
+                /// Index into `c.limits` when a path limit (not the global one) refused it.
+                path: Option<usize>,
             },
         }
         let key = client_key(req.client_ip, cfg.ipv6_prefix);
+        let path_exempt = c.path_exempt.iter().any(|n| n.contains(&req.client_ip));
         let gate = self.ips.access(key, now_ms, &c.table, |s, overflow| {
             if !overflow && s.scanner_flag {
                 s.scanner_flag = false;
@@ -739,7 +757,7 @@ impl BotGuard {
             } else {
                 (cfg.rate_rps, cfg.rate_burst)
             };
-            let mut limited: Option<(String, u64)> = None;
+            let mut limited: Option<(String, u64, Option<usize>)> = None;
             if !s.global.take(now_ms, rps, burst) {
                 limited = Some((
                     if overflow {
@@ -748,8 +766,9 @@ impl BotGuard {
                         format!("{rps} rps, burst {burst}")
                     },
                     s.global.retry_after_secs(rps),
+                    None,
                 ));
-            } else if cfg.rate_limit_enabled && !c.limits.is_empty() {
+            } else if cfg.rate_limit_enabled && !path_exempt && !c.limits.is_empty() {
                 if s.path_gen != c.generation {
                     s.path.clear();
                     s.path_gen = c.generation;
@@ -765,6 +784,7 @@ impl BotGuard {
                             limited = Some((
                                 format!("{}: {} rps, burst {}", l.label, l.rps, l.burst),
                                 s.path[i].retry_after_secs(l.rps),
+                                Some(i),
                             ));
                             break;
                         }
@@ -779,13 +799,14 @@ impl BotGuard {
                     Gate::Pass
                 }
                 // The shared state belongs to nobody: never count denials there or ban for them.
-                Some((label, retry)) if overflow => Gate::Limited {
+                Some((label, retry, path)) if overflow => Gate::Limited {
                     label,
                     retry,
                     ban: false,
                     overflow: true,
+                    path,
                 },
-                Some((label, retry)) => {
+                Some((label, retry, path)) => {
                     s.denied = s.denied.saturating_add(1);
                     let ban = cfg.rate_ban_after > 0 && s.denied >= cfg.rate_ban_after;
                     if ban {
@@ -796,6 +817,7 @@ impl BotGuard {
                         retry,
                         ban,
                         overflow: false,
+                        path,
                     }
                 }
             }
@@ -827,12 +849,16 @@ impl BotGuard {
                 retry,
                 ban,
                 overflow,
+                path,
             } => {
                 inc(if overflow {
                     &self.stats.overflow_limited
                 } else {
                     &self.stats.rate_limited
                 });
+                if let Some(l) = path.and_then(|i| c.limits.get(i)) {
+                    self.count_path_limited(&l.label);
+                }
                 v.findings.push(finding(
                     "bot-rate-limit",
                     Category::RateLimit,
@@ -1105,6 +1131,25 @@ impl BotGuard {
         )
     }
 
+    fn count_path_limited(&self, glob: &str) {
+        if let Some(n) = self.stats.path_limited.get(glob) {
+            inc(&n);
+            return;
+        }
+        // Bounded by the number of configured path limits (globs from the config only).
+        inc(&self.stats.path_limited.entry(glob.to_string()).or_default());
+    }
+
+    /// Requests refused (or that would have been, in monitor mode) per `path_limits` glob since
+    /// start.
+    pub fn path_limited(&self, glob: &str) -> u64 {
+        self.stats
+            .path_limited
+            .get(glob)
+            .map(|n| n.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
     fn count_ai(&self, name: &str) {
         if let Some(n) = self.stats.ai_hits.get(name) {
             inc(&n);
@@ -1330,6 +1375,7 @@ impl BotGuard {
             },
             "rate_limited": g(&s.rate_limited),
             "rate_limit_bans": g(&s.rate_limit_bans),
+            "path_limited": s.path_limited.iter().map(|e| (e.key().clone(), serde_json::json!(g(e.value())))).collect::<serde_json::Map<_, _>>(),
             "trap_hits": g(&s.trap_hits),
             "scanner_bans": g(&s.scanner_bans),
             "scanner_agents": g(&s.scanner_agents),

@@ -103,7 +103,9 @@ audit redactor replaces anything shaped like `dnl_<hex>_<secret>` in queries and
 
 ### Failed attempts
 
-Failed `Authorization: Bearer` attempts (API tokens and the break-glass token) count per client IP:
+Failed `Authorization: Bearer` attempts (API tokens and the break-glass token) count per client IP
+(behind a proxy in `admin.trusted_proxies`, by default `server.trusted_proxies`, the address from
+`X-Forwarded-For`; see [The admin console behind a proxy](reverse-proxies.md#the-admin-console-behind-a-proxy)):
 after `auth.max_failures_per_ip` (default 10) failures within `auth.lockout_secs` (default 300 s), every
 bearer request from that IP gets `429 Too Many Requests` with `Retry-After`, even with a valid token,
 until the window passes. Browser sessions are not affected.

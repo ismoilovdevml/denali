@@ -28,7 +28,13 @@ pub fn rss_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
+/// Shown on the TLS posture item when TLS ends at a trusted proxy in front of Denali.
+const TLS_UPSTREAM_NOTE: &str = "Not scored: TLS ends at a trusted proxy in front of Denali, which is a correct setup. JA4 TLS fingerprints need TLS on Denali itself, so they are not available.";
+
 /// Checklist of defences that are really switched on, weighted to a 0-100 score.
+///
+/// TLS terminated by a trusted proxy (seen as `X-Forwarded-Proto: https` from a
+/// `server.trusted_proxies` address) is reported as such and left out of the score.
 pub fn posture(st: &AppState) -> Value {
     let cfg = st.cfg.load();
     let b = &cfg.bot;
@@ -36,6 +42,9 @@ pub fn posture(st: &AppState) -> Value {
     let hmac = st.audit.audit_info()["alg"] == "hmac-sha256";
     let geo = st.geo.load().enabled();
     let mode_block = st.mode() == crate::core::Mode::Block;
+    let tls_upstream = cfg.tls.is_none()
+        && !cfg.server.trusted_proxies.is_empty()
+        && st.upstream_tls_seen_ms().is_some();
     let items: Vec<(&str, String, bool, u32, &str)> = vec![
         (
             "mode",
@@ -115,21 +124,38 @@ pub fn posture(st: &AppState) -> Value {
             5,
             "Add [geoip] country_db / asn_db to denali.toml.",
         ),
-        (
-            "tls",
-            "TLS on the listener".into(),
-            cfg.tls.is_some(),
-            5,
-            "Add [tls] or terminate TLS in a proxy in front of Denali.",
-        ),
+        if tls_upstream {
+            (
+                "tls",
+                "TLS terminated upstream (trusted proxy)".into(),
+                true,
+                0,
+                "",
+            )
+        } else {
+            (
+                "tls",
+                "TLS on the listener".into(),
+                cfg.tls.is_some(),
+                5,
+                "Add [tls], or terminate TLS in a proxy listed in server.trusted_proxies that sends X-Forwarded-Proto: https.",
+            )
+        },
     ];
     let total: u32 = items.iter().map(|i| i.3).sum();
     let got: u32 = items.iter().filter(|i| i.2).map(|i| i.3).sum();
     json!({
         "score": (got * 100 + total / 2) / total.max(1),
-        "items": items.iter().map(|(k, label, ok, w, hint)| json!({
-            "key": k, "label": label, "ok": ok, "weight": w, "hint": if *ok { "" } else { *hint },
-        })).collect::<Vec<_>>(),
+        "items": items.iter().map(|(k, label, ok, w, hint)| {
+            let mut v = json!({
+                "key": k, "label": label, "ok": ok, "weight": w, "hint": if *ok { "" } else { *hint },
+            });
+            if *k == "tls" && tls_upstream {
+                v["excluded"] = json!(true);
+                v["note"] = json!(TLS_UPSTREAM_NOTE);
+            }
+            v
+        }).collect::<Vec<_>>(),
     })
 }
 
@@ -150,6 +176,7 @@ pub fn system(st: &AppState) -> Value {
         "uptime_secs": st.started.elapsed().as_secs(),
         "rss_bytes": rss_bytes(),
         "tls": cfg.tls.is_some(),
+        "tls_upstream": cfg.tls.is_none() && !cfg.server.trusted_proxies.is_empty() && st.upstream_tls_seen_ms().is_some(),
         "geoip": geo.enabled(),
         "geoip_source": geo.source,
         "edge": edge,
@@ -530,7 +557,13 @@ pub fn rules(st: &AppState) -> Value {
         "rate_limits": {
             "enabled": b.enabled && b.rate_limit_enabled,
             "global": { "rps": b.rate_rps, "burst": b.rate_burst },
-            "paths": b.path_limits,
+            "paths": b.path_limits.iter().map(|l| {
+                let mut v = json!(l);
+                v["limited"] = json!(st.bot.path_limited(&l.path));
+                v
+            }).collect::<Vec<_>>(),
+            "path_exempt_networks": b.path_limit_exempt_networks,
+            "mode": st.mode(),
             "ban_after": b.rate_ban_after,
             "ban_secs": b.rate_ban_secs,
             "limited": st.bot.stats()["rate_limited"],

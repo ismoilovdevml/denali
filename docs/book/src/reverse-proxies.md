@@ -33,6 +33,27 @@ Denali itself sends `X-Forwarded-For` (appended), `X-Real-IP`, `X-Forwarded-Prot
 Check the result: the console's event list shows the client IP Denali used for each request. If every
 event shows the same private address, `trusted_proxies` is wrong.
 
+When TLS ends at the proxy, let it send `X-Forwarded-Proto: https`. Once such a request arrives from
+a trusted proxy, the console's protection posture shows "TLS terminated upstream" and leaves TLS
+out of the score. JA4 TLS fingerprints are not available in this setup: they need the TLS handshake
+on Denali itself.
+
+## The admin console behind a proxy
+
+The admin listener resolves the client the same way. By default it believes the proxies in
+`server.trusted_proxies`; set `admin.trusted_proxies` when the console is reached through a
+different proxy, or `admin.trusted_proxies = []` to use the socket address only. From a trusted
+proxy:
+
+- the address from `X-Forwarded-For` (right-most untrusted hop, then `X-Real-IP`) is what console
+  sessions, the admin audit trail (`auth.login`, `auth.login_failed`, every change) and the
+  failed-login lockout (`auth.max_failures_per_ip`) use, so one client's wrong tokens do not lock
+  everyone out;
+- `X-Forwarded-Proto: https` marks session cookies `Secure`.
+
+From any other peer both headers are ignored. Keep the list narrow: a peer inside it can choose the
+address the console records.
+
 ## nginx in front of Denali
 
 ```nginx

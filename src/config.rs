@@ -74,6 +74,18 @@ impl Config {
         }
         crate::rules::parse_nets(&self.server.trusted_proxies)
             .map_err(|e| anyhow::anyhow!("server.trusted_proxies: {e}"))?;
+        if let Some(l) = &self.admin.trusted_proxies {
+            crate::rules::parse_nets(l)
+                .map_err(|e| anyhow::anyhow!("admin.trusted_proxies: {e}"))?;
+        }
+        if self
+            .server
+            .api_path_prefixes
+            .iter()
+            .any(|p| !p.starts_with('/'))
+        {
+            anyhow::bail!("server.api_path_prefixes: every prefix must start with '/'");
+        }
         if let Some(t) = &self.tls {
             t.entries()?;
         }
@@ -267,6 +279,10 @@ pub struct ServerConfig {
     pub upstream_eject_after_5xx: u32,
     /// Set the Server header on WAF-generated pages to this value.
     pub server_header: String,
+    /// Path prefixes of JSON APIs. Block, challenge and rate-limit answers on these paths are JSON
+    /// (`{"error":"blocked_by_waf","reference":"<event id>"}`) instead of an HTML page, as they are
+    /// for any request whose `Accept` prefers JSON or whose body is JSON.
+    pub api_path_prefixes: Vec<String>,
     /// Time allowed for the whole request body; 0 = no limit. Slow-drip clients are cut off by
     /// `min_body_rate_bytes` long before this, so it only has to bound a legitimate slow upload.
     pub body_timeout_secs: u64,
@@ -311,6 +327,7 @@ impl Default for ServerConfig {
             upstream_eject_secs: 10,
             upstream_eject_after_5xx: 5,
             server_header: "denali".into(),
+            api_path_prefixes: vec!["/api/".into()],
             body_timeout_secs: 120,
             min_body_rate_bytes: 1024,
             min_body_rate_grace_secs: 5,

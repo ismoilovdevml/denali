@@ -276,9 +276,11 @@ export function render(root, ctx, params) {
     const cardL = (title, lines, foot) => h('section', { class: 'glass layer card-in' }, h('div', { class: 'row between' }, h('b', { class: 'mono ell', text: title }), h('span', { class: 'chip ' + (rl.enabled ? 'up' : 'flat'), text: rl.enabled ? 'on' : 'off' })),
       lines.map((l) => h('p', { class: 'small muted', text: l })), foot ? h('div', { class: 'foot' }, h('span', { class: 'muted', text: foot[0] }), h('span', { class: 'mono', text: foot[1] })) : null);
     mount(limits,
-      cardL('Every client', [`${rl.global.rps} requests/s sustained, bursts up to ${rl.global.burst}.`, rl.ban_after ? `Banned for ${fmtDur(rl.ban_secs)} after ${rl.ban_after} limited requests in a row.` : 'No automatic ban.'], ['Limited since start', `${fmtInt(rl.limited)} · ${fmtInt(rl.bans)} bans`]),
-      rl.paths.map((p) => cardL(p.path, [`${p.rps} requests/s, bursts up to ${p.burst}.`, p.methods.length ? `Counts ${p.methods.join(', ')} only.` : 'Counts every method.'])),
-      h('p', { class: 'small', style: { color: '#fff' }, text: 'Limits come from [bot] rate_rps, rate_burst and path_limits in denali.toml; switch them on or off in AI Bot Shield.' }));
+      cardL('Every client', [`${rl.global.rps} requests/s sustained, bursts up to ${rl.global.burst}.`, rl.ban_after ? `Banned for ${fmtDur(rl.ban_secs)} after ${rl.ban_after} limited requests in a row.` : 'No automatic ban.'], [rl.mode === 'monitor' ? 'Would have been limited' : 'Limited since start', `${fmtInt(rl.limited)} · ${fmtInt(rl.bans)} bans`]),
+      rl.paths.map((p) => cardL(p.path, [`${p.rps} requests/s, bursts up to ${p.burst}.`, p.methods.length ? `Counts ${p.methods.join(', ')} only.` : 'Counts every method.',
+        (rl.path_exempt_networks || []).length ? `Not applied to ${rl.path_exempt_networks.join(', ')}.` : null].filter(Boolean),
+        [rl.mode === 'monitor' ? 'Would have been limited' : 'Limited since start', fmtInt(p.limited || 0)])),
+      h('p', { class: 'small', style: { color: '#fff' }, text: 'Limits come from [bot] rate_rps, rate_burst, path_limits and path_limit_exempt_networks in denali.toml; switch them on or off in AI Bot Shield.' + (rl.mode === 'monitor' ? ' In monitor mode nothing is refused: the counts show what block mode would have limited.' : '') }));
   }
 
   // ---------------------------------------------------------------- bans

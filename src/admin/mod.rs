@@ -20,6 +20,8 @@ mod report;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
+mod tests_edge;
+#[cfg(test)]
 mod tests_tokens;
 #[cfg(test)]
 mod tests_wire;
@@ -68,6 +70,10 @@ pub struct AdminConfig {
     pub edge_lon: Option<f64>,
     /// Label for the edge marker, e.g. "fra-edge-01".
     pub edge_name: Option<String>,
+    /// Reverse proxies in front of the admin listener (CIDRs) whose `X-Forwarded-For`,
+    /// `X-Real-IP` and `X-Forwarded-Proto` are believed. Unset = the same list as
+    /// `server.trusted_proxies`; `[]` = believe no proxy (use the socket address).
+    pub trusted_proxies: Option<Vec<String>>,
 }
 
 impl Default for AdminConfig {
@@ -84,6 +90,7 @@ impl Default for AdminConfig {
             edge_lat: None,
             edge_lon: None,
             edge_name: None,
+            trusted_proxies: None,
         }
     }
 }
@@ -266,18 +273,41 @@ impl Admin {
         resp
     }
 
-    fn meta(req: &Request<Incoming>, peer: SocketAddr) -> auth::RequestMeta {
+    /// The caller's real address and whether it reached the console over HTTPS. A trusted proxy
+    /// (`admin.trusted_proxies`, by default `server.trusted_proxies`) is believed about both,
+    /// with the same right-most-untrusted-hop walk the proxy listener uses; anyone else gets its
+    /// socket address and no HTTPS claim. Sessions, the audit trail and the failed-login lockout
+    /// all key on this address.
+    fn client(&self, req: &Request<Incoming>, peer: SocketAddr) -> (SocketAddr, bool) {
+        let cfg = self.state.cfg.load();
+        let list = cfg
+            .admin
+            .trusted_proxies
+            .as_ref()
+            .unwrap_or(&cfg.server.trusted_proxies);
+        if list.is_empty() {
+            return (peer, false);
+        }
+        // Validated when the config was loaded.
+        let nets = crate::rules::parse_nets(list).unwrap_or_default();
+        if !nets.iter().any(|n| n.contains(&peer.ip())) {
+            return (peer, false);
+        }
+        let h = req.headers();
+        let ip = crate::proxy::client_ip(peer.ip(), true, &nets, h);
+        let secure = crate::proxy::forwarded_proto(h) == Some("https");
+        (SocketAddr::new(ip, peer.port()), secure)
+    }
+
+    fn meta(req: &Request<Incoming>, client: SocketAddr, secure: bool) -> auth::RequestMeta {
         auth::RequestMeta {
-            ip: peer.ip(),
+            ip: client.ip(),
             user_agent: req
                 .headers()
                 .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok())
                 .map(String::from),
-            secure: req
-                .headers()
-                .get("x-forwarded-proto")
-                .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"https")),
+            secure,
         }
     }
 
@@ -313,7 +343,9 @@ impl Admin {
                 "Host header must be a loopback name when no sign-in method is configured",
             );
         }
-        let meta = Self::meta(&req, peer);
+        // From here on `peer` is the real client (behind a trusted proxy: from X-Forwarded-For).
+        let (peer, secure) = self.client(&req, peer);
+        let meta = Self::meta(&req, peer, secure);
         match (&method, path) {
             (&Method::GET, "/auth/providers") => return self.providers_json(),
             (&Method::GET, p) if p.starts_with("/auth/oidc/") => {

@@ -40,6 +40,7 @@ Score model: each finding adds its score (a critical finding is 5); `waf.block_t
 | Your own API clients trip the bot heuristics | `bot.allow_agents = ["my-client/"]`, or `bot.exempt_paths` for paths that must never be challenged |
 | JSON/XHR endpoints get the challenge page | they are exempt by default under `/api/*`; add others to `bot.exempt_paths` |
 | Legitimate bursts hit the rate limit | raise `bot.rate_rps` / `rate_burst`, or add a `[[bot.path_limits]]` entry; see [CGNAT](cgnat.md) |
+| Backend services call login or token endpoints many times a second | list their networks in `bot.path_limit_exempt_networks`; see [Login and token endpoints](#login-and-token-endpoints) |
 | A health checker hits `404`s and gets banned as a scanner | allow its IP (`[[rule]] action = "allow"`), or raise `bot.scanner_min_errors` |
 
 An `allow` rule skips the bot checks and the detection engine for matching requests. Keep allow rules
@@ -69,6 +70,50 @@ stored in the console state file.
 When monitor mode shows no false positives for a full cycle, set `waf.mode = "block"` (file or
 console). Keep watching blocked events for the first days; a `block` that should not happen can be
 turned into an allow rule in the console.
+
+Rate limits run in monitor mode too; they only do not refuse anything. **Rules & policies → Rate
+limits** shows, per path limit, how many requests block mode would have limited. Check those counts
+before switching.
+
+## Login and token endpoints
+
+Denali limits credential endpoints out of the box: `/login*`, `/signin*`, `/api/auth*`,
+`/api/login*`, `/wp-login.php*` and `/xmlrpc.php*` get 0.2 requests/s per client with a burst of 10.
+Only `POST` counts (credential submission); page loads, `GET` token refreshes and CORS preflights
+do not. Defining `[[bot.path_limits]]` yourself replaces this list.
+
+Behind a WAF, application servers often call an auth API many times a second from one address
+(service login, token exchange). In block mode such a caller would be answered `429` and, after
+`rate_ban_after` refusals in a row, banned. Exempt those networks from the path limits:
+
+```toml
+[bot]
+path_limit_exempt_networks = ["10.20.0.0/16"]   # service subnet; the per-client rate_rps still applies
+```
+
+`bot.trusted_networks` is a different switch: it only prevents automatic bans. It deliberately does
+not lift the login limits, because it is also the place for CGNAT and office ranges, where
+credential stuffing must stay throttled.
+
+## What a blocked client sees
+
+| Client | Block (`403`) | Challenge (`403`) | Rate limit (`429`) |
+|---|---|---|---|
+| Browser or other client | HTML page with the reference | proof-of-work page | `too many requests` (plain text) |
+| API caller | `{"error":"blocked_by_waf","reference":"<event id>"}` | `{"error":"challenge_required","message":...,"reference":...}` | `{"error":"rate_limited","reference":...,"retry_after":N}` |
+
+A request counts as an API call when its path starts with one of `server.api_path_prefixes`
+(default `["/api/"]`), its body is JSON (`Content-Type: application/json` or `*/*+json`), or its
+`Accept` header ranks a JSON type at least as high as `text/html` (`Accept: application/json, */*`
+does, a browser navigation does not). Every answer carries the same status and the
+`x-denali-event` header; the reference is the event id to look up in the console. A refused
+non-browser request under attack mode gets `"reason":"browser_check_required"` and the explanation
+in `"message"`; an overloaded inspection pool answers `503` with `{"error":"waf_busy",...}`.
+
+```toml
+[server]
+api_path_prefixes = ["/api/", "/graphql", "/v1/"]
+```
 
 ## Paranoia levels
 

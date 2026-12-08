@@ -9,6 +9,7 @@ inspect_body_bytes = 1048576            # bytes of body the engine inspects; the
 uninspected_body = "block"              # parseable body (JSON, form, XML) larger than that: block | log | allow
                                         # (per path: [[server.body_override]] below)
 trusted_proxies = []                    # CIDRs whose X-Forwarded-For is trusted, e.g. ["10.0.0.0/8"]
+api_path_prefixes = ["/api/"]           # JSON block/challenge/429 answers here (and for Accept: application/json or JSON bodies)
 upstream_timeout_secs = 60              # time to the upstream's response headers
 # upstream = ["http://10.0.0.5:3000", "http://10.0.0.6:3000"]   # several targets: round-robin + health checks
 # health_path = "/healthz"              # active health check on every upstream target
@@ -96,6 +97,7 @@ scanner_ban_secs = 600
 rate_ban_secs = 300
 auto_ban = true                         # master switch for automatic bans
 trusted_networks = []                   # CIDRs never auto-banned (still rate limited), e.g. ["100.64.0.0/10"]
+path_limit_exempt_networks = []         # CIDRs exempt from [[bot.path_limits]], e.g. a service subnet calling /api/auth
 max_bans = 200000                       # oldest-expiring bans are dropped beyond this
 max_tracked_ips = 100000
 overflow = "shared"                     # table full of active clients: new ones share overflow_rps (fail closed) | "evict"
@@ -112,6 +114,8 @@ block_scanner_agents = true             # sqlmap, nikto, nuclei, ... user agents
 # Bytespider = "block"
 # ClaudeBot = "allow"
 
+# Built in (when no [[bot.path_limits]] is defined): POST to /login*, /signin*, /api/auth*, /api/login*,
+# /wp-login.php*, /xmlrpc.php* at 0.2 requests/s, burst 10. Defining any entry replaces that list.
 [[bot.path_limits]]                     # stricter limits for sensitive endpoints
 path = "/login*"
 rps = 0.2
@@ -164,6 +168,8 @@ listen = "127.0.0.1:9090"               # dashboard, API and /metrics
 token_file = "/etc/denali/admin.token"  # break-glass admin login (and Authorization: Bearer for scripts);
                                         # a non-loopback listen needs it or an [auth] provider
 metrics_public = false
+# trusted_proxies = []                  # proxies whose X-Forwarded-For/-Proto the console believes (client IP for
+                                        # sessions, audit, login lockout). Unset = server.trusted_proxies; [] = none
 # Changes made in the web console (bans, AI policy, rules, under-attack mode) are saved here and
 # layered over this file at startup and on reload. Default: denali-console.json next to the audit log.
 # state_file = "/var/lib/denali/denali-console.json"

@@ -47,7 +47,8 @@ ACME challenges itself.
 
 When nginx, Caddy, HAProxy, a cloud load balancer or an ingress controller terminates TLS, Denali
 listens on plain HTTP on a private address and the proxy sets `X-Forwarded-Proto`. Configure
-`server.trusted_proxies`, see [Behind other proxies](reverse-proxies.md).
+`server.trusted_proxies`, see [Behind other proxies](reverse-proxies.md). The protection posture
+then reports TLS as terminated upstream (not scored); JA4 fingerprints need TLS on Denali.
 
 ## TLS to the upstream
 

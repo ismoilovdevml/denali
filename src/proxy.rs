@@ -328,6 +328,10 @@ impl Proxy {
         let (mut parts, body) = req.into_parts();
         let peer_trusted = d.is_trusted(peer.ip());
         let client_ip = client_ip(peer.ip(), peer_trusted, &d.trusted, &parts.headers);
+        if peer_trusted && tls.is_none() && forwarded_proto(&parts.headers) == Some("https") {
+            // TLS ends at the proxy in front (protection posture reports it as such).
+            state.note_upstream_tls();
+        }
         let has_body = !body.is_end_stream();
         let parts_version = parts.version;
 
@@ -607,13 +611,38 @@ impl Proxy {
             as_org: geo.as_org.clone(),
         };
 
+        // API callers get JSON they can parse instead of an HTML page.
+        let api = matches!(action, Action::Block | Action::Challenge)
+            && wants_json(&parts.headers, &path, &cfg.server.api_path_prefixes);
         let mut resp = match action {
             Action::Block => match (v.block_status, v.message) {
-                (Some((429, retry)), _) => too_many(&ev.id, retry),
-                (Some((503, retry)), _) => busy(&ev.id, retry),
+                (Some((429, retry)), _) => too_many(&ev.id, retry, api),
+                (Some((503, retry)), _) => busy(&ev.id, retry, api),
+                (_, Some(m)) if api => json_error(
+                    StatusCode::FORBIDDEN,
+                    &ev.id,
+                    serde_json::json!({
+                        "error": "blocked_by_waf",
+                        "reason": "browser_check_required",
+                        "message": m,
+                        "reference": ev.id,
+                    }),
+                ),
                 (_, Some(m)) => crate::bot::no_js_response(&ev.id, m).map(full),
+                _ if api => blocked_json(&ev.id, &cfg.server.server_header),
                 _ => block_page(&ev.id, &cfg.server.server_header),
             },
+            // A JSON client cannot run the browser check: tell it what happened instead of
+            // sending an interstitial it cannot show (no token is issued).
+            Action::Challenge if api => json_error(
+                StatusCode::FORBIDDEN,
+                &ev.id,
+                serde_json::json!({
+                    "error": "challenge_required",
+                    "message": CHALLENGE_JSON_MESSAGE,
+                    "reference": ev.id,
+                }),
+            ),
             Action::Challenge => {
                 let view = ReqView {
                     client_ip,
@@ -752,7 +781,20 @@ impl Proxy {
             as_org: geo.as_org.clone(),
         };
         self.state.audit.record(ev);
-        let mut r = simple(status, msg);
+        let api = wants_json(
+            &parts.headers,
+            path,
+            &self.state.cfg.load().server.api_path_prefixes,
+        );
+        let mut r = if api {
+            json_error(
+                status,
+                &id,
+                serde_json::json!({ "error": rule.replace('-', "_"), "message": msg, "reference": id }),
+            )
+        } else {
+            simple(status, msg)
+        };
         set_close(&mut r, parts.version);
         if let Ok(v) = HeaderValue::from_str(&id) {
             r.headers_mut().insert("x-denali-event", v);
@@ -992,7 +1034,12 @@ fn parse_hop(hop: &str) -> Option<IpAddr> {
 
 /// Real client address: the socket peer, or — when the peer is a trusted proxy — the right-most
 /// untrusted hop across every X-Forwarded-For line (then X-Real-IP).
-fn client_ip(peer: IpAddr, peer_trusted: bool, trusted: &[IpNet], headers: &HeaderMap) -> IpAddr {
+pub(crate) fn client_ip(
+    peer: IpAddr,
+    peer_trusted: bool,
+    trusted: &[IpNet],
+    headers: &HeaderMap,
+) -> IpAddr {
     if !peer_trusted {
         return peer;
     }
@@ -1043,7 +1090,7 @@ fn joined(h: &HeaderMap, name: &str) -> String {
 
 /// Left-most `X-Forwarded-Proto` value across every header line, if it is `http` or `https`:
 /// the scheme the client used at the first proxy.
-fn forwarded_proto(h: &HeaderMap) -> Option<&'static str> {
+pub(crate) fn forwarded_proto(h: &HeaderMap) -> Option<&'static str> {
     let first = h
         .get_all("x-forwarded-proto")
         .iter()
@@ -1276,7 +1323,106 @@ fn harden(h: &mut HeaderMap) {
     }
 }
 
-fn too_many(event_id: &str, retry_after: Option<u64>) -> Response<RespBody> {
+/// Shown to a JSON client whose request needs the browser check.
+pub const CHALLENGE_JSON_MESSAGE: &str = "This request needs a short browser check. Open the site in a web browser, then retry; automated clients should use an exempt path or an allow-listed network.";
+
+/// `application/json` or `<anything>/<anything>+json` (parameters ignored).
+fn is_json_type(t: &str) -> bool {
+    let main = t
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    main == "application/json" || (main.contains('/') && main.ends_with("+json"))
+}
+
+/// `Accept` ranks a JSON type at least as high as HTML (q-values honoured; `*/*` counts for
+/// neither). `Accept: application/json, text/plain, */*` (axios, fetch wrappers) prefers JSON; a
+/// browser navigation (`text/html,...,*/*;q=0.8`) does not.
+fn accept_prefers_json(h: &HeaderMap) -> bool {
+    let (mut json_q, mut html_q) = (0f32, 0f32);
+    for item in h
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+    {
+        let mut it = item.split(';');
+        let t = it.next().unwrap_or("").trim();
+        let q = it
+            .filter_map(|p| {
+                let (k, v) = p.split_once('=')?;
+                k.trim()
+                    .eq_ignore_ascii_case("q")
+                    .then(|| v.trim().parse::<f32>().ok())?
+            })
+            .next()
+            .unwrap_or(1.0);
+        if is_json_type(t) {
+            json_q = json_q.max(q);
+        } else if t.eq_ignore_ascii_case("text/html")
+            || t.eq_ignore_ascii_case("application/xhtml+xml")
+        {
+            html_q = html_q.max(q);
+        }
+    }
+    json_q > 0.0 && json_q >= html_q
+}
+
+/// The caller is an API client that cannot show an HTML page: the path starts with one of
+/// `server.api_path_prefixes`, the request body is JSON, or `Accept` prefers JSON.
+pub(crate) fn wants_json(h: &HeaderMap, path: &str, api_prefixes: &[String]) -> bool {
+    api_prefixes
+        .iter()
+        .any(|p| !p.is_empty() && path.starts_with(p.as_str()))
+        || is_json_type(content_type(h))
+        || accept_prefers_json(h)
+}
+
+/// A JSON error answer with the event reference (`x-denali-event`), never cached.
+fn json_error(status: StatusCode, event_id: &str, body: serde_json::Value) -> Response<RespBody> {
+    let mut b = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Ok(v) = HeaderValue::from_str(event_id) {
+        b = b.header("x-denali-event", v);
+    }
+    b.body(full(Bytes::from(body.to_string()))).unwrap()
+}
+
+/// The JSON counterpart of [`block_page`].
+fn blocked_json(event_id: &str, server: &str) -> Response<RespBody> {
+    let mut r = json_error(
+        StatusCode::FORBIDDEN,
+        event_id,
+        serde_json::json!({ "error": "blocked_by_waf", "reference": event_id }),
+    );
+    if let Ok(v) = HeaderValue::from_str(server) {
+        r.headers_mut().insert(header::SERVER, v);
+    }
+    r
+}
+
+fn with_retry_after(mut r: Response<RespBody>, secs: u64) -> Response<RespBody> {
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from(secs.max(1)));
+    r
+}
+
+fn too_many(event_id: &str, retry_after: Option<u64>, api: bool) -> Response<RespBody> {
+    if api {
+        let mut body = serde_json::json!({ "error": "rate_limited", "reference": event_id });
+        if let Some(s) = retry_after {
+            body["retry_after"] = serde_json::json!(s.max(1));
+        }
+        let r = json_error(StatusCode::TOO_MANY_REQUESTS, event_id, body);
+        return match retry_after {
+            Some(s) => with_retry_after(r, s),
+            None => r,
+        };
+    }
     let mut b = Response::builder()
         .status(StatusCode::TOO_MANY_REQUESTS)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
@@ -1289,15 +1435,23 @@ fn too_many(event_id: &str, retry_after: Option<u64>) -> Response<RespBody> {
         .unwrap()
 }
 
-fn busy(event_id: &str, retry_after: Option<u64>) -> Response<RespBody> {
+fn busy(event_id: &str, retry_after: Option<u64>, api: bool) -> Response<RespBody> {
+    let secs = retry_after.unwrap_or(1).max(1);
+    if api {
+        return with_retry_after(
+            json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                event_id,
+                serde_json::json!({ "error": "waf_busy", "retry_after": secs, "reference": event_id }),
+            ),
+            secs,
+        );
+    }
     Response::builder()
         .status(StatusCode::SERVICE_UNAVAILABLE)
         .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(
-            header::RETRY_AFTER,
-            retry_after.unwrap_or(1).max(1).to_string(),
-        )
+        .header(header::RETRY_AFTER, secs.to_string())
         .header("x-denali-event", event_id)
         .body(full(Bytes::from_static(
             b"busy: the request could not be inspected, retry shortly",
@@ -1619,5 +1773,77 @@ mod tests {
             xfp(&[("x-forwarded-proto", "http")], &fwd(false, true)),
             "https"
         );
+    }
+
+    #[test]
+    fn api_callers_are_recognised() {
+        let api = vec!["/api/".to_string(), "/graphql".to_string()];
+        let w = |pairs: &[(&str, &str)], path: &str| wants_json(&hm(pairs), path, &api);
+        // Browser navigation: HTML.
+        let nav = [(
+            "accept",
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        )];
+        assert!(!w(&nav, "/search"));
+        assert!(!w(&[], "/search"));
+        assert!(!w(&[("accept", "*/*")], "/search"));
+        // Accept that prefers JSON (fetch wrappers, axios, mobile SDKs).
+        assert!(w(&[("accept", "application/json")], "/x"));
+        assert!(w(&[("accept", "application/json, text/plain, */*")], "/x"));
+        assert!(w(&[("accept", "application/problem+json")], "/x"));
+        assert!(w(&[("accept", "text/html;q=0.5, application/json")], "/x"));
+        assert!(!w(&[("accept", "text/html, application/json;q=0.9")], "/x"));
+        assert!(!w(&[("accept", "application/json;q=0")], "/x"));
+        // Tie: JSON wins (an XHR asking for either).
+        assert!(w(&[("accept", "text/html, application/json")], "/x"));
+        // A JSON body.
+        assert!(w(
+            &[("content-type", "application/json; charset=utf-8")],
+            "/x"
+        ));
+        assert!(w(&[("content-type", "application/vnd.api+json")], "/x"));
+        assert!(!w(
+            &[("content-type", "application/x-www-form-urlencoded")],
+            "/x"
+        ));
+        // Configured path prefixes, whatever the headers say.
+        assert!(w(&nav, "/api/orders"));
+        assert!(w(&nav, "/graphql"));
+        assert!(!w(&nav, "/apiary"));
+        assert!(!wants_json(&hm(&nav), "/api/orders", &[]));
+    }
+
+    #[tokio::test]
+    async fn json_answers_keep_status_reference_and_retry_after() {
+        async fn body(r: Response<RespBody>) -> serde_json::Value {
+            let b = r.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice(&b).unwrap()
+        }
+        let r = blocked_json("ev1", "denali");
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "application/json");
+        assert_eq!(r.headers()["x-denali-event"], "ev1");
+        assert_eq!(r.headers()[header::SERVER], "denali");
+        assert_eq!(
+            body(r).await,
+            serde_json::json!({ "error": "blocked_by_waf", "reference": "ev1" })
+        );
+        let r = too_many("ev2", Some(7), true);
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "7");
+        assert_eq!(r.headers()["x-denali-event"], "ev2");
+        let v = body(r).await;
+        assert_eq!(v["error"], "rate_limited");
+        assert_eq!(v["reference"], "ev2");
+        assert_eq!(v["retry_after"], 7);
+        let r = too_many("ev2", Some(7), false);
+        assert_eq!(
+            r.headers()[header::CONTENT_TYPE],
+            "text/plain; charset=utf-8"
+        );
+        let r = busy("ev3", None, true);
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(body(r).await["error"], "waf_busy");
     }
 }

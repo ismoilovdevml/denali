@@ -34,6 +34,9 @@ pub struct AppState {
     pub auth: Arc<crate::auth::AuthService>,
     /// The cluster this state replicates through (set by `cluster::start`; None when off).
     pub cluster: std::sync::OnceLock<Arc<crate::cluster::Cluster>>,
+    /// Last time (ms) a trusted proxy forwarded a request with `X-Forwarded-Proto: https` to a
+    /// plain listener (0 = never since start): TLS is terminated in front of Denali.
+    upstream_tls_ms: AtomicU64,
 }
 
 impl AppState {
@@ -86,6 +89,7 @@ impl AppState {
             overrides_path,
             auth,
             cluster: std::sync::OnceLock::new(),
+            upstream_tls_ms: AtomicU64::new(0),
         }))
     }
 
@@ -98,6 +102,20 @@ impl AppState {
 
     pub fn set_mode(&self, m: Mode) {
         self.mode.store(m as u8, Ordering::Relaxed);
+    }
+
+    /// A trusted proxy sent `X-Forwarded-Proto: https` over a plain connection. Stored at most
+    /// once a second, so the hot path stays a shared read.
+    pub fn note_upstream_tls(&self) {
+        let now = now_ms();
+        if now.saturating_sub(self.upstream_tls_ms.load(Ordering::Relaxed)) >= 1000 {
+            self.upstream_tls_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// When a trusted proxy last reported HTTPS (see [`Self::note_upstream_tls`]); None = never.
+    pub fn upstream_tls_seen_ms(&self) -> Option<u64> {
+        Some(self.upstream_tls_ms.load(Ordering::Relaxed)).filter(|t| *t > 0)
     }
 
     /// The cluster this node belongs to (None when `[cluster]` is off).

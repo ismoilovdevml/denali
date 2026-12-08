@@ -50,6 +50,7 @@ the console state file and layered over this file at start-up and on every reloa
 | `upstream_eject_secs` | `10` | Passive health: how long a failing target stays out of rotation. |
 | `upstream_eject_after_5xx` | `5` | Consecutive 5xx responses that eject a target; 0 = only connect errors eject. |
 | `server_header` | `"denali"` | Set the Server header on WAF-generated pages to this value. |
+| `api_path_prefixes` | `["/api/"]` | Path prefixes of JSON APIs. Block, challenge and rate-limit answers on these paths are JSON (`{"error":"blocked_by_waf","reference":"<event id>"}`) instead of an HTML page, as they are for any request whose `Accept` prefers JSON or whose body is JSON. See [What a blocked client sees](tuning.md#what-a-blocked-client-sees). |
 | `body_timeout_secs` | `120` | Time allowed for the whole request body; 0 = no limit. Slow-drip (slowloris) clients are cut off by `min_body_rate_bytes` long before this, so it only has to bound a legitimate slow upload: 120 s carries 16 MiB (the default `max_body_bytes`) at about 1.1 Mbit/s. Raise it with `max_body_bytes` for big uploads over mobile links. |
 | `min_body_rate_bytes` | `1024` | Minimum average body upload rate (bytes/s) once the grace period has passed; 0 = off. |
 | `min_body_rate_grace_secs` | `5` | Seconds before `min_body_rate_bytes` is enforced. |
@@ -198,6 +199,7 @@ locations = ["body:content"]
 | `rate_rps` | `50.0` | sustained requests per second per client |
 | `rate_burst` | `200.0` | bucket size |
 | `path_limits` | see `[[bot.path_limits]]` | stricter limits per path, `[[bot.path_limits]]` |
+| `path_limit_exempt_networks` | `[]` | CIDRs exempt from `path_limits` (the per-client `rate_rps` limit still applies): service networks whose backends call login or token endpoints many times a second from one address. |
 | `rate_ban_after` | `300` | Ban after this many consecutive rate-limited requests (0 = never). |
 | `rate_ban_secs` | `300` | length of that ban |
 | `ai_default_action` | `"log"` | `allow`, `log`, `challenge` or `block` for known AI crawlers |
@@ -249,6 +251,10 @@ locations = ["body:content"]
 | `rps` | `0.2` | Sustained requests per second per client on this path. |
 | `burst` | `10.0` | Burst size per client on this path. |
 | `methods` | `[]` | Only these methods count (empty = all). |
+
+Built-in list (used when the file defines no `[[bot.path_limits]]`): `/login*`, `/signin*`,
+`/api/auth*`, `/api/login*`, `/wp-login.php*` and `/xmlrpc.php*`, each 0.2 requests/s, burst 10,
+`methods = ["POST"]`. See [Login and token endpoints](tuning.md#login-and-token-endpoints).
 
 ## `[audit]`
 
@@ -322,6 +328,7 @@ locations = ["body:content"]
 | `edge_lat` | unset | Location of this edge, for the arcs on the attack map (decimal degrees). |
 | `edge_lon` | unset | Longitude of this edge (with `edge_lat`). |
 | `edge_name` | unset | Label for the edge marker, e.g. "fra-edge-01". |
+| `trusted_proxies` | unset | Reverse proxies in front of the admin listener (CIDRs) whose `X-Forwarded-For`, `X-Real-IP` and `X-Forwarded-Proto` are believed. Unset = the same list as `server.trusted_proxies`; `[]` = believe no proxy (use the socket address). |
 
 ## `[auth]`
 

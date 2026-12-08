@@ -192,11 +192,13 @@ export function render(root, ctx) {
     const sys = st.system || {};
     const p = sys.posture || { score: 0, items: [] };
     const items = [...p.items].sort((a, b) => Number(a.ok) - Number(b.ok));
-    const check = (it) => h('div', { class: 'check', title: it.hint || '' },
+    const check = (it) => h('div', { class: 'check', title: it.hint || it.note || '' },
       s('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', class: it.ok ? 'ok' : 'no' },
         s('path', { d: it.ok ? 'M5 12l5 5 9-10' : 'M6 6l12 12M18 6L6 18' })),
-      h('span', null, h('span', { class: 'sr-only', text: it.ok ? 'On: ' : 'Off: ' }), it.label, !it.ok && it.hint ? h('small', { text: it.hint }) : null));
-    const shown = items.slice(0, 6);
+      h('span', null, h('span', { class: 'sr-only', text: it.ok ? 'On: ' : 'Off: ' }), it.label,
+        !it.ok && it.hint ? h('small', { text: it.hint }) : it.note ? h('small', { text: it.note }) : null));
+    // Off items first, then notes worth reading (e.g. TLS terminated upstream), then the rest.
+    const shown = items.filter((it) => !it.ok || it.note).concat(items.filter((it) => it.ok && !it.note)).slice(0, 6);
     mount(parts.posture,
       h('div', { class: 'row top gap16 wrap' }, ring(p.score), h('div', { class: 'col grow' }, shown.map(check),
         items.length > shown.length ? h('span', { class: 'small muted', text: `+ ${items.length - shown.length} more switched on` }) : null)),

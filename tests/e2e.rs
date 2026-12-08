@@ -1169,7 +1169,8 @@ async fn under_attack_non_browser_gets_the_explanation_page() {
         "[bot]\nchallenge_all = true\nchallenge_enabled = true\nheuristics_enabled = false\n",
     )
     .await;
-    let req = "GET /data HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+    // A client with no JSON preference (API callers get JSON, see tests/edge.rs).
+    let req = "GET /data HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nConnection: close\r\n\r\n";
     let (st, body) = send(addr, req).await;
     assert_eq!(st, 403, "{body}");
     assert!(body.contains(denali::bot::NO_JS_MESSAGE), "{body}");
