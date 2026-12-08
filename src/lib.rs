@@ -8,6 +8,7 @@ pub mod cluster;
 pub mod config;
 pub mod core;
 pub mod detect;
+pub mod doctor;
 pub mod geo;
 pub mod net;
 pub mod persist;

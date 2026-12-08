@@ -65,7 +65,8 @@ helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.2.0   
    mode = "monitor"   # switch to "block" once the dashboard looks clean
    ```
 
-2. Apply the change with `systemctl reload denali`.
+2. Check it with `sudo denali doctor -c /etc/denali/denali.toml` (or `denali check` in CI), then apply it with
+   `systemctl reload denali`.
 3. Open the dashboard with `ssh -L 9090:127.0.0.1:9090 your-server` and go to <http://127.0.0.1:9090>. The token is
    in `/etc/denali/admin.token`.
 

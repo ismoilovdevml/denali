@@ -40,7 +40,10 @@ As a non-root user, or without systemd, the installer only places the binary.
 
 Run the installer again (optionally with `--version`). It replaces the binary, keeps the config,
 keys, audit log and console state, and restarts an enabled service. Running it with the version that
-is already installed does nothing.
+is already installed does nothing. After an upgrade the installer runs `denali check` on the existing
+config and prints the result (a failing check does not stop the upgrade). Run
+`sudo denali doctor -c /etc/denali/denali.toml` afterwards to confirm the running instance is the new
+version and everything it talks to is reachable.
 
 Before upgrading across minor versions, read `docs/releases/<version>.md`. To roll back, run the
 installer with the previous `--version`.
@@ -98,7 +101,8 @@ cargo install --locked --git https://github.com/ismoilovdevml/denali --tag v0.1.
 | Command | Purpose |
 |---|---|
 | `denali run -c FILE` | run the proxy, admin API and console |
-| `denali check -c FILE` | parse the config and compile the rules, exit non-zero on error |
+| `denali check -c FILE [--strict] [--json]` | check the config, every file it references and risky settings; no network (see [Troubleshooting](troubleshooting.md)) |
+| `denali doctor -c FILE [--strict] [--json]` | `check` plus read-only live checks: ports, upstreams, IdPs, sinks, audit chain tail, disk, systemd, clock, running instance |
 | `denali inspect TARGET [-X M] [-H 'K: V'] [-d BODY] [-c FILE]` | score one request offline |
 | `denali verify-audit PATH` | verify the audit hash chain (see [Audit log verification](audit.md)) |
 

@@ -26,7 +26,8 @@ upstream = "http://127.0.0.1:3000"
 mode = "monitor"
 ```
 
-Check the file, then reload:
+Check the file (`denali doctor` also probes the upstream, ports and the running service; see
+[Troubleshooting](troubleshooting.md)), then reload:
 
 ```sh
 denali check -c /etc/denali/denali.toml

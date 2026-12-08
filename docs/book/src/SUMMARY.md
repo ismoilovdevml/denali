@@ -24,6 +24,7 @@
 - [Audit log verification](audit.md)
 - [SIEM sinks](siem.md)
 - [SSO](sso.md)
+- [Troubleshooting: check and doctor](troubleshooting.md)
 
 # Reference
 
