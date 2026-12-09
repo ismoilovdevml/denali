@@ -129,7 +129,7 @@ in the table need `admin`.
 
 | Endpoint | viewer | operator | admin |
 |---|:-:|:-:|:-:|
-| `GET /api/stats`, `/api/events`, `/api/events/stream`, `/api/events/{id}`, `/api/bans`, `/api/geo`, `/api/system`, `/api/bot`, `/api/rules`, `/api/cluster`, `/api/overrides`, `/api/mode`, `/metrics` | yes | yes | yes |
+| `GET /api/stats`, `/api/hosts`, `/api/events`, `/api/events/stream`, `/api/events/{id}`, `/api/bans`, `/api/geo`, `/api/system`, `/api/bot`, `/api/rules`, `/api/cluster`, `/api/overrides`, `/api/mode`, `/metrics` | yes | yes | yes |
 | `GET /api/audit`, `/api/sinks` | yes | yes | yes |
 | `GET/POST /api/tokens`, `DELETE /api/tokens/{id}` (own tokens; admins all) | yes | yes | yes |
 | `POST /api/bans`, `DELETE /api/bans/{ip}` | | yes | yes |
@@ -172,6 +172,36 @@ Setting the global mode to the value `denali.toml` has removes the console value
 it, so a later edit of the file applies. A per-host value is kept as set (it is an explicit choice for
 that host). `POST /api/rules/dry-run` also returns `outcome_changes` (forwarded requests the rule
 would block or challenge) and `would_let_through` (flagged requests an allow rule would pass).
+
+
+## Filtering by host
+
+Statistics are also kept per host (Host header, port and case ignored; `audit.host_capacity`, default
+128 hosts, further hosts in one `(other)` aggregate). Every read endpoint takes the same `host`
+parameter the console's host filter uses:
+
+| Endpoint | With `host=app.example.com` |
+|---|---|
+| `GET /api/stats` | Totals, categories, status classes, series, top lists, latency and `routes` of that host. `host_summary` (the Top hosts table), AI-crawler counts and `low_signal_allowed` (null) stay global; `host_known` is false for a host without traffic. |
+| `GET /api/events`, `/api/events/stream` | Only events whose Host matches. `host=*.example.com` matches every subdomain. |
+| `GET /api/export`, `/api/report` | The same filter for the exported events; the report's figures and title are the host's. |
+| `GET /api/hosts` | (no parameter) every tracked host with requests, findings, block, challenge, log, monitored (would block), `since_ms`, `last_ms`, plus `capacity`, `capped` and the `(other)` row. |
+
+`ip=` on the event endpoints takes one IP, a CIDR (`10.0.3.0/24`), a prefix ending in `*`, or several
+of these separated by commas.
+
+`GET /api/stats` also returns `routes`: the flagged requests (not allowed, or would-block) grouped by
+host and route template, where id-like path segments (numbers, UUIDs, long hex, dates, random tokens)
+become `{id}`: `/api/v1/items/796` and `/api/v1/items/877` are both `/api/v1/items/{id}`. Each row
+has `host`, `template`, `count`, `distinct_paths` and up to five raw `paths`. Words, versions and short
+codes (`v2`, `2fa`, `me`) are kept.
+
+```sh
+curl -sS -H "Authorization: Bearer $DENALI_TOKEN" \
+  'https://waf-admin.example.com/api/stats?host=app.example.com' | jq '.totals, .routes[0]'
+curl -sS -H "Authorization: Bearer $DENALI_TOKEN" \
+  'https://waf-admin.example.com/api/export?format=csv&host=app.example.com&action=monitored' > app.csv
+```
 
 ## Security notes
 

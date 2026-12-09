@@ -1,17 +1,19 @@
 // Threat map: hostile traffic by country / network, 24 h replay, block-country and challenge-ASN rules.
 import { h, s, mount, icon, api, toast, confirmBox, fmtInt, fmtNum, fmtPct, fmtHm, countryName, radioGroup, GROUPS } from '../lib.js';
 import { centroid, proj, arcPath } from '../geo.js';
+import { netName, netIpFilter } from '../scopes.js';
 
 const GROUP_COLOR = { exploit: 'var(--c-exploit)', ai: 'var(--c-ai)', automation: 'var(--c-auto)', scanner: 'var(--c-scanner)', other: 'var(--c-other)' };
 
 export function render(root, ctx, params) {
-  ctx.setHeader('Global threat map', 'Where hostile requests come from, by country and network. Needs GeoIP.');
+  ctx.setHeader('Global threat map', 'Where hostile requests come from: by country and network with GeoIP, by internal network (RFC 1918, CGNAT, ULA, named networks) without.');
   let geo = null, sys = null;
   let filter = 'all';
   let selected = params.cc || null;
   let pos = 48; // 48 = whole 24 h, 0..47 = one 30-minute bucket
   let playing = null;
   let zoom = 1;
+  let selNet = null; // key of the selected internal network (instead of a country)
 
   const stats = h('div', { class: 'dark-stats glass-dark' });
   const chipBar = radioGroup([['all', 'All'], ...GROUPS], 'all', (v) => { filter = v; draw(); }, { cls: 'seg glass-dark', label: 'Attack type' });
@@ -20,12 +22,13 @@ export function render(root, ctx, params) {
   const list = h('div', { class: 'col gap4' });
   const detail = h('div', { class: 'col gap12' });
   const listSub = h('p', { class: 'card-sub' });
+  const listTitle = h('h2', { text: 'Source countries' });
   mount(root,
     stats,
     h('div', { class: 'toolbar' }, chipBar, h('span', { class: 'small', style: { color: '#fff' }, text: 'Filters dim the countries without that kind of attack.' })),
     h('div', { class: 'grid g-2-1' },
       h('section', { class: 'glass card card-in wide' }, mapBox, replay),
-      h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Source countries' }), listSub), list)),
+      h('section', { class: 'glass card card-in' }, h('div', null, listTitle, listSub), list)),
     h('section', { class: 'glass card card-in' }, detail));
 
   // ---------------------------------------------------------------- data shaping
@@ -45,14 +48,87 @@ export function render(root, ctx, params) {
   const totalOf = (arr) => (filter === 'all' ? arr.reduce((a, b) => a + b, 0) : arr[gIdx(filter)]);
   const dominant = (arr) => GROUPS[arr.indexOf(Math.max(...arr))][0];
 
+  // ---------------------------------------------------------------- internal networks
+  const internalNets = () => ((geo && geo.internal && geo.internal.networks) || []).filter((n) => n.requests > 0);
+  const netCount = (n) => (filter === 'all' ? n.flagged : (n.groups[filter] || 0));
+  const netDominant = (n) => { const e = Object.entries(n.groups).sort((a, b) => b[1] - a[1]); return e.length && e[0][1] > 0 ? e[0][0] : 'other'; };
+  function netButton(n, max) {
+    const b = h('button', { class: 'country-btn', type: 'button', 'aria-pressed': String(n.key === selNet), title: n.cidrs ? n.cidrs.join(', ') : n.key },
+      h('span', { class: 'mono cc', text: n.kind === 'named' ? 'NET' : n.kind === 'other' ? '…' : 'LAN' }),
+      h('span', { class: 'col gap4' }, h('span', { class: 'ell mono', text: netName(n) }), h('span', { class: 'track thin' }, h('span', { class: 'fill', style: { display: 'block', width: (netCount(n) / max * 100).toFixed(1) + '%' } }))),
+      h('span', { class: 'mono small', text: fmtNum(netCount(n)) }));
+    b.addEventListener('click', () => { selNet = n.key; selected = null; draw(); });
+    return b;
+  }
+  function drawInternalOnly(nets) {
+    const inn = geo.internal;
+    mount(stats,
+      h('div', null, h('b', { text: fmtNum(inn.flagged) }), h('span', { text: 'flagged internal requests since start' })),
+      h('div', null, h('b', { text: fmtNum(inn.requests) }), h('span', { text: 'internal requests since start' })),
+      h('div', null, h('b', { text: fmtNum(inn.tracked) }), h('span', { text: inn.named_configured ? `networks (${inn.named_configured} named)` : 'networks (/24, /64)' })),
+      h('div', null, h('b', { text: 'GeoIP off' }), h('span', { text: 'public clients have no country' })));
+    const max = Math.max(1, ...nets.map((n) => n.flagged));
+    if (!selNet || !nets.some((n) => n.key === selNet)) selNet = nets[0].key;
+    mount(mapBox,
+      h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Internal networks' }), h('p', { class: 'card-sub', text: 'Private, CGNAT, loopback and link-local clients by named network, else by /24 (IPv6 /64). Tile colour: the most frequent attack type; size of the bar: flagged requests.' }))),
+      h('div', { class: 'net-tiles', role: 'list' }, nets.slice(0, 48).map((n) => {
+        const g = n.groups;
+        const tot = Object.values(g).reduce((a, b) => a + b, 0);
+        const t = h('button', { class: 'net-tile' + (netCount(n) === 0 && filter !== 'all' ? ' dim' : ''), type: 'button', role: 'listitem', 'aria-pressed': String(n.key === selNet),
+          'aria-label': `${netName(n)}: ${fmtInt(n.flagged)} flagged of ${fmtInt(n.requests)} requests` },
+        h('b', { text: netName(n), title: n.cidrs ? n.cidrs.join(', ') : n.key }),
+        tot ? h('div', { class: 'stack thin', 'aria-hidden': 'true', style: { width: Math.max(8, (n.flagged / max) * 100).toFixed(0) + '%' } },
+          GROUPS.filter(([k]) => g[k]).map(([k]) => h('div', { class: 'g-' + k, style: { flex: String(g[k]) } }))) : h('div', { class: 'track thin' }),
+        h('small', { text: `${fmtNum(n.flagged)} flagged · ${fmtNum(n.requests)} req · ${fmtInt(n.unique_ips)}${n.unique_ips_capped ? '+' : ''} IP${n.unique_ips === 1 ? '' : 's'}` }));
+        t.style.opacity = netCount(n) === 0 && filter !== 'all' ? '.45' : '';
+        t.addEventListener('click', () => { selNet = n.key; draw(); });
+        return t;
+      })),
+      h('div', { class: 'legend small' }, GROUPS.map(([g, l]) => h('span', null, h('i', { class: 'sw g-' + g }), l))),
+      h('p', { class: 'small muted', text: 'Name your ranges with [[geoip.network]] in denali.toml (e.g. office, vpn, servers). Add [geoip] country_db and asn_db to place public clients on the world map.' }));
+    mount(replay);
+    listTitle.textContent = 'Internal networks';
+    listSub.textContent = filter === 'all' ? 'Flagged requests since start' : `${GROUPS.find((x) => x[0] === filter)[1]} since start`;
+    const lmax = Math.max(1, ...nets.map(netCount));
+    mount(list, nets.slice(0, 14).map((n) => netButton(n, lmax)));
+    drawNetDetail(nets.find((n) => n.key === selNet));
+  }
+
+  function drawNetDetail(n) {
+    if (!n) { mount(detail, h('p', { class: 'empty', text: 'Select a network.' })); return; }
+    const mixTotal = Object.values(n.groups).reduce((a, b) => a + b, 0) || 1;
+    const ipf = netIpFilter(n);
+    mount(detail,
+      h('div', { class: 'row wrap between' },
+        h('div', null, h('span', { class: 'small muted', text: `${n.kind === 'named' ? 'Named network' : n.kind === 'other' ? 'Subnets beyond the tracking limit' : 'Internal subnet'} · since start` }), h('h2', { class: 'mono', text: netName(n) })),
+        ipf ? h('div', { class: 'row wrap' }, h('button', { class: 'btn', type: 'button', onclick: () => ctx.navigate('reports', { ip: ipf }) }, 'Events')) : null),
+      h('dl', { class: 'kv' },
+        n.cidrs ? [h('dt', { text: 'Ranges' }), h('dd', { class: 'mono', text: n.cidrs.join(', ') })] : null,
+        h('dt', { text: 'Requests' }), h('dd', { class: 'num', text: fmtInt(n.requests) }),
+        h('dt', { text: 'Flagged' }), h('dd', { class: 'num', text: `${fmtInt(n.flagged)}: ${fmtInt(n.block)} blocked, ${fmtInt(n.challenge)} challenged, ${fmtInt(n.log)} logged${n.monitored ? `, of these ${fmtInt(n.monitored)} would have been blocked (monitor mode)` : ''}` }),
+        h('dt', { text: 'Unique client IPs' }), h('dd', { class: 'num', text: fmtInt(n.unique_ips) + (n.unique_ips_capped ? '+' : '') })),
+      n.flagged ? h('div', { class: 'col gap4' }, h('b', { class: 'small', text: 'Attack mix' }),
+        h('div', { class: 'stack thin', role: 'img', 'aria-label': GROUPS.map(([g, l]) => `${l} ${fmtPct((n.groups[g] || 0) / mixTotal, 0)}`).join(', ') },
+          GROUPS.filter(([g]) => n.groups[g]).map(([g]) => h('div', { class: 'g-' + g, style: { flex: String(n.groups[g]) }, title: `${g}: ${fmtInt(n.groups[g])}` }))),
+        h('div', { class: 'legend small' }, GROUPS.filter(([g]) => n.groups[g]).map(([g, l]) => h('span', null, h('i', { class: 'sw g-' + g }), `${l} ${fmtPct(n.groups[g] / mixTotal, 0)}`)))) : h('p', { class: 'empty', text: 'Nothing flagged from this network.' }),
+      (n.top_ips || []).length ? h('div', { class: 'table-wrap' }, h('table', null,
+        h('thead', null, h('tr', null, h('th', { text: 'Client IP (flagged)' }), h('th', { class: 'right', text: 'Requests' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
+        h('tbody', null, n.top_ips.map((r) => h('tr', null,
+          h('td', { class: 'mono', text: r.key }), h('td', { class: 'right num', text: fmtInt(r.count) }),
+          h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events from ${r.key}`, onclick: () => ctx.navigate('reports', { ip: r.key }) }))))))) : null);
+  }
+
   function draw() {
     if (!geo || !sys) return;
+    const nets = internalNets();
+    if (!sys.geoip && nets.length) { drawInternalOnly(nets); return; }
     if (!sys.geoip) {
       mount(stats, h('div', null, h('b', { text: 'GeoIP is off' }), h('span', { text: 'No country or network data is collected.' })));
-      mount(mapBox, h('p', { class: 'empty-box', text: 'Add a [geoip] section with country_db and asn_db to denali.toml, then reload. Denali works with the free DB-IP Lite or MaxMind GeoLite2 databases.' }));
+      mount(mapBox, h('p', { class: 'empty-box', text: 'Add a [geoip] section with country_db and asn_db to denali.toml, then reload. Denali works with the free DB-IP Lite or MaxMind GeoLite2 databases. Clients from private networks (RFC 1918, CGNAT, ULA) appear here as internal networks as soon as they send requests.' }));
       mount(replay); mount(list, h('p', { class: 'empty', text: 'No data.' })); mount(detail, h('p', { class: 'empty', text: 'Select a country once GeoIP is on.' }));
       return;
     }
+    listTitle.textContent = 'Source countries';
     const st = ctx.stats;
     mount(stats,
       h('div', null, h('b', { text: fmtNum(geo.ip_count) }), h('span', { text: 'hostile IPs tracked' })),
@@ -111,6 +187,7 @@ export function render(root, ctx, params) {
     // list
     listSub.textContent = pos >= 48 ? 'Hostile requests, last 24 h' : 'Hostile requests, ' + posLabel();
     const listMax = Math.max(1, ...rows.map((r) => r.n));
+    const nmax = Math.max(1, ...nets.map(netCount));
     mount(list, rows.length ? rows.slice(0, 14).map((r) => {
       const b = h('button', { class: 'country-btn', type: 'button', 'aria-pressed': String(r.cc === selected) },
         h('span', { class: 'mono cc', text: r.cc }),
@@ -118,8 +195,12 @@ export function render(root, ctx, params) {
         h('span', { class: 'mono small', text: fmtNum(r.n) }));
       b.addEventListener('click', () => select(r.cc));
       return b;
-    }) : h('p', { class: 'empty', text: 'No countries yet.' }));
-    if (!selected && rows.length) { selected = rows[0].cc; drawDetail(); } else drawDetail();
+    }) : h('p', { class: 'empty', text: 'No countries yet.' }),
+    // Private clients have no geo position: listed under the countries, since start.
+    nets.length ? [h('h3', { class: 'small muted', style: { margin: '12px 0 4px' }, text: 'Internal networks · no location · since start' }), nets.slice(0, 8).map((n) => netButton(n, nmax))] : null);
+    const net = selNet && nets.find((n) => n.key === selNet);
+    if (net) { drawNetDetail(net); return; }
+    if (!selected && rows.length) { selected = rows[0].cc; drawDetail(); } else if (!selected && nets.length) { selNet = nets[0].key; drawNetDetail(nets[0]); } else drawDetail();
   }
 
   function posLabel() {
@@ -134,7 +215,7 @@ export function render(root, ctx, params) {
     draw();
   }
   function stop() { if (playing) { clearInterval(playing); playing = null; } }
-  function select(cc) { selected = cc; draw(); }
+  function select(cc) { selected = cc; selNet = null; draw(); }
 
   function drawDetail() {
     if (!selected) { mount(detail, h('p', { class: 'empty', text: 'Select a country on the map or in the list.' })); return; }

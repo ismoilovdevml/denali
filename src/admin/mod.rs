@@ -21,6 +21,7 @@ mod report;
 mod tests;
 #[cfg(test)]
 mod tests_edge;
+mod tests_hosts;
 #[cfg(test)]
 mod tests_tokens;
 #[cfg(test)]
@@ -398,7 +399,14 @@ impl Admin {
         let query = req.uri().query().unwrap_or("").to_string();
         match (&method, path) {
             (&Method::GET, "/metrics") => self.metrics(),
-            (&Method::GET, "/api/stats") => self.stats(),
+            (&Method::GET, "/api/stats") => self.stats(&query),
+            (&Method::GET, "/api/hosts") => match st.audit.hosts_json(usize::MAX) {
+                Some(v) => json_ok(&v),
+                None => err(
+                    StatusCode::NOT_FOUND,
+                    "per-host statistics are off (audit.host_capacity = 0)",
+                ),
+            },
             (&Method::GET, "/api/events") => {
                 let f = filter_from_query(&query);
                 let evs = st.audit.recent(&f);
@@ -810,9 +818,19 @@ impl Admin {
         }
     }
 
-    fn stats(&self) -> Resp {
+    fn stats(&self, query: &str) -> Resp {
         let st = &self.state;
-        let mut v = st.audit.stats();
+        let host = parse_query(query)
+            .into_iter()
+            .find(|(k, v)| k == "host" && !v.trim().is_empty())
+            .map(|(_, v)| v);
+        let mut v = match host {
+            None => st.audit.stats(),
+            Some(h) => match st.audit.stats_for_host(&h) {
+                Ok(v) => v,
+                Err(e) => return err(StatusCode::NOT_FOUND, e),
+            },
+        };
         v["mode"] = json!(st.mode());
         v["bans_active"] = json!(st.bans.list().len());
         v["uptime_secs"] = json!(st.started.elapsed().as_secs());
@@ -1111,6 +1129,7 @@ pub(super) fn filter_from_query(q: &str) -> EventFilter {
             "country" => f.country = v,
             "limit" => f.limit = v.and_then(|x| x.parse().ok()),
             "since_ms" => f.since_ms = v.and_then(|x| x.parse().ok()),
+            "host" => f.host = v,
             _ => {}
         }
     }

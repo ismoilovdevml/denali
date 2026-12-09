@@ -35,3 +35,39 @@ an error at start-up and on reload (the old config is kept on a failed reload).
   `block` for country rules unless you have a legal reason to block.
 - The console's "block a country" and "challenge a network" buttons create console rules with
   `countries` / `asns` conditions.
+
+## Internal networks
+
+Behind a reverse proxy on an internal network, most clients are private addresses with no location:
+RFC 1918 (`10/8`, `172.16/12`, `192.168/16`), CGNAT `100.64.0.0/10`, loopback, link-local
+(`169.254/16`, `fe80::/10`) and IPv6 ULA (`fc00::/7`). Denali counts requests from these as
+**internal networks**, with or without GeoIP databases:
+
+- by **named network** when the client falls into a `[[geoip.network]]` (checked first, in order;
+  a name may also cover public ranges, such as an office's egress address);
+- otherwise by **IPv4 /24** or **IPv6 /64** (`10.0.3.0/24`, `fd00:1:2:3::/64`).
+
+```toml
+[[geoip.network]]
+name = "office"
+cidrs = ["192.168.10.0/24", "2001:db8:10::/48"]
+
+[[geoip.network]]
+name = "servers"
+cidrs = ["10.20.0.0/16"]
+```
+
+Per network the console shows requests, flagged requests (blocked, challenged, logged or would-block)
+by attack type, unique client IPs and the most flagged client IPs:
+
+- **Threat map:** without GeoIP the map area shows one tile per network and the list "Internal
+  networks"; with GeoIP the internal networks are listed below the source countries. Selecting one
+  shows its details and an **Events** button (the event list filtered to its CIDRs).
+- **Overview:** "Top sources" and the attack map card list the internal networks when GeoIP is off
+  or no hostile traffic has a public origin.
+- **API:** `GET /api/geo` returns them under `internal`, `GET /api/stats` under `networks`.
+
+Named networks are re-read on reload. Memory is bounded: at most 512 subnets are tracked one by one
+(named networks always are); further subnets are counted together as "other internal subnets".
+Unique client IPs are kept as 64-bit fingerprints, at most 256 per network. The counts are saved with
+the other statistics (`audit.stats_snapshot_secs`) and survive restarts.

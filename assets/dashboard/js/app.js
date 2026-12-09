@@ -5,6 +5,7 @@ import {
   applyPermissions, can, cannotText,
 } from './lib.js';
 import { hideTip } from './charts.js';
+import { hostPicker, hostParams } from './scopes.js';
 
 const VIEWS = {
   overview: { nav: 'Overview', icon: 'overview', load: () => import('./views/overview.js') },
@@ -26,7 +27,9 @@ let statsTimer = null;
 // ------------------------------------------------------------------ live data shared by views
 async function refreshStats() {
   try {
-    const st = await api('/api/stats');
+    const host = store.host || '';
+    const st = await api('/api/stats' + (host ? '?' + qs({ host }) : ''));
+    if ((store.host || '') !== host) return; // the host filter changed meanwhile
     store.stats = st;
     store.system = st.system;
     updateChrome(st);
@@ -189,6 +192,10 @@ const ctx = {
   openEvent,
   banIp,
   navigate,
+  /** The global host filter ('' = all hosts) and the matching API query parameters. */
+  get host() { return store.host || ''; },
+  hostParams,
+  setHost(host) { if (shell.picker) shell.picker.set(host); },
   setHeader(title, subtitle) { shell.h1.textContent = title; shell.sub.textContent = subtitle || ''; document.title = `${title} · Denali`; },
 };
 
@@ -201,6 +208,7 @@ async function route() {
   for (const a of shell.nav.querySelectorAll('a')) {
     if (a.dataset.view === name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
+  if (shell.picker) shell.picker.setView(name);
   const view = h('div', { class: 'col gap16' });
   mount(shell.view, view);
   let mod;
@@ -275,16 +283,18 @@ function buildShell() {
   menu.addEventListener('click', () => toggleMenu(false));
   document.addEventListener('click', (e) => { if (!menu.hidden && !menu.contains(e.target) && e.target !== avatar) toggleMenu(false); });
 
+  if (shell.picker) shell.picker.stop();
+  const picker = hostPicker({ onChange: () => { store.stats = null; refreshStats(); route(); } });
   const h1 = h('h1', { text: 'Overview' });
   const sub = h('p');
   const view = h('div');
   const main = h('main', { class: 'main', tabindex: '-1', id: 'main' },
     h('header', { class: 'page-head' },
       h('div', null, h('span', { class: 'crumb' }, `Denali · ${location.hostname}`, store.authRequired && store.session ? h('span', { class: 'role-chip', style: { 'margin-left': '8px' }, title: 'Your role decides which actions are available', text: store.session.role } ) : null), h1, sub),
-      h('div', { class: 'head-tools' }, searchForm, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
+      h('div', { class: 'head-tools' }, picker.el, searchForm, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
     view);
   const skip = h('a', { href: '#main', class: 'sr-only', text: 'Skip to content', onclick: (e) => { e.preventDefault(); main.focus(); } });
-  Object.assign(shell, { nav, health, healthDot, healthTitle, healthLine, healthLine2, h1, sub, view, main });
+  Object.assign(shell, { nav, health, healthDot, healthTitle, healthLine, healthLine2, h1, sub, view, main, picker });
   mount(root, skip, h('div', { class: 'shell' }, sidebar, main));
 }
 
@@ -329,6 +339,7 @@ async function loadSession() {
 
 async function showLogin(message) {
   stopPolling();
+  if (shell.picker) { shell.picker.stop(); shell.picker = null; }
   if (current.cleanup) { try { current.cleanup(); } catch { /* ignore */ } current = { name: null, cleanup: null }; }
   closeDrawer();
   const url = new URL(location.href);

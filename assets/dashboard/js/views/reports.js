@@ -21,7 +21,7 @@ export function render(root, ctx, params) {
   const xlsxBtn = h('a', { class: 'btn', download: '', dataset: { need: 'export' } }, icon('download', 16), 'Download XLSX');
   const pdfBtn = h('a', { class: 'btn', download: '', dataset: { need: 'export' } }, icon('download', 16), 'Download PDF');
   function setReportLinks() {
-    const p = { period, source: repSource, events: 200 };
+    const p = { period, source: repSource, events: 200, ...ctx.hostParams() };
     xlsxBtn.href = '/api/report?' + qs({ ...p, format: 'xlsx' });
     pdfBtn.href = '/api/report?' + qs({ ...p, format: 'pdf' });
     xlsxBtn.setAttribute('aria-label', `Download the ${PERIODS[period][0].toLowerCase()} report as an Excel workbook`);
@@ -45,12 +45,13 @@ export function render(root, ctx, params) {
     statsNote);
 
   // ---------------------------------------------------------------- export
-  const f = { action: params.action || '', category: params.category || '', ip: params.ip || '', country: params.country || '', q: params.q || '', span: params.ip || params.q || params.country ? 'all' : '24h', format: 'csv', source: 'memory' };
+  const f = { action: params.action || '', category: params.category || '', ip: params.ip || '', country: params.country || '', host: params.host || ctx.host, q: params.q || '', span: params.ip || params.q || params.country ? 'all' : '24h', format: 'csv', source: 'memory' };
   const ctl = (el, k) => { el.value = f[k]; el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { f[k] = el.value; refresh(); }); return el; };
   const action = ctl(h('select', { 'aria-label': 'Action' }, [['', 'All actions'], ['!allow', 'Not allowed'], ['block', 'Blocked'], ['challenge', 'Challenged'], ['log', 'Logged'], ['allow', 'Allowed'], ['monitored', 'Would block (monitor)']].map(([v, l]) => h('option', { value: v, text: l }))), 'action');
   const category = ctl(h('select', { 'aria-label': 'Category' }, h('option', { value: '', text: 'All categories' }), Object.keys(CATEGORY).map((c) => h('option', { value: c, text: catLabel(c) }))), 'category');
   const span = ctl(h('select', { 'aria-label': 'Period' }, [['1h', 'Last hour'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days'], ['all', 'Everything']].map(([v, l]) => h('option', { value: v, text: l }))), 'span');
-  const ip = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'IP (end with * for a prefix)', 'aria-label': 'Client IP' }), 'ip');
+  const ip = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'IP, CIDR or prefix*', title: 'One IP, a CIDR such as 10.0.3.0/24, a prefix ending in *, or several separated by commas', 'aria-label': 'Client IP' }), 'ip');
+  const host = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'Host, e.g. app.example.com', title: 'One host (port and case ignored) or *.example.com for every subdomain', 'aria-label': 'Host' }), 'host');
   const country = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'Country, e.g. DE', maxlength: 2, 'aria-label': 'Country code', style: { width: '130px' } }), 'country');
   const q = ctl(h('input', { type: 'search', class: 'grow', placeholder: 'Search path, query, user agent, rule, evidence, event id', 'aria-label': 'Search' }), 'q');
   const fmtSeg = radioGroup([['csv', 'CSV'], ['json', 'JSON']], f.format, (v) => { f.format = v; refresh(); }, { label: 'Format' });
@@ -62,7 +63,7 @@ export function render(root, ctx, params) {
   const exportCard = h('section', { class: 'glass card card-in no-print' },
     h('div', null, h('h2', { text: 'Export events' }), h('p', { class: 'card-sub', text: 'Streams straight from the server. CSV cells that a spreadsheet would run as formulas are neutralised.' })),
     redactNote,
-    h('div', { class: 'row wrap' }, action, category, span, ip, country, q),
+    h('div', { class: 'row wrap' }, action, category, span, host, ip, country, q),
     h('div', { class: 'row wrap between' }, h('div', { class: 'row wrap' }, fmtSeg, srcSeg), download),
     previewInfo, table);
 
@@ -75,7 +76,7 @@ export function render(root, ctx, params) {
     return span ? Date.now() - span : 0;
   }
   async function refresh() {
-    const params = { action: f.action, category: f.category, ip: f.ip, country: f.country.toUpperCase(), q: f.q };
+    const params = { action: f.action, category: f.category, ip: f.ip, host: f.host.trim(), country: f.country.toUpperCase(), q: f.q };
     const from = windowMs();
     download.href = '/api/export?' + qs({ ...params, format: f.format, source: f.source, from_ms: from || '' });
     download.setAttribute('aria-label', `Download ${f.format.toUpperCase()} from ${f.source === 'memory' ? 'recent events in memory' : 'the audit log'}`);
@@ -94,7 +95,7 @@ export function render(root, ctx, params) {
     } catch (e) { if (e.status !== 401) previewInfo.textContent = e.message; }
   }
   const refreshSoon = debounce(refresh, 300);
-  for (const el of [ip, country, q]) el.addEventListener('input', refreshSoon);
+  for (const el of [ip, host, country, q]) el.addEventListener('input', refreshSoon);
 
   // ---------------------------------------------------------------- report paper
   function drawPaper() {
@@ -146,13 +147,15 @@ export function render(root, ctx, params) {
       if (hints) sec.push(h('p', { class: 'small', style: { color: '#534D66' }, text: `Not counted as attacks: ${fmtInt(hints)} low-signal bot hints (a missing or library user agent that did not decide the outcome).` }));
     }
     if (on.has('countries')) sec.push(st.system && st.system.geoip ? table('Top source countries (since start)', ['Country', 'Hostile requests'], (st.top.countries || []).slice(0, 8).map((c) => [`${countryName(c.key)} (${c.key})`, fmtInt(c.count)])) : h('section', null, h('h3', { text: 'Top source countries' }), h('p', { class: 'small', text: 'GeoIP is off, so origins are unknown.' })));
+    const nets = ((st.networks && st.networks.networks) || []).filter((n) => n.flagged > 0).slice(0, 8);
+    if (on.has('countries') && nets.length) sec.push(table('Internal networks (since start)', ['Network', 'Flagged requests'], nets.map((n) => [n.kind === 'other' ? 'Other internal subnets' : n.key, fmtInt(n.flagged)])));
     if (on.has('bots')) sec.push(table('AI agents (since start)', ['Agent', 'Requests'], Object.entries((st.bot && st.bot.ai_crawlers) || {}).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => [k, fmtInt(v)])));
     if (on.has('ips')) sec.push(table('Top offending IPs (since start)', ['IP', 'Requests'], (st.top.ips || []).slice(0, 8).map((r) => [r.key, fmtInt(r.count)])));
     if (on.has('audit') && audit) sec.push(h('section', null, h('h3', { text: 'Audit chain head' }),
       h('p', { class: 'mono small', style: { 'overflow-wrap': 'anywhere' }, text: audit.chain_seq == null ? 'The audit log is empty.' : `seq ${audit.chain_seq} · ${audit.alg} · ${audit.chain_hash}` }),
       h('p', { class: 'small', style: { color: '#534D66' }, text: 'Anyone holding the audit file can check it with: denali verify-audit <file>. A matching head proves no record up to this point was changed or removed.' })));
     mount(paper,
-      h('div', { class: 'rep-hero' }, h('h2', { text: 'Denali security report' }), h('p', { text: `${label} · ${fmtTime(from, true)} to ${fmtTime(st.now_ms, true)} · ${location.hostname}` })),
+      h('div', { class: 'rep-hero' }, h('h2', { text: st.host ? `Denali security report: ${st.host}` : 'Denali security report' }), h('p', { text: `${label} · ${fmtTime(from, true)} to ${fmtTime(st.now_ms, true)} · ${st.host ? 'host ' + st.host + ' only' : location.hostname}` })),
       h('div', { class: 'rep-body' }, sec.length ? sec : h('p', { text: 'Choose at least one section.' }),
         h('p', { class: 'small', style: { color: '#534D66' }, text: `Generated ${fmtTime(Date.now(), true)} by Denali ${st.version}. ${st.since_ms > st.now_ms - spanMs ? `Counters start ${fmtAgo(st.since_ms)}, when the process started.` : ''}` })));
   }

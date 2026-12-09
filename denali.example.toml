@@ -150,6 +150,8 @@ redact = true                           # replace tokens, keys, passwords, sessi
 # redact_params = ["x-tenant-key"]      # extra parameter / header / cookie names to redact
 # stats_path = "/var/lib/denali/denali-stats.json"   # default: next to the audit log
 stats_snapshot_secs = 60                # console statistics survive restarts; 0 = keep them in memory only
+# host_capacity = 128                   # hosts with their own statistics (console host filter, Top hosts);
+                                        # further hosts count as "(other)"; ~150 KB each; 0 = off
 
 # SIEM streaming: bounded queue per sink, batched, retried with backoff; never slows requests.
 # [[audit.sink]]
@@ -179,6 +181,14 @@ stats_snapshot_secs = 60                # console statistics survive restarts; 0
 [geoip]                                 # optional: country/ASN for the map, analytics and country rules
 # country_db = "/var/lib/denali/geoip/dbip-country-lite.mmdb"   # scripts/geoip-update.sh downloads
 # asn_db = "/var/lib/denali/geoip/dbip-asn-lite.mmdb"           # the free DB-IP Lite files (CC BY 4.0)
+# Private clients (RFC 1918, CGNAT 100.64/10, loopback, link-local, IPv6 ULA) have no country: the
+# threat map lists them by /24 (IPv6 /64), or by these names. Checked in order; any range may be named.
+# [[geoip.network]]
+# name = "office"
+# cidrs = ["192.168.10.0/24", "2001:db8:10::/48"]
+# [[geoip.network]]
+# name = "servers"
+# cidrs = ["10.20.0.0/16"]
 
 [admin]
 listen = "127.0.0.1:9090"               # dashboard, API and /metrics

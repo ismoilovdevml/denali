@@ -326,6 +326,7 @@ well if a ban must never hit them.
 | `queue_size` | `65536` | Writer queue capacity; records beyond it are dropped and counted. |
 | `anchor_interval_secs` | `60` | Seconds between chain-head log lines (anchor these externally). 0 = off. |
 | `top_capacity` | `2048` | Max distinct keys tracked per top-N table (IPs, paths, rules, user agents, JA4). |
+| `host_capacity` | `128` | Hosts (Host headers) with their own statistics for the console's host filter and "Top hosts". Further hosts are counted together as `(other)`; exact `[[route]]` hosts are always tracked. About 150 KB each. 0 = off. |
 | `redact` | `true` | Replace credentials in queries and finding evidence before events are kept anywhere (ring, live feed, disk, sinks, exports). See [`redact`]. |
 | `redact_params` | `[]` | Extra parameter / header / cookie names to redact, on top of [`redact::DEFAULT_PARAMS`]. |
 | `stats_path` | unset | Statistics snapshot file. Default: `denali-stats.json` next to the audit log; none without one. |
@@ -474,6 +475,14 @@ Personal API tokens (`dnl_...`) bound to an account; see [Admin API and API toke
 |---|---|---|
 | `country_db` | unset | MaxMind-format (`.mmdb`) country database |
 | `asn_db` | unset | MaxMind-format ASN database |
+| `network` | `[]` | Named networks, see `[[geoip.network]]`. |
+
+## `[[geoip.network]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | Shown on the threat map instead of a /24 or a country, e.g. `"office"`. 1 to 64 characters, unique. |
+| `cidrs` | required | IPs or CIDRs, IPv4 or IPv6. Any range can be named, private or public. |
 
 ## `[cluster]`
 
