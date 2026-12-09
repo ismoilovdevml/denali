@@ -9,6 +9,8 @@
 pub mod chain;
 pub mod export;
 pub mod geo_stats;
+pub mod host_stats;
+pub mod net_stats;
 pub mod pdf;
 pub mod persist;
 pub mod redact;
@@ -57,6 +59,9 @@ pub struct AuditConfig {
     pub anchor_interval_secs: u64,
     /// Max distinct keys tracked per top-N table (IPs, paths, rules, user agents, JA4).
     pub top_capacity: usize,
+    /// Hosts (Host headers) with their own statistics for the console's host filter and "Top
+    /// hosts". Further hosts are counted together as `(other)`. About 150 KB each. 0 = off.
+    pub host_capacity: usize,
     /// Replace credentials in queries and finding evidence before events are kept anywhere
     /// (ring, live feed, disk, sinks, exports). See [`redact`].
     pub redact: bool,
@@ -86,6 +91,7 @@ impl Default for AuditConfig {
             queue_size: 65_536,
             anchor_interval_secs: 60,
             top_capacity: 2048,
+            host_capacity: host_stats::DEFAULT_HOST_CAPACITY,
             redact: true,
             redact_params: Vec::new(),
             stats_path: None,
@@ -143,6 +149,8 @@ pub struct EventFilter {
     pub country: Option<String>,
     /// Only events at or after this time (Unix ms).
     pub since_ms: Option<u64>,
+    /// Host (port and case ignored), or `*.example.com` for every subdomain.
+    pub host: Option<String>,
 }
 
 impl EventFilter {
@@ -162,16 +170,15 @@ impl EventFilter {
                 return false;
             }
         }
-        if let Some(ip) = self.ip.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let s = ev.client_ip.to_string();
-            let ok = if let Some(p) = ip.strip_suffix('*') {
-                s.starts_with(p)
-            } else {
-                s == ip
-            };
-            if !ok {
-                return false;
-            }
+        if let Some(ip) = self.ip.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !ip_matches(ip, &ev.client_ip)
+        {
+            return false;
+        }
+        if let Some(h) = self.host.as_deref().filter(|s| !s.trim().is_empty())
+            && !host_stats::host_matches(h, &ev.host)
+        {
+            return false;
         }
         if let Some(c) = self.category.as_deref().filter(|s| !s.is_empty())
             && !ev.findings.iter().any(|f| f.category.as_str() == c)
@@ -211,6 +218,24 @@ impl EventFilter {
         }
         true
     }
+}
+
+/// `want` is a comma-separated list of IPs, CIDRs (`10.0.3.0/24`) and prefixes ending in `*`.
+fn ip_matches(want: &str, ip: &std::net::IpAddr) -> bool {
+    let s = ip.to_string();
+    want.split(',')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            if let Some(p) = w.strip_suffix('*') {
+                s.starts_with(p)
+            } else if w.contains('/') {
+                w.parse::<ipnet::IpNet>()
+                    .is_ok_and(|n| n.contains(ip) || n.contains(&ip.to_canonical()))
+            } else {
+                s == w
+            }
+        })
 }
 
 /// Ring slot: (global index, event). The index lets readers skip slots overwritten mid-scan.
@@ -343,7 +368,10 @@ impl Auditor {
             .enumerate()
             .map(|(i, s)| sink::start(s, i))
             .collect::<anyhow::Result<Vec<_>>>()?;
-        let stats = Arc::new(stats::Stats::new(cfg.top_capacity.max(16)));
+        let stats = Arc::new(stats::Stats::with_hosts(
+            cfg.top_capacity.max(16),
+            cfg.host_capacity,
+        ));
         let persist = Arc::new(persist::PersistState {
             path: cfg.stats_file(),
             interval_secs: cfg.stats_snapshot_secs,
@@ -484,7 +512,8 @@ impl Auditor {
         self.ring.slots.len()
     }
 
-    /// Hostile traffic by country / ASN plus 30-minute country buckets for the last 24 h.
+    /// Hostile traffic by country / ASN plus 30-minute country buckets for the last 24 h, and the
+    /// internal / named networks (which have no country).
     pub fn geo(&self, limit: usize) -> serde_json::Value {
         let now = now_ms();
         serde_json::json!({
@@ -495,7 +524,57 @@ impl Auditor {
             "asn_count": self.stats.asns.len(),
             "ip_count": self.stats.ips.len(),
             "timeline": self.stats.geo.buckets_json(now),
+            "internal": self.stats.networks.as_ref().map(|n| n.json(limit)),
         })
+    }
+
+    /// Apply the parts of the config the statistics depend on: named networks
+    /// (`[[geoip.network]]`) and the `[[route]]` hosts that are always tracked one by one.
+    /// Called at startup and on every reload.
+    pub fn configure_scopes(&self, cfg: &crate::config::Config) {
+        if let Some(n) = &self.stats.networks {
+            n.configure(&cfg.geoip.networks);
+        }
+        if let Some(h) = &self.stats.per_host {
+            let hosts: Vec<String> = cfg.routes.iter().flat_map(|r| r.hosts.clone()).collect();
+            h.set_reserved(&hosts);
+        }
+    }
+
+    /// Tracked hosts, busiest first (`GET /api/hosts`). None when per-host statistics are off.
+    pub fn hosts_json(&self, limit: usize) -> Option<serde_json::Value> {
+        self.stats.per_host.as_ref().map(|h| h.json(limit))
+    }
+
+    /// [`stats`](Self::stats) for one host (`host` as sent or as listed by [`hosts_json`]).
+    /// Totals, categories, status, series, top lists, latency and paths are the host's own; the
+    /// host table, AI-crawler and low-signal counts stay global. Err when per-host statistics are
+    /// off.
+    pub fn stats_for_host(&self, host: &str) -> Result<serde_json::Value, &'static str> {
+        let Some(hosts) = self.stats.per_host.as_ref() else {
+            return Err("per-host statistics are off (audit.host_capacity = 0)");
+        };
+        let now = now_ms();
+        let key = host_stats::filter_key(host).into_owned();
+        let mut v = match hosts.get(&key) {
+            Some(e) => e.stats.json(now, 15),
+            None => stats::Stats::scoped(16).json(now, 15),
+        };
+        v["totals"]["low_signal_allowed"] = serde_json::Value::Null;
+        v["host"] = serde_json::json!(key);
+        v["host_known"] = serde_json::json!(hosts.get(&key).is_some());
+        if let Some(r) = &self.stats.routes {
+            v["routes"] = r.json(Some(&key), 15);
+        }
+        v["host_summary"] = hosts.json(10);
+        if let Some(n) = &self.stats.networks {
+            v["networks"] = serde_json::json!({
+                "networks": net_stats::group_top_ips(n, &v["top"]["ips"], 8),
+                "from_top_ips": true,
+            });
+        }
+        v["audit"] = self.audit_info();
+        Ok(v)
     }
 
     /// Findings recorded for a rule id since start (decayed when the table is full).
@@ -563,6 +642,15 @@ impl Auditor {
     /// Aggregates for the dashboard (totals, per-action, per-category, top IPs/paths, latency, time series).
     pub fn stats(&self) -> serde_json::Value {
         let mut v = self.stats.json(now_ms(), 15);
+        if let Some(r) = &self.stats.routes {
+            v["routes"] = r.json(None, 15);
+        }
+        if let Some(h) = &self.stats.per_host {
+            v["host_summary"] = h.json(10);
+        }
+        if let Some(n) = &self.stats.networks {
+            v["networks"] = n.json(8);
+        }
         v["audit"] = self.audit_info();
         v
     }

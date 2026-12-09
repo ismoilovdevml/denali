@@ -1,7 +1,8 @@
 //! `GET /api/report`: the security report for a period as XLSX, PDF or JSON.
 //!
 //! Query: `format=xlsx|pdf|json`, `period=1h|24h|7d|30d`, `source=memory|audit` (where the event
-//! table comes from) and `events=<n>` (rows in the event table, 1-1000, default 100).
+//! table comes from), `events=<n>` (rows in the event table, 1-1000, default 100) and `host=<name>`
+//! (only that host: figures from its per-host statistics, events filtered by Host).
 
 use super::http_util::*;
 use crate::audit::export::{Window, rfc3339, scan_audit_file};
@@ -61,8 +62,16 @@ fn top_pairs(v: &Value, n: usize) -> Vec<(String, u64)> {
 }
 
 /// Everything except the event table (cheap, from the in-memory counters).
-fn build(st: &AppState, period: Period, now: u64) -> Report {
-    let s = st.audit.stats();
+fn build(
+    st: &AppState,
+    period: Period,
+    now: u64,
+    host: Option<&str>,
+) -> Result<Report, &'static str> {
+    let s = match host {
+        Some(h) => st.audit.stats_for_host(h)?,
+        None => st.audit.stats(),
+    };
     let from = now.saturating_sub(period.span_ms());
     let ser = &s["series"][period.series()];
     let req = series_sum(ser, "requests", from);
@@ -123,8 +132,19 @@ fn build(st: &AppState, period: Period, now: u64) -> Report {
     if !st.geo.load().enabled() {
         notes.push("GeoIP is off, so source countries are unknown.".into());
     }
-    Report {
-        title: "Denali security report".into(),
+    if let Some(h) = s["host"].as_str() {
+        notes.insert(
+            0,
+            format!(
+                "Only requests to host {h}. AI agents and the low bot signal count cover all hosts."
+            ),
+        );
+    }
+    Ok(Report {
+        title: match s["host"].as_str() {
+            Some(h) => format!("Denali security report: {h}"),
+            None => "Denali security report".into(),
+        },
         instance,
         period: period.key().into(),
         period_label: period.label().into(),
@@ -176,7 +196,7 @@ fn build(st: &AppState, period: Period, now: u64) -> Report {
         events_source: String::new(),
         events_scanned: 0,
         notes,
-    }
+    })
 }
 
 pub async fn report(st: &Arc<AppState>, query: &str) -> Resp {
@@ -213,21 +233,30 @@ pub async fn report(st: &Arc<AppState>, query: &str) -> Resp {
         .parse::<usize>()
         .unwrap_or(DEFAULT_EVENTS)
         .clamp(1, MAX_EVENTS);
+    let host = Some(get("host").trim()).filter(|h| !h.is_empty());
     let now = now_ms();
-    let mut rep = build(st, period, now);
+    let mut rep = match build(st, period, now, host) {
+        Ok(r) => r,
+        Err(e) => return err(StatusCode::NOT_FOUND, e),
+    };
     let events = (!from_audit).then(|| st.audit.ring_events());
     let redactor = st.audit.redactor().clone();
     let from = rep.from_ms;
+    let filter = crate::audit::EventFilter {
+        host: host.map(str::to_string),
+        ..Default::default()
+    };
     let r = tokio::task::spawn_blocking(move || {
         let mut top = TopEvents::new(n);
         let source = if let Some(evs) = events {
-            for e in evs.iter().filter(|e| e.ts_ms >= from) {
+            for e in evs.iter().filter(|e| e.ts_ms >= from && filter.matches(e)) {
                 top.offer(e);
             }
             "events in memory".to_string()
         } else {
             let w = Window {
                 from_ms: from,
+                filter,
                 redactor: Some(redactor),
                 ..Default::default()
             };
@@ -269,8 +298,24 @@ pub async fn report(st: &Arc<AppState>, query: &str) -> Resp {
     let mut resp = Response::new(full(Bytes::from(body)));
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
+    let host_part = host
+        .map(|h| {
+            let h = crate::audit::host_stats::host_key(h);
+            let safe: String = h
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            format!("{safe}-")
+        })
+        .unwrap_or_default();
     if let Ok(v) = HeaderValue::from_str(&format!(
-        "attachment; filename=\"denali-report-{}-{stamp}.{ext}\"",
+        "attachment; filename=\"denali-report-{host_part}{}-{stamp}.{ext}\"",
         period.key()
     )) {
         h.insert(header::CONTENT_DISPOSITION, v);

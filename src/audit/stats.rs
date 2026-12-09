@@ -470,9 +470,19 @@ pub struct TopK {
 
 impl TopK {
     pub fn new(cap: usize) -> Self {
+        Self::from_map(cap, DashMap::new())
+    }
+
+    /// A table with few shards (a power of two >= 2), for the many small per-host and per-network
+    /// tables: a default `DashMap` has 4 shards per CPU, each cache-line padded.
+    pub fn with_shards(cap: usize, shards: usize) -> Self {
+        Self::from_map(cap, DashMap::with_shard_amount(shards))
+    }
+
+    fn from_map(cap: usize, map: DashMap<String, Hit>) -> Self {
         Self {
             cap,
-            map: DashMap::new(),
+            map,
             decaying: AtomicBool::new(false),
             inserts: AtomicU64::new(0),
         }
@@ -619,10 +629,52 @@ pub struct Stats {
     pub geo: super::geo_stats::GeoStats,
     pub waf: Histogram,
     pub upstream: Histogram,
+    /// Per-host aggregates (None inside a per-host aggregate and when `audit.host_capacity = 0`).
+    pub per_host: Option<super::host_stats::HostStats>,
+    /// Flagged requests by host and route template (None inside a per-host aggregate).
+    pub routes: Option<super::host_stats::RouteStats>,
+    /// Internal and named networks (None inside a per-host aggregate).
+    pub networks: Option<super::net_stats::NetStats>,
+}
+
+/// Headline counters of one aggregate (the "Top hosts" table).
+pub struct SummaryCounts {
+    pub requests: u64,
+    pub allow: u64,
+    pub log: u64,
+    pub challenge: u64,
+    pub block: u64,
+    pub monitored: u64,
+    pub findings: u64,
 }
 
 impl Stats {
     pub fn new(top_cap: usize) -> Self {
+        Self::with_hosts(top_cap, super::host_stats::DEFAULT_HOST_CAPACITY)
+    }
+
+    /// Global statistics with per-host aggregates for up to `host_cap` hosts (0 = none).
+    pub fn with_hosts(top_cap: usize, host_cap: usize) -> Self {
+        let mut s = Self::base(top_cap, false);
+        s.per_host = (host_cap > 0).then(|| super::host_stats::HostStats::new(host_cap));
+        s.routes = Some(super::host_stats::RouteStats::new(top_cap));
+        s.networks = Some(Default::default());
+        s
+    }
+
+    /// One host's aggregate: no nested scopes, no per-country geo, small top-N tables.
+    pub fn scoped(top_cap: usize) -> Self {
+        Self::base(top_cap, true)
+    }
+
+    fn base(top_cap: usize, scoped: bool) -> Self {
+        let topk = |cap: usize| {
+            if scoped {
+                TopK::with_shards(cap, 8)
+            } else {
+                TopK::new(cap)
+            }
+        };
         Self {
             started_ms: AtomicU64::new(crate::core::now_ms()),
             low_signal: AtomicU64::new(0),
@@ -637,17 +689,32 @@ impl Stats {
             m1: Series::new(60_000, 1440),
             h1: Series::new(3_600_000, 168),
             d1: Series::new(86_400_000, 30),
-            ips: TopK::new(top_cap),
-            paths: TopK::new(top_cap),
-            rules: TopK::new(top_cap),
-            uas: TopK::new(top_cap),
-            ja4: TopK::new(top_cap),
-            hosts: TopK::new(top_cap),
-            countries: TopK::new(top_cap.min(512)),
-            asns: TopK::new(top_cap),
+            ips: topk(top_cap),
+            paths: topk(top_cap),
+            rules: topk(top_cap),
+            uas: topk(top_cap),
+            ja4: topk(top_cap),
+            hosts: topk(top_cap),
+            countries: topk(top_cap.min(512)),
+            asns: topk(top_cap),
             geo: Default::default(),
             waf: Histogram::new(WAF_BOUNDS, 1.0),
             upstream: Histogram::new(UPSTREAM_BOUNDS, 1000.0),
+            per_host: None,
+            routes: None,
+            networks: None,
+        }
+    }
+
+    pub fn summary_counts(&self) -> SummaryCounts {
+        SummaryCounts {
+            requests: self.total(),
+            allow: self.action(Action::Allow),
+            log: self.action(Action::Log),
+            challenge: self.action(Action::Challenge),
+            block: self.action(Action::Block),
+            monitored: self.monitored.load(Relaxed),
+            findings: self.findings.load(Relaxed),
         }
     }
 
@@ -692,8 +759,15 @@ impl Stats {
             if let Some(asn) = ev.asn {
                 self.asns.add(&asn.to_string(), now);
             }
-            self.geo.observe(ev);
+            // Per-country aggregates are global only (each country costs ~30 KB).
+            if self.routes.is_some() {
+                self.geo.observe(ev);
+            }
         }
+        if let Some(n) = &self.networks {
+            n.observe(ev);
+        }
+        super::host_stats::observe(self.per_host.as_ref(), self.routes.as_ref(), ev);
     }
 
     pub fn asns_json(&self, n: usize) -> Value {
@@ -866,6 +940,10 @@ pub struct StatsSnap {
     pub waf: HistSnap,
     pub upstream: HistSnap,
     pub geo: super::geo_stats::GeoSnap,
+    /// Per-host aggregates (`(other)` included).
+    pub hosts: Vec<super::host_stats::HostSnap>,
+    pub routes: super::host_stats::RoutesSnap,
+    pub networks: Vec<super::net_stats::NetAggSnap>,
 }
 
 impl Stats {
@@ -919,6 +997,21 @@ impl Stats {
             waf: self.waf.export(),
             upstream: self.upstream.export(),
             geo: self.geo.snapshot(now_ms),
+            hosts: self
+                .per_host
+                .as_ref()
+                .map(|h| h.snapshot(now_ms))
+                .unwrap_or_default(),
+            routes: self
+                .routes
+                .as_ref()
+                .map(|r| r.snapshot())
+                .unwrap_or_default(),
+            networks: self
+                .networks
+                .as_ref()
+                .map(|n| n.snapshot())
+                .unwrap_or_default(),
         }
     }
 
@@ -962,5 +1055,14 @@ impl Stats {
         self.waf.import(&s.waf);
         self.upstream.import(&s.upstream);
         self.geo.restore(&s.geo, now_ms);
+        if let Some(h) = &self.per_host {
+            h.restore(&s.hosts, now_ms);
+        }
+        if let Some(r) = &self.routes {
+            r.restore(&s.routes);
+        }
+        if let Some(n) = &self.networks {
+            n.restore(&s.networks);
+        }
     }
 }

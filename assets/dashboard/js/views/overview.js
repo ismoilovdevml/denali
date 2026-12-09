@@ -1,7 +1,8 @@
 // Overview: KPIs, traffic, posture, live map, event stream and top lists. Every figure is real.
-import { h, s, mount, icon, api, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage } from '../lib.js';
+import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage } from '../lib.js';
 import { areaChart, sparkline, ring, downsample } from '../charts.js';
 import { centroid, proj, arcPath } from '../geo.js';
+import { topHostsCard, internalNetList, netIpFilter } from '../scopes.js';
 
 const RANGES = { '1h': { label: 'Last hour', key: '10s', points: 360 }, '24h': { label: 'Last 24 hours', key: '1m', points: 1440 }, '7d': { label: 'Last 7 days', key: '1h', points: 168 }, '30d': { label: 'Last 30 days', key: '1d', points: 30 } };
 let range = '24h';
@@ -107,6 +108,8 @@ export function render(root, ctx) {
   parts.top = h('div', { class: 'table-wrap' });
   parts.topTab = 'ips';
   const topTabs = radioGroup([['ips', 'IPs'], ['paths', 'Paths']], 'ips', (v) => { parts.topTab = v; if (ctx.stats) renderTop(ctx.stats); }, { label: 'Top list' });
+  const hostsCard = topHostsCard(ctx);
+  const netEvents = (n) => ctx.navigate('reports', { ip: netIpFilter(n) });
 
   mount(root, toolbar,
     h('section', { class: 'grid g-kpi', 'aria-label': 'Key metrics' }, parts.k.map((k) => k.el)),
@@ -116,6 +119,7 @@ export function render(root, ctx) {
       h('section', { class: 'glass card card-in' }, h('h2', { text: 'Top attack types' }), parts.types),
       h('section', { class: 'glass card card-in' }, h('div', { class: 'row between' }, h('h2', { text: 'AI agents right now' }), h('a', { href: '#bots', class: 'small', text: 'Bot Shield →' })), parts.bots),
       h('section', { class: 'glass card card-in' }, h('div', { class: 'row wrap between' }, h('h2', { text: 'Top sources' }), geoTabs), parts.geo)),
+    hostsCard.el,
     h('section', { class: 'glass card card-in' },
       h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Top offenders' }), h('p', { class: 'card-sub', text: 'Blocked, challenged or logged requests since start. One click bans an IP for an hour.' })), topTabs),
       parts.top));
@@ -127,7 +131,7 @@ export function render(root, ctx) {
     const t = rangeTotals(st);
     const R = RANGES[range];
     ctx.setHeader(`${greeting()}, Admin`,
-      [st.mode === 'monitor' ? 'Monitor mode: nothing is blocked' : 'Blocking mode', sys.under_attack ? 'under-attack mode on' : null,
+      [st.host ? `Host ${st.host}` : null, st.mode === 'monitor' ? 'Monitor mode: nothing is blocked' : 'Blocking mode', sys.under_attack ? 'under-attack mode on' : null,
         `${fmtInt(sys.custom_rules || 0)} custom rule${sys.custom_rules === 1 ? '' : 's'}`, sys.geoip ? 'GeoIP on' : 'GeoIP off',
         `up ${fmtDur(st.uptime_secs)}`, st.audit && st.audit.stats_persistence && st.audit.stats_persistence.loaded_ms ? 'statistics restored after restart' : null].filter(Boolean).join(' · '));
     uam.setAttribute('aria-checked', String(!!sys.under_attack));
@@ -184,6 +188,7 @@ export function render(root, ctx) {
     renderGeo(st);
     renderTop(st);
     renderMap(st);
+    hostsCard.update(st);
     const s10 = st.series['10s'].requests;
     parts.eps.textContent = `${(s10.length > 1 ? s10[s10.length - 2] / 10 : 0).toFixed(1)} req/s`;
   }
@@ -233,10 +238,21 @@ export function render(root, ctx) {
 
   function renderGeo(st) {
     const sys = st.system || {};
-    if (!sys.geoip) { mount(parts.geo, h('p', { class: 'empty-box', text: 'Add [geoip] country_db and asn_db to denali.toml to see where attacks come from.' })); return; }
+    // Private clients have no country: list them by internal / named network instead.
+    const internal = () => internalNetList(st.networks && st.networks.networks, { limit: 6, onPick: netEvents });
+    if (!sys.geoip) {
+      const nets = internal();
+      mount(parts.geo, nets ? [h('p', { class: 'small muted', text: 'Internal networks (GeoIP is off)' }), nets]
+        : h('p', { class: 'empty-box', text: 'Add [geoip] country_db and asn_db to denali.toml to see where attacks come from.' }));
+      return;
+    }
     const list = parts.geoTab === 'countries' ? (st.top.countries || []) : (st.top.asns || []);
     const rows = list.slice(0, 6);
-    if (!rows.length) { mount(parts.geo, h('p', { class: 'empty', text: 'No hostile traffic with a known origin yet.' })); return; }
+    if (!rows.length) {
+      const nets = internal();
+      mount(parts.geo, nets ? [h('p', { class: 'small muted', text: 'Internal networks (no public origin)' }), nets] : h('p', { class: 'empty', text: 'No hostile traffic with a known origin yet.' }));
+      return;
+    }
     const total = rows.reduce((a, r) => a + r.count, 0) || 1;
     const max = rows[0].count || 1;
     mount(parts.geo, rows.map((r) => h('div', { class: 'cc-row' },
@@ -264,8 +280,10 @@ export function render(root, ctx) {
   function renderMap(st) {
     const sys = st.system || {};
     if (!sys.geoip) {
-      parts.mapSub.textContent = 'Needs GeoIP';
-      mount(parts.map, h('p', { class: 'empty-box', text: 'Add [geoip] to denali.toml (country_db, asn_db) to see where attacks come from. The DB-IP Lite databases are free.' }));
+      const nets = internalNetList(st.networks && st.networks.networks, { limit: 8, onPick: netEvents });
+      parts.mapSub.textContent = nets ? 'Flagged requests by internal network (no GeoIP)' : 'Needs GeoIP';
+      mount(parts.map, nets ? [nets, h('a', { href: '#threatmap', class: 'small', text: 'Internal networks on the threat map →' })]
+        : h('p', { class: 'empty-box', text: 'Add [geoip] to denali.toml (country_db, asn_db) to see where attacks come from. The DB-IP Lite databases are free.' }));
       return;
     }
     const countries = (st.top.countries || []).slice(0, 12);
@@ -302,8 +320,8 @@ export function render(root, ctx) {
       h('span', { class: 'age mono', text: fmtAgo(e.ts_ms) })))
       : h('p', { class: 'empty', text: 'No blocked, challenged or logged requests yet. They appear here the moment they happen.' }));
   };
-  api('/api/events?action=!allow&limit=7').then((r) => { feed.splice(0, feed.length, ...r.events); drawFeed(false); }).catch(() => {});
-  const closeFeed = ctx.liveEvents({ action: '!allow' }, (ev) => { feed.unshift(ev); feed.length = Math.min(feed.length, 7); drawFeed(true); });
+  api('/api/events?' + qs({ action: '!allow', limit: 7, ...ctx.hostParams() })).then((r) => { feed.splice(0, feed.length, ...r.events); drawFeed(false); }).catch(() => {});
+  const closeFeed = ctx.liveEvents({ action: '!allow', ...ctx.hostParams() }, (ev) => { feed.unshift(ev); feed.length = Math.min(feed.length, 7); drawFeed(true); });
   const ageTimer = setInterval(() => drawFeed(false), 15000);
 
   const loadBot = () => api('/api/bot').then((b) => { bot = b; if (ctx.stats) renderBots(ctx.stats); }).catch(() => {});

@@ -50,6 +50,7 @@ impl AppState {
         let state_dir = crate::persist::state_dir(&cfg);
         let bot = bot::BotGuard::with_state_dir(&cfg.bot, state_dir.as_deref());
         let audit = audit::Auditor::new(&cfg.audit)?;
+        audit.configure_scopes(&cfg);
         let auth = crate::auth::AuthService::new(&cfg.auth, cfg.admin.resolve_token()?)?;
         auth.tokens
             .open(crate::auth::tokens::path_next_to(overrides_path.as_deref()))?;
@@ -153,6 +154,7 @@ impl AppState {
         let token = cfg.admin.resolve_token()?;
         self.auth.reload(&cfg.auth, token)?;
         self.geo.store(Arc::new(geo));
+        self.audit.configure_scopes(&cfg);
         self.detect
             .store(Arc::new(detect::Engine::new(&cfg.detect)));
         self.rules.store(Arc::new(rules));

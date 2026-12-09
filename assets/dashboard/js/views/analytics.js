@@ -1,6 +1,7 @@
 // Analytics: trend per metric, attack categories, week heatmap, status codes, latency, targeted paths.
 import { h, mount, fmtInt, fmtNum, fmtPct, fmtUs, fmtMs, fmtAgo, catLabel, radioGroup, userBusy, applyCoverage } from '../lib.js';
 import { areaChart, donut, downsample, CAT_COLORS } from '../charts.js';
+import { topHostsCard } from '../scopes.js';
 
 const METRICS = [['requests', 'Requests'], ['blocked', 'Blocked'], ['challenged', 'Challenged'], ['logged', 'Logged']];
 let metric = 'requests', range = '24h', compare = false;
@@ -8,7 +9,7 @@ const sum = (a) => a.reduce((x, y) => x + y, 0);
 
 export function render(root, ctx) {
   const persisted = () => ctx.stats && ctx.stats.audit && ctx.stats.audit.stats_persistence && ctx.stats.audit.stats_persistence.enabled;
-  const headerSub = () => (persisted() ? 'Trends since the statistics start. They are saved every minute and survive restarts.' : 'Trends since this process started. Counters are kept in memory: a restart starts them again.');
+  const headerSub = () => (ctx.host ? `Host ${ctx.host} only. ` : '') + (persisted() ? 'Trends since the statistics start. They are saved every minute and survive restarts.' : 'Trends since this process started. Counters are kept in memory: a restart starts them again.');
   ctx.setHeader('Analytics', headerSub());
   const chart = h('div', { class: 'chart-box' });
   const totals = h('div', { class: 'row wrap gap16' });
@@ -18,6 +19,9 @@ export function render(root, ctx) {
   const codes = h('div');
   const lat = h('div', { class: 'col gap12' });
   const paths = h('div', { class: 'table-wrap' });
+  const pathsSub = h('p', { class: 'card-sub' });
+  const hostsCard = topHostsCard(ctx, { rows: 10, compact: true });
+  const expanded = new Set();
   let dispose = () => {};
   let selCell = null;
 
@@ -36,8 +40,10 @@ export function render(root, ctx) {
       h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'Attack intensity by hour' }), h('p', { class: 'card-sub', text: 'Blocked and challenged requests per hour, last 7 days (local time)' })), heat)),
     h('div', { class: 'grid g-3' },
       h('section', { class: 'glass card card-in' }, h('h2', { text: 'Response codes' }), codes),
-      h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Added latency' }), h('p', { class: 'card-sub', text: 'Time spent inside the WAF per request, since start' })), lat),
-      h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Most targeted paths' }), h('p', { class: 'card-sub', text: 'Non-allowed requests since start' })), paths)));
+      h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Added latency' }), h('p', { class: 'card-sub', text: 'Time spent inside the WAF per request, since start' })), lat)),
+    h('div', { class: 'grid g-2-1' },
+      h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'Most targeted paths' }), pathsSub), paths),
+      hostsCard.el));
 
   function update(st) {
     if (!st) return;
@@ -129,12 +135,44 @@ export function render(root, ctx) {
       })),
       h('p', { class: 'small muted', text: `Upstream p50 ${fmtMs(st.latency.upstream_ms.p50)} · p95 ${fmtMs(st.latency.upstream_ms.p95)} · ${fmtInt(w.count)} requests` }));
 
-    // paths
-    const rows = (st.top.paths || []).slice(0, 10);
-    mount(paths, rows.length ? h('table', null, h('thead', null, h('tr', null, h('th', { text: 'Path' }), h('th', { class: 'right', text: 'Requests' }))),
-      h('tbody', null, rows.map((r) => h('tr', { class: 'click', tabindex: 0, onclick: () => ctx.navigate('reports', { q: r.key }), onkeydown: (e) => { if (e.key === 'Enter') ctx.navigate('reports', { q: r.key }); } },
-        h('td', { class: 'path' }, h('span', { class: 'mono', title: r.key, text: r.key })), h('td', { class: 'right num', text: fmtInt(r.count) })))))
-      : h('p', { class: 'empty', text: 'No hostile requests yet.' }));
+    renderPaths(st);
+    hostsCard.update(st);
+  }
+
+  // Most targeted paths, grouped by host and route template (ids -> {id}); a template expands to
+  // its busiest raw paths.
+  function renderPaths(st) {
+    pathsSub.textContent = `Blocked, challenged, logged or would-block requests since start, grouped by route (ids shown as {id})${ctx.host ? '' : ', per host'}`;
+    const routes = (st.routes || []).slice(0, 12);
+    if (!routes.length) { mount(paths, h('p', { class: 'empty', text: 'No hostile requests yet.' })); return; }
+    const events = (q, host) => ctx.navigate('reports', { q, ...(host && !ctx.host ? { host } : {}) });
+    const searchOf = (t) => t.split('{id}')[0] || t;
+    const go = (fn) => ({ onclick: fn, onkeydown: (e) => { if (e.key === 'Enter') fn(); } });
+    const body = [];
+    for (const r of routes) {
+      const key = r.host + ' ' + r.template;
+      const open = expanded.has(key);
+      const canOpen = r.distinct_paths > 1 || (r.paths[0] && r.paths[0].path !== r.template);
+      const toggle = canOpen ? h('button', { class: 'xbtn', type: 'button', 'aria-expanded': String(open), 'aria-label': `${open ? 'Hide' : 'Show'} the paths behind ${r.template}`, text: open ? '−' : '+',
+        onclick: (e) => { e.stopPropagation(); if (open) expanded.delete(key); else expanded.add(key); renderPaths(ctx.stats); } }) : null;
+      body.push(h('tr', { class: 'click', tabindex: 0, ...go(() => events(searchOf(r.template), r.host)) },
+        h('td', { class: 'path' }, h('div', { class: 'host-cell' }, h('span', { class: 'mono', title: r.template, text: r.template }),
+          ctx.host ? null : h('span', { class: 'route-host mono', title: r.host, text: r.host }))),
+        h('td', { class: 'right num nowrap', text: fmtInt(r.count) }),
+        h('td', { class: 'right muted small nowrap', text: r.distinct_paths > 1 ? `${fmtInt(r.distinct_paths)} paths` : '' }),
+        h('td', { class: 'right', style: { width: '30px' } }, toggle)));
+      if (open) {
+        for (const p of r.paths) {
+          body.push(h('tr', { class: 'click route-sub', tabindex: 0, ...go(() => events(p.path, r.host)) },
+            h('td', { class: 'path' }, h('span', { class: 'mono small', title: p.path, text: p.path })),
+            h('td', { class: 'right num small', text: fmtInt(p.count) }),
+            h('td', { class: 'right muted small nowrap', text: fmtAgo(p.last_ms) }), h('td')));
+        }
+        if (r.distinct_paths > r.paths.length) body.push(h('tr', { class: 'route-sub' }, h('td', { colspan: 4, class: 'small muted', text: `+ ${fmtInt(r.distinct_paths - r.paths.length)} more paths with fewer requests` })));
+      }
+    }
+    mount(paths, h('table', null, h('thead', null, h('tr', null, h('th', { text: ctx.host ? 'Route' : 'Route · host' }), h('th', { class: 'right', text: 'Requests' }), h('th', { class: 'right', text: 'Distinct' }), h('th', null, h('span', { class: 'sr-only', text: 'Expand' })))),
+      h('tbody', null, body)));
   }
   const off = ctx.onStats((st) => { if (!userBusy(root)) update(st); });
   return () => { off(); dispose(); };

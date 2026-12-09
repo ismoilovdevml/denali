@@ -96,6 +96,7 @@ impl Config {
             anyhow::bail!("server.health_path must start with '/'");
         }
         self.auth.validate()?;
+        self.geoip.validate()?;
         crate::cluster::validate(self)?;
         Ok(())
     }

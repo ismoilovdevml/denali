@@ -482,3 +482,25 @@ a.is-disabled { text-decoration: none; }
 .node-up { color: var(--ok); font-weight: 700; }
 .node-down { color: var(--c-block); font-weight: 700; }
 .crumb .role-chip { color: #fff; background: rgba(255, 255, 255, .2); }
+
+/* ---------------------------------------------------------------- host filter, top hosts, routes, internal networks */
+.hostpick { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 6px 0 14px; border-radius: 14px; color: rgba(255,255,255,0.9); max-width: 300px; }
+.hostpick:focus-within { outline: 3px solid var(--acc2); outline-offset: 2px; }
+.hostpick-sel { background: transparent; border: 0; color: #fff; font-weight: 700; min-height: 40px; padding: 0 6px; max-width: 250px; text-overflow: ellipsis; cursor: pointer; outline: 0; }
+.hostpick.on { background: color-mix(in srgb, var(--acc2) 32%, var(--side)); border-color: color-mix(in srgb, var(--acc2) 60%, transparent); }
+.hostpick.unscoped { opacity: .72; }
+.host-cell, td.path > .host-cell { display: flex; flex-direction: column; gap: 2px; min-width: 0; white-space: normal; }
+.host-cell > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+tr.sel td { background: color-mix(in srgb, var(--acc2) 12%, transparent); }
+.route-host { font-size: 11px; color: var(--muted); }
+.route-sub td { border-top: 0; padding-top: 2px; padding-bottom: 2px; }
+.route-sub td.path span { padding-left: 16px; color: var(--ink2); }
+.xbtn { all: unset; cursor: pointer; display: inline-flex; width: 22px; height: 22px; align-items: center; justify-content: center; border-radius: 6px; color: var(--ink2); font-weight: 800; }
+.xbtn:focus-visible { outline: 3px solid var(--acc2); }
+.xbtn:hover { background: color-mix(in srgb, var(--ink) 8%, transparent); }
+.net-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; }
+.net-tile { all: unset; box-sizing: border-box; cursor: pointer; display: flex; flex-direction: column; gap: 4px; padding: 12px; border-radius: 14px; background: var(--chip); border: 2px solid transparent; min-width: 0; }
+.net-tile[aria-pressed="true"] { border-color: var(--acc); }
+.net-tile:focus-visible { outline: 3px solid var(--acc2); outline-offset: 2px; }
+.net-tile b { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.net-tile small { font-size: 12px; color: var(--muted); }

@@ -16,6 +16,41 @@ use std::net::IpAddr;
 pub struct GeoConfig {
     pub country_db: Option<String>,
     pub asn_db: Option<String>,
+    /// Named networks (`[[geoip.network]]`): clients inside are shown under this name on the threat
+    /// map instead of a /24 (or a country). Checked in order, before the private-range breakdown.
+    #[serde(rename = "network")]
+    pub networks: Vec<NamedNetwork>,
+}
+
+/// One `[[geoip.network]]`: a name for a set of address ranges ("office", "vpn", "servers").
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NamedNetwork {
+    pub name: String,
+    /// IPs or CIDRs, IPv4 or IPv6.
+    pub cidrs: Vec<String>,
+}
+
+impl GeoConfig {
+    /// Named networks need a unique, non-empty name (at most 64 characters) and valid CIDRs.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let mut seen = std::collections::HashSet::new();
+        for n in &self.networks {
+            let name = n.name.trim();
+            if name.is_empty() || name.len() > 64 {
+                anyhow::bail!("geoip.network: name must be 1 to 64 characters");
+            }
+            if !seen.insert(name.to_ascii_lowercase()) {
+                anyhow::bail!("geoip.network {name:?} is defined twice");
+            }
+            if n.cidrs.is_empty() {
+                anyhow::bail!("geoip.network {name:?} has no cidrs");
+            }
+            crate::rules::parse_nets(&n.cidrs)
+                .map_err(|e| anyhow::anyhow!("geoip.network {name:?}: {e}"))?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -127,10 +162,47 @@ mod tests {
     }
 
     #[test]
+    fn named_networks_parse_and_validate() {
+        let cfg: crate::config::Config = toml::from_str(
+            r#"
+            [server]
+            upstream = "http://127.0.0.1:8080"
+            [[geoip.network]]
+            name = "office"
+            cidrs = ["192.168.10.0/24", "2001:db8:10::/48"]
+            [[geoip.network]]
+            name = "servers"
+            cidrs = ["10.20.0.0/16", "10.30.1.5"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.geoip.networks.len(), 2);
+        assert_eq!(cfg.geoip.networks[1].cidrs[1], "10.30.1.5");
+        cfg.geoip.validate().unwrap();
+        let bad = |nets: Vec<NamedNetwork>| {
+            GeoConfig {
+                networks: nets,
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err()
+            .to_string()
+        };
+        let n = |name: &str, cidrs: &[&str]| NamedNetwork {
+            name: name.into(),
+            cidrs: cidrs.iter().map(|c| c.to_string()).collect(),
+        };
+        assert!(bad(vec![n("x", &["10.0.0.0/33"])]).contains("bad IP/CIDR"));
+        assert!(bad(vec![n("", &["10.0.0.0/8"])]).contains("name"));
+        assert!(bad(vec![n("x", &[])]).contains("no cidrs"));
+        assert!(bad(vec![n("A", &["10.0.0.0/8"]), n("a", &["10.1.0.0/16"])]).contains("twice"));
+    }
+
+    #[test]
     fn bad_path_is_an_error() {
         let cfg = GeoConfig {
             country_db: Some("/nonexistent/x.mmdb".into()),
-            asn_db: None,
+            ..Default::default()
         };
         assert!(Geo::open(&cfg).is_err());
     }
