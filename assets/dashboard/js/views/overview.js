@@ -166,8 +166,9 @@ export function render(root, ctx) {
     k3.val.textContent = fmtInt(t.chl);
     mount(k3.spark, sparkline(ds(t.ser.challenged), 'var(--c-ai)'));
     const aiHits = Object.values((st.bot && st.bot.ai_crawlers) || {}).reduce((a, b) => a + b, 0);
-    const low = (st.totals && st.totals.low_signal_allowed) || 0;
-    k3.note.textContent = `${fmtNum(aiHits)} AI-crawler requests · ${fmtNum(low)} allowed with a low bot signal`;
+    // The AI-crawler table is global, and per-host statistics do not count low-signal allows (null).
+    const low = st.totals && st.totals.low_signal_allowed;
+    k3.note.textContent = `${fmtNum(aiHits)} AI-crawler requests${st.host ? ' (all hosts)' : ''}${low != null ? ` · ${fmtNum(low)} allowed with a low bot signal` : ''}`;
     k3.note.title = 'Allowed requests whose only finding was a low bot-suspicion score are counted here instead of being logged as events.';
     const w = st.latency.waf_us;
     k4.val.textContent = w.recent.count ? fmtUs(w.recent.p95) : w.count ? fmtUs(w.p95) : '—';
