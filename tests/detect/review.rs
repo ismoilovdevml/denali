@@ -206,7 +206,8 @@ fn zstd_bomb_and_abuse_are_capped() {
     let f = inspect(&capped, &r);
     assert!(f.iter().any(|x| x.rule_id == "proto-009"), "{:?}", ids(&f));
     assert!(score(&f) >= 5);
-    assert!(t.elapsed().as_millis() < 500, "bomb took {:?}", t.elapsed());
+    // Loose on purpose for shared CI runners (debug build); a full inflate would take far longer.
+    assert!(t.elapsed().as_millis() < 3000, "bomb took {:?}", t.elapsed());
     let f = inspect(&e, &r);
     assert!(f.iter().any(|x| x.rule_id == "proto-009"), "{:?}", ids(&f));
     // The same bomb from the real encoder.

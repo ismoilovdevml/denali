@@ -178,7 +178,9 @@ fn undecodable_or_bomb_is_flagged() {
     let f = inspect(&capped, &r);
     assert!(f.iter().any(|x| x.rule_id == "proto-009"), "{f:?}");
     assert!(score(&f) >= 5);
-    assert!(t.elapsed().as_millis() < 500, "bomb took {:?}", t.elapsed());
+    // Loose on purpose: a shared CI runner in a debug build takes ~0.6 s; inflating all 64 MiB
+    // would take tens of seconds, which is what this guards against.
+    assert!(t.elapsed().as_millis() < 3000, "bomb took {:?}", t.elapsed());
     let f = inspect(&e, &r);
     assert!(f.iter().any(|x| x.rule_id == "proto-009"), "{f:?}");
     // Operators can switch the rules off by id.
