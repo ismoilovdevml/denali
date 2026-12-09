@@ -244,14 +244,15 @@ export function toast(msg, isError) {
   setTimeout(() => t.remove(), isError ? 7000 : 3500);
 }
 
-/** Accessible confirm dialog. Resolves true/false. */
+/** Accessible confirm dialog. `text` is a string or a node (details such as a host list). Resolves true/false. */
 export function confirmBox(title, text, okLabel = 'Confirm', danger = false) {
   return new Promise((resolve) => {
     const prev = document.activeElement;
     const ok = h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), type: 'button', text: okLabel });
     const cancel = h('button', { class: 'btn', type: 'button', text: 'Cancel' });
     const card = h('div', { class: 'modal-card glass', role: 'dialog', 'aria-modal': 'true', 'aria-labelledby': 'mt' },
-      h('h2', { id: 'mt', text: title }), h('p', { class: 'muted', text }), h('div', { class: 'row' }, cancel, ok));
+      h('h2', { id: 'mt', text: title }), typeof text === 'string' ? h('p', { class: 'muted', text }) : text, h('div', { class: 'row' }, cancel, ok));
+    if (typeof text !== 'string') card.classList.add('wide');
     const m = h('div', { class: 'modal' }, card);
     const done = (v) => { m.remove(); document.removeEventListener('keydown', key, true); if (prev && prev.focus) prev.focus(); resolve(v); };
     const key = (e) => {

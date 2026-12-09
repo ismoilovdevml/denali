@@ -482,3 +482,13 @@ a.is-disabled { text-decoration: none; }
 .node-up { color: var(--ok); font-weight: 700; }
 .node-down { color: var(--c-block); font-weight: 700; }
 .crumb .role-chip { color: #fff; background: rgba(255, 255, 255, .2); }
+
+/* Enforcement scope, console-vs-file drift, exceptions. */
+.modal-card { max-height: calc(100vh - 40px); overflow: auto; }
+.modal-card.wide { width: min(620px, 100%); }
+.badge.drift { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn-t); border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); }
+.badge.pinned { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--muted); }
+.scope-list { margin: 0; padding-left: 18px; font-size: 13px; color: var(--ink2); display: flex; flex-direction: column; gap: 2px; }
+.scope-list .mono { overflow-wrap: anywhere; }
+.warn-box { padding: 10px 12px; border-radius: 12px; font-size: 13px; background: color-mix(in srgb, var(--c-block) 12%, transparent); color: var(--ink); }
+.host-modes td .seg { display: inline-flex; }

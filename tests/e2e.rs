@@ -177,6 +177,72 @@ paths = ["/admin*"]
 }
 
 #[tokio::test]
+async fn mode_per_host_and_route_with_console_layer() {
+    let (addr, state) = spawn_denali(
+        r#"
+[waf]
+mode = "monitor"
+[waf.host_mode]
+"pay.test" = "block"
+[[route]]
+hosts = ["*.route.test"]
+upstream = "http://127.0.0.1:1"
+mode = "block"
+[[rule]]
+id = "no-admin"
+action = "block"
+paths = ["/admin*"]
+"#,
+    )
+    .await;
+    let at = |host: &str| {
+        format!(
+            "GET /admin HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nAccept-Language: en\r\nConnection: close\r\n\r\n"
+        )
+    };
+    let status = |host: &'static str| {
+        let raw = at(host);
+        async move { send(addr, &raw).await.0 }
+    };
+    // Global monitor: forwarded. host_mode and route mode: blocked.
+    assert_eq!(status("app.test").await, 200);
+    assert_eq!(status("PAY.test:8080").await, 403);
+    assert_eq!(status("a.route.test").await, 403);
+    // A console host mode wins over the file's host_mode (monitor: forwarded).
+    state
+        .update_overrides(|o| {
+            o.host_modes.insert("pay.test".into(), Mode::Monitor);
+        })
+        .unwrap();
+    assert_eq!(status("pay.test").await, 200);
+    // ... and over a route's mode (the dead route upstream answers 502 = forwarded).
+    state
+        .update_overrides(|o| {
+            o.host_modes.insert("*.route.test".into(), Mode::Monitor);
+        })
+        .unwrap();
+    assert_eq!(status("a.route.test").await, 502);
+    // Reset to the file: blocked again.
+    state
+        .update_overrides(|o| {
+            o.reset("host_mode/pay.test");
+            o.reset("host_mode/*.route.test");
+        })
+        .unwrap();
+    assert_eq!(status("pay.test").await, 403);
+    assert_eq!(status("a.route.test").await, 403);
+    // A console global block leaves a host pinned to monitor alone.
+    state
+        .update_overrides(|o| {
+            o.mode = Some(Mode::Block);
+            o.host_modes.insert("app.test".into(), Mode::Monitor);
+        })
+        .unwrap();
+    assert_eq!(status("app.test").await, 200);
+    assert_eq!(status("other.test").await, 403);
+}
+
+#[tokio::test]
 async fn banned_ip_is_blocked() {
     let (addr, state) = spawn_denali("").await;
     state.bans.ban("127.0.0.1".parse().unwrap(), 60, "test");

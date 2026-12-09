@@ -114,8 +114,20 @@ pub enum CtlCmd {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ModeCmd {
+    /// The global mode, per-host / per-route modes and where each comes from.
     Get,
-    Set { mode: ModeArg },
+    /// Set the global mode, or with --host the mode of one host (exact or *.example.com).
+    /// A [[route]] is addressed by one of its host patterns.
+    Set {
+        mode: ModeArg,
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Drop the console's mode (global, or with --host that host's) so denali.toml applies.
+    Reset {
+        #[arg(long)]
+        host: Option<String>,
+    },
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy)]
@@ -420,19 +432,45 @@ pub async fn execute(
         CtlCmd::Mode { cmd } => {
             let v = match cmd {
                 ModeCmd::Get => c.get("/api/mode").await?,
-                ModeCmd::Set { mode } => {
+                ModeCmd::Set { mode, host } => {
                     let m = match mode {
                         ModeArg::Block => "block",
                         ModeArg::Monitor => "monitor",
                     };
-                    c.json(Method::PUT, "/api/mode", Some(json!({ "mode": m })))
-                        .await?
+                    c.json(
+                        Method::PUT,
+                        "/api/mode",
+                        Some(json!({ "mode": m, "host": host })),
+                    )
+                    .await?
+                }
+                ModeCmd::Reset { host: Some(h) } => {
+                    c.json(
+                        Method::PUT,
+                        "/api/mode",
+                        Some(json!({ "mode": null, "host": h })),
+                    )
+                    .await?
+                }
+                ModeCmd::Reset { host: None } => {
+                    // Nothing to reset is not an error: the file's mode already applies.
+                    match c
+                        .json(Method::DELETE, "/api/overrides?key=mode", None)
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(e)
+                            if e.downcast_ref::<ApiError>()
+                                .is_some_and(|a| a.status == 404) => {}
+                        Err(e) => return Err(e),
+                    }
+                    c.get("/api/mode").await?
                 }
             };
             if j {
                 pretty(out, &v)?;
             } else {
-                writeln!(out, "mode: {}", cell(&v["mode"]))?;
+                mode_text(&v, out)?;
             }
             Ok(())
         }
@@ -488,7 +526,36 @@ pub async fn execute(
                 "bans:        {}",
                 o["bans"].as_array().map_or(0, |a| a.len())
             )?;
+            let keys = |f: &str| -> String {
+                let k: Vec<String> = o[f]
+                    .as_object()
+                    .map(|m| m.keys().cloned().collect())
+                    .unwrap_or_default();
+                if k.is_empty() {
+                    "-".into()
+                } else {
+                    k.join(", ")
+                }
+            };
+            writeln!(out, "host modes:  {}", keys("host_modes"))?;
+            writeln!(out, "exceptions:  {}", keys("exclusions"))?;
             writeln!(out, "last change: {}", time(&o["updated_ms"]))?;
+            let drift: Vec<&Value> = v["drift"]
+                .as_array()
+                .map(|a| a.iter().filter(|d| d["differs"] == true).collect())
+                .unwrap_or_default();
+            if !drift.is_empty() {
+                writeln!(out, "overrides denali.toml:")?;
+                for d in drift {
+                    writeln!(
+                        out,
+                        "  {}: {} (denali.toml: {})",
+                        cell(&d["key"]),
+                        cell(&d["console"]),
+                        cell(&d["file"])
+                    )?;
+                }
+            }
             Ok(())
         }
         CtlCmd::Reload => {
@@ -845,6 +912,34 @@ fn who(s: &Value) -> String {
     }
     w.push(')');
     w
+}
+
+/// `mode get` / `mode set` as text: the global mode on the first line, then one line per host
+/// or route with its own mode.
+fn mode_text(v: &Value, out: &mut dyn Write) -> anyhow::Result<()> {
+    let mut line = format!("mode: {}", cell(&v["mode"]));
+    if !v["console_mode"].is_null() && v["console_mode"] != v["file_mode"] {
+        line.push_str(&format!(
+            " (set in the console; denali.toml says {})",
+            cell(&v["file_mode"])
+        ));
+    }
+    writeln!(out, "{line}")?;
+    for x in v["explicit"].as_array().into_iter().flatten() {
+        let from = match (x["kind"].as_str(), x["source"].as_str()) {
+            (Some("route"), _) => format!("[[route]] {}", cell(&x["route"])),
+            (_, Some("console")) if x["file"].is_null() => "console".to_string(),
+            (_, Some("console")) => format!("console; denali.toml says {}", cell(&x["file"])),
+            _ => "denali.toml".to_string(),
+        };
+        writeln!(
+            out,
+            "  {}: {} ({from})",
+            cell(&x["pattern"]),
+            cell(&x["mode"])
+        )?;
+    }
+    Ok(())
 }
 
 async fn status(c: &Client, j: bool, out: &mut dyn Write) -> anyhow::Result<()> {

@@ -7,7 +7,7 @@ events, exports and API tokens. It is part of the `denali` binary; there is noth
 denali ctl login                         check a server and token, save them (0600)
 denali ctl logout [--revoke]             forget them (and revoke the token on the server)
 denali ctl status                        version, uptime, mode, traffic, who you are
-denali ctl mode get | set block|monitor
+denali ctl mode get | set block|monitor [--host H] | reset [--host H]
 denali ctl bans list | add <ip> [--ttl 2h] [--reason ...] | rm <ip>
 denali ctl rules list | show <id> | apply <file.toml> | dry-run <file.toml> | rm <id>
 denali ctl overrides show
@@ -76,6 +76,13 @@ requests:  1,204,551 total, 3,190 blocked (0.26%), 412 challenged, 77 logged
 bans:      4 active
 cluster:   node edge-1, 3 live node(s)
 
+$ denali ctl mode set block --host app.example.com
+mode: monitor
+  app.example.com: block (console)
+  *.int.example.com: monitor (denali.toml)
+
+$ denali ctl mode reset --host app.example.com    # back to denali.toml / the global mode
+
 $ denali ctl bans add 203.0.113.7 --ttl 6h --reason "credential stuffing"
 banned 203.0.113.7 (6h 0m)
 
@@ -114,5 +121,5 @@ files included) and the security report as XLSX or PDF; files are created with m
 ## What each command needs
 
 `status`, `mode get`, `bans list`, `rules list|show`, `overrides show`, `events`, `sinks` and `tokens`
-work for every role; `bans add|rm`, `mode set`, `rules apply|dry-run|rm`, `audit export` and `report`
+work for every role; `bans add|rm`, `mode set|reset`, `rules apply|dry-run|rm`, `audit export` and `report`
 need operator; `reload` and `sessions list` need admin. See the [role matrix](api.md#role-matrix).

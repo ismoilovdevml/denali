@@ -4,8 +4,10 @@
 
 use crate::config::Config;
 use crate::core::{Action, Mode};
+use crate::detect::Exclusion;
 use crate::rules::RuleConfig;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::IpAddr;
@@ -49,6 +51,65 @@ pub struct Overrides {
     pub rules: Vec<RuleConfig>,
     /// Bans made from the console.
     pub bans: Vec<SavedBan>,
+    /// Mode per host pattern (exact host or `*.example.com`), layered over `waf.host_mode`.
+    pub host_modes: BTreeMap<String, Mode>,
+    /// Detection exceptions made in the console, by id; added to `[[detect.exclusion]]`.
+    pub exclusions: BTreeMap<String, Exclusion>,
+}
+
+impl BotOverrides {
+    /// The on/off settings: (name, console value, value in this bot config).
+    fn switches(&self, file: &crate::bot::BotConfig) -> [(&'static str, Option<bool>, bool); 7] {
+        [
+            ("challenge_all", self.challenge_all, file.challenge_all),
+            (
+                "heuristics_enabled",
+                self.heuristics_enabled,
+                file.heuristics_enabled,
+            ),
+            (
+                "challenge_enabled",
+                self.challenge_enabled,
+                file.challenge_enabled,
+            ),
+            ("trap_enabled", self.trap_enabled, file.trap_enabled),
+            (
+                "scanner_enabled",
+                self.scanner_enabled,
+                file.scanner_enabled,
+            ),
+            (
+                "rate_limit_enabled",
+                self.rate_limit_enabled,
+                file.rate_limit_enabled,
+            ),
+            (
+                "block_scanner_agents",
+                self.block_scanner_agents,
+                file.block_scanner_agents,
+            ),
+        ]
+    }
+
+    fn switch_mut(&mut self, name: &str) -> Option<&mut Option<bool>> {
+        Some(match name {
+            "challenge_all" => &mut self.challenge_all,
+            "heuristics_enabled" => &mut self.heuristics_enabled,
+            "challenge_enabled" => &mut self.challenge_enabled,
+            "trap_enabled" => &mut self.trap_enabled,
+            "scanner_enabled" => &mut self.scanner_enabled,
+            "rate_limit_enabled" => &mut self.rate_limit_enabled,
+            "block_scanner_agents" => &mut self.block_scanner_agents,
+            _ => return None,
+        })
+    }
+}
+
+/// The mode `denali.toml` alone gives this host pattern.
+fn file_mode_for(file: &Config, host: &str) -> Mode {
+    file.mode_override(host)
+        .map(|(m, _)| m)
+        .unwrap_or(file.waf.mode)
 }
 
 impl Overrides {
@@ -57,6 +118,110 @@ impl Overrides {
             && self.bot == BotOverrides::default()
             && self.rules.is_empty()
             && self.bans.is_empty()
+            && self.host_modes.is_empty()
+            && self.exclusions.is_empty()
+    }
+
+    /// Every value the console sets in place of a `denali.toml` value, with the file's value:
+    /// `{key, label, file, console, differs}`. `differs` = the console value is not what the file
+    /// says (the file is overridden); a console value equal to the file still pins it, so a later
+    /// edit of the file does not take effect until the key is reset. `key` is what
+    /// [`Overrides::reset`] takes. Console rules, bans and exceptions add to the file instead of
+    /// replacing a value and are not listed.
+    pub fn drift(&self, file: &Config) -> Vec<Value> {
+        let mut out = Vec::new();
+        let mut item = |key: String, label: String, file: Value, console: Value| {
+            let differs = file != console;
+            out.push(json!({ "key": key, "label": label, "file": file, "console": console, "differs": differs }));
+        };
+        if let Some(m) = self.mode {
+            item(
+                "mode".into(),
+                "Enforcement mode".into(),
+                json!(file.waf.mode),
+                json!(m),
+            );
+        }
+        for (h, m) in &self.host_modes {
+            item(
+                format!("host_mode/{h}"),
+                format!("Mode for {h}"),
+                json!(file_mode_for(file, h)),
+                json!(m),
+            );
+        }
+        let b = &self.bot;
+        for (name, console, from_file) in b.switches(&file.bot) {
+            if let Some(v) = console {
+                item(
+                    format!("bot.{name}"),
+                    format!("bot.{name}"),
+                    json!(from_file),
+                    json!(v),
+                );
+            }
+        }
+        if let Some(a) = b.ai_default_action {
+            item(
+                "bot.ai_default_action".into(),
+                "Default AI crawler policy".into(),
+                json!(file.bot.ai_default_action),
+                json!(a),
+            );
+        }
+        for (name, a) in &b.ai_crawlers {
+            let f = file
+                .bot
+                .ai_crawlers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|x| *x.1)
+                .unwrap_or(file.bot.ai_default_action);
+            item(
+                format!("ai/{name}"),
+                format!("AI policy for {name}"),
+                json!(f),
+                json!(a),
+            );
+        }
+        out
+    }
+
+    /// Drop one console value so the file's applies again. Keys: `mode`, `host_mode/<host>`,
+    /// `bot.<setting>`, `ai/<agent>`, `rule/<id>`, `exclusion/<id>`. False = nothing was set.
+    pub fn reset(&mut self, key: &str) -> bool {
+        if key == "mode" {
+            return self.mode.take().is_some();
+        }
+        if let Some(h) = key.strip_prefix("host_mode/") {
+            let h = crate::config::normalize_host_pattern(h).unwrap_or_else(|_| h.to_string());
+            return self.host_modes.remove(&h).is_some();
+        }
+        if key == "bot.ai_default_action" {
+            return self.bot.ai_default_action.take().is_some();
+        }
+        if let Some(f) = key.strip_prefix("bot.") {
+            return self
+                .bot
+                .switch_mut(f)
+                .is_some_and(|slot| slot.take().is_some());
+        }
+        if let Some(name) = key.strip_prefix("ai/") {
+            let n = self.bot.ai_crawlers.len();
+            self.bot
+                .ai_crawlers
+                .retain(|k, _| !k.eq_ignore_ascii_case(name));
+            return self.bot.ai_crawlers.len() != n;
+        }
+        if let Some(id) = key.strip_prefix("rule/") {
+            let n = self.rules.len();
+            self.rules.retain(|r| r.id != id);
+            return self.rules.len() != n;
+        }
+        if let Some(id) = key.strip_prefix("exclusion/") {
+            return self.exclusions.remove(id).is_some();
+        }
+        false
     }
 
     /// Layer the overrides over a config loaded from the file.
@@ -64,6 +229,12 @@ impl Overrides {
         if let Some(m) = self.mode {
             cfg.waf.mode = m;
         }
+        for (h, m) in &self.host_modes {
+            cfg.waf.host_mode.insert(h.clone(), *m);
+        }
+        cfg.detect
+            .exclusion
+            .extend(self.exclusions.values().cloned());
         let b = &self.bot;
         let bc = &mut cfg.bot;
         let set = |dst: &mut bool, v: Option<bool>| {
@@ -186,6 +357,72 @@ mod tests {
         assert_eq!(cfg.bot.ai_crawlers.len(), 1);
         assert_eq!(cfg.bot.ai_crawlers["GPTBot"], Action::Challenge);
         assert_eq!(cfg.rules.last().unwrap().id, "ui-1");
+    }
+
+    #[test]
+    fn drift_reports_file_vs_console_and_reset_restores_the_file() {
+        let file = Config::parse(
+            "[server]\nupstream = \"http://d:1\"\n[waf]\nmode = \"monitor\"\n[waf.host_mode]\n\"pay.example.com\" = \"block\"\n[bot]\nchallenge_all = false\n",
+        )
+        .unwrap();
+        let mut ov = Overrides {
+            mode: Some(Mode::Block),
+            host_modes: [
+                ("pay.example.com".to_string(), Mode::Monitor),
+                ("app.example.com".to_string(), Mode::Monitor),
+            ]
+            .into(),
+            bot: BotOverrides {
+                challenge_all: Some(true),
+                trap_enabled: Some(true),
+                ..Default::default()
+            },
+            exclusions: [(
+                "ex-1".to_string(),
+                Exclusion {
+                    paths: vec!["/a".into()],
+                    rules: vec!["xss-*".into()],
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let d = ov.drift(&file);
+        let get = |k: &str| d.iter().find(|x| x["key"] == k).cloned().unwrap();
+        assert_eq!(get("mode")["file"], "monitor");
+        assert_eq!(get("mode")["console"], "block");
+        assert_eq!(get("mode")["differs"], true);
+        assert_eq!(get("host_mode/pay.example.com")["file"], "block");
+        // A host the file does not name inherits the file's global mode: same as the console.
+        assert_eq!(get("host_mode/app.example.com")["file"], "monitor");
+        assert_eq!(get("host_mode/app.example.com")["differs"], false);
+        assert_eq!(get("bot.challenge_all")["differs"], true);
+        assert_eq!(get("bot.trap_enabled")["differs"], false, "default is on");
+        assert_eq!(d.len(), 5);
+
+        let mut cfg = file.clone();
+        ov.apply(&mut cfg);
+        assert_eq!(cfg.waf.mode, Mode::Block);
+        assert_eq!(
+            cfg.mode_override("pay.example.com").unwrap().0,
+            Mode::Monitor
+        );
+        assert_eq!(cfg.detect.exclusion.len(), 1);
+
+        assert!(ov.reset("mode"));
+        assert!(!ov.reset("mode"), "already reset");
+        assert!(ov.reset("host_mode/PAY.example.com"));
+        assert!(ov.reset("bot.challenge_all"));
+        assert!(!ov.reset("bot.nope"));
+        assert!(ov.reset("exclusion/ex-1"));
+        let mut cfg = file.clone();
+        ov.apply(&mut cfg);
+        assert_eq!(cfg.waf.mode, Mode::Monitor);
+        assert_eq!(cfg.mode_override("pay.example.com").unwrap().0, Mode::Block);
+        assert!(!cfg.bot.challenge_all);
+        assert!(cfg.detect.exclusion.is_empty());
+        assert_eq!(ov.drift(&file).len(), 2);
     }
 
     #[test]

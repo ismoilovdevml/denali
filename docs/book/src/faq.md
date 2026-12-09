@@ -40,8 +40,11 @@ Yes. Give them the same `bot.challenge_secret`. To share bans and console change
 
 **Where are console changes stored?**
 In `admin.state_file` (default `denali-console.json` next to the audit log). They are layered over
-`denali.toml` at start-up and on every reload. `DELETE /api/overrides?section=all|mode|bot|rules|bans`
-removes them.
+`denali.toml` at start-up and on every reload, and win over it. **Settings → Protection** lists every
+value that differs from `denali.toml` ("overrides denali.toml") with a **Reset to file** action, as do
+`GET /api/overrides` (`drift`) and `denali ctl overrides show`.
+`DELETE /api/overrides?key=<key>` resets one value;
+`DELETE /api/overrides?section=all|mode|host_modes|bot|rules|exclusions|bans` removes a whole section.
 
 **Does Denali send data anywhere?**
 No telemetry. Outbound connections: your upstreams, cluster peers if configured, and (installer only)

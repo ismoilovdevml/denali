@@ -22,9 +22,11 @@ provider end). Everything else needs a **restart**: listener addresses and conne
 `[server]`, `[admin]`, `[audit]` (log file, sinks, redaction, statistics), `[cluster]`, and the
 session limits in `[auth]`.
 
-Changes made in the web console (mode, bot and AI policy, console rules, console bans) are stored in
-the console state file and layered over this file at start-up and on every reload, see
-`admin.state_file`. With `[cluster]` they are replicated to every node.
+Changes made in the web console (mode and per-host mode, bot and AI policy, console rules and
+exceptions, console bans) are stored in the console state file and layered over this file at
+start-up and on every reload, see `admin.state_file`. They win over this file: **Settings →
+Protection** marks every console value that differs from it ("overrides denali.toml") and can reset
+it to the file. With `[cluster]` they are replicated to every node.
 
 ## `[server]`
 
@@ -107,12 +109,14 @@ it follows the largest `inspect_body_bytes` here, so compressed bodies get the s
 | `hosts` | required | Exact hosts or "*.example.com" wildcards. |
 | `upstream` | required | One URL or a list (round-robin with health checks). |
 | `upstream_http2` | unset | Overrides `server.upstream_http2` for this route. |
+| `mode` | unset | `"block"` or `"monitor"` for these hosts; unset = `waf.mode`. A matching `waf.host_mode` entry (file or console) wins over it. |
 
 ## `[waf]`
 
 | Key | Default | Meaning |
 |---|---|---|
-| `mode` | `"block"` | `"block"` or `"monitor"` (log what would be blocked or challenged, forward everything, no automatic bans) |
+| `mode` | `"block"` | `"block"` or `"monitor"` (log what would be blocked or challenged, forward everything, no automatic bans). Hosts with a mode of their own (`host_mode`, `[[route]] mode`) are not affected. |
+| `host_mode` | `{}` | Mode per Host header: `"app.example.com" = "block"`, `"*.example.org" = "monitor"`. An exact host wins over a wildcard, the longest wildcard over a shorter one, and any entry here over the `mode` of a `[[route]]`. Hosts not listed follow the route's mode, else `mode`. Keys are matched case-insensitively, without the port. |
 | `block_threshold` | `5` | Anomaly score at or above which a request is blocked. |
 | `log_threshold` | `4` | Score at or above which a request is logged (but allowed). Any finding other than a low-signal `bot-suspicion` notice is logged regardless of its score; a request whose only findings are such notices is logged only when their total reaches this threshold. Default 4: above the largest suspicion score (3), so plain HTTP-library traffic (okhttp, axios, Dart) is counted as allowed instead of flooding the audit log. |
 
@@ -172,13 +176,20 @@ Drops findings of some rules on some paths, instead of disabling a rule everywhe
 | `paths` | `[]` | `*` globs on the normalized path. Matched **case-sensitively** (`/Admin` is not `/admin`): an exclusion switches checks off, so it must not widen to other spellings. If your backend routes case-insensitively, list each spelling you need. |
 | `rules` | `[]` | Rule ids, `*` globs allowed (`xss-*`). |
 | `locations` | `[]` | Optional: `body:content`, `query:q`, `header:x-note`, `cookie:theme`, `path`; a bare `body` means every body parameter. Empty = every location. |
+| `hosts` | `[]` | Only on these Host headers (exact or `*.example.com`, case-insensitive, port ignored); empty = every host. |
+| `description` | `""` | Free text shown in the console (why the exception exists). |
 
 ```toml
 [[detect.exclusion]]
 paths = ["/api/posts*"]
 rules = ["xss-*"]
 locations = ["body:content"]
+hosts = ["cms.example.com"]
 ```
+
+Exceptions can also be made in the console from an event (**Create exception…** in the event
+details): they are stored with the other console changes, listed under **Rules & Policies →
+Detection exceptions**, and can be copied as TOML into this file.
 
 ## `[bot]`
 

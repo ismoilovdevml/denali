@@ -44,6 +44,14 @@ impl Config {
 
     /// Fill settings derived from others when they are not set explicitly.
     fn resolve(&mut self) {
+        // `waf.host_mode` keys are compared normalized (lowercase, no port or trailing dot).
+        if !self.waf.host_mode.is_empty() {
+            let hm = std::mem::take(&mut self.waf.host_mode);
+            self.waf.host_mode = hm
+                .into_iter()
+                .map(|(k, v)| (normalize_host_pattern(&k).unwrap_or(k), v))
+                .collect();
+        }
         // A compressed body gets the same room as the same body sent plain: a 600 KiB JSON must
         // not pass plain and fail with proto-009 when gzip-encoded.
         if self.detect.max_decompressed_bytes.is_none() {
@@ -74,6 +82,9 @@ impl Config {
         }
         crate::rules::parse_nets(&self.server.trusted_proxies)
             .map_err(|e| anyhow::anyhow!("server.trusted_proxies: {e}"))?;
+        for k in self.waf.host_mode.keys() {
+            normalize_host_pattern(k).map_err(|e| anyhow::anyhow!("waf.host_mode: {e}"))?;
+        }
         if let Some(t) = &self.tls {
             t.entries()?;
         }
@@ -109,6 +120,32 @@ impl Config {
             .position(|r| r.hosts.iter().any(|x| host_matches(x, &h)))
     }
 
+    /// The mode set for this Host header specifically, and where it comes from: a matching
+    /// `waf.host_mode` entry (exact host first, then the longest `*.` wildcard), else the `mode`
+    /// of the `[[route]]` serving it. None = the global `waf.mode` applies.
+    pub fn mode_override(&self, host: &str) -> Option<(Mode, ModeSource)> {
+        let hm = &self.waf.host_mode;
+        if hm.is_empty() && self.routes.iter().all(|r| r.mode.is_none()) {
+            return None;
+        }
+        let h = crate::net::host::normalized_host(host);
+        if let Some(m) = hm.get(&h) {
+            return Some((*m, ModeSource::Host(h)));
+        }
+        let wild = hm
+            .iter()
+            .filter(|(p, _)| p.starts_with("*.") && host_matches(p, &h))
+            .max_by_key(|(p, _)| p.len());
+        if let Some((p, m)) = wild {
+            return Some((*m, ModeSource::Host(p.clone())));
+        }
+        let i = self
+            .routes
+            .iter()
+            .position(|r| r.hosts.iter().any(|x| host_matches(x, &h)))?;
+        self.routes[i].mode.map(|m| (m, ModeSource::Route(i)))
+    }
+
     /// Upstream list for a Host header.
     pub fn upstream_for(&self, host: &str) -> &Upstreams {
         match self.route_for(host) {
@@ -118,7 +155,41 @@ impl Config {
     }
 }
 
-fn host_matches(pattern: &str, host: &str) -> bool {
+/// Where a per-host mode comes from (see [`Config::mode_override`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModeSource {
+    /// A `waf.host_mode` key (as normalized).
+    Host(String),
+    /// The `[[route]]` at this index.
+    Route(usize),
+}
+
+/// A Host pattern as used in `waf.host_mode` keys: an exact host or `*.example.com`, lowercase,
+/// no port, no trailing dot. Err = a user-facing reason.
+pub fn normalize_host_pattern(p: &str) -> Result<String, String> {
+    let raw = p.trim();
+    if raw.contains(['/', '@', ' ', '?', '#']) {
+        return Err(format!(
+            "{p:?}: expected a host name or *.example.com (no scheme, path or spaces)"
+        ));
+    }
+    let n = crate::net::host::normalized_host(raw);
+    let body = n.strip_prefix("*.").unwrap_or(&n);
+    if body.is_empty()
+        || n.len() > 253
+        || !body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.:_".contains(&b))
+    {
+        return Err(format!(
+            "{p:?}: expected a host name or *.example.com (no scheme, path or spaces)"
+        ));
+    }
+    Ok(n)
+}
+
+/// `pattern` (exact or `*.suffix`) against an already normalized host.
+pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
     let p = crate::net::host::normalized_host(pattern);
     if let Some(suffix) = p.strip_prefix("*.") {
         host.ends_with(&format!(".{suffix}"))
@@ -400,6 +471,10 @@ pub struct WafConfig {
     /// Default 4: above the largest suspicion score (3), so plain HTTP-library traffic
     /// (okhttp, axios, Dart) is counted as allowed instead of flooding the audit log.
     pub log_threshold: u32,
+    /// Mode per Host header: `"app.example.com" = "block"`, `"*.example.org" = "monitor"`.
+    /// An exact host wins over a wildcard, the longest wildcard over a shorter one, and any entry
+    /// here over the `mode` of a `[[route]]`. Hosts not listed follow the route's mode, else `mode`.
+    pub host_mode: std::collections::BTreeMap<String, Mode>,
 }
 
 impl Default for WafConfig {
@@ -408,6 +483,7 @@ impl Default for WafConfig {
             mode: Mode::Block,
             block_threshold: 5,
             log_threshold: 4,
+            host_mode: Default::default(),
         }
     }
 }
@@ -421,6 +497,10 @@ pub struct RouteConfig {
     /// Overrides `server.upstream_http2` for this route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_http2: Option<bool>,
+    /// `"block"` or `"monitor"` for these hosts; unset = `waf.mode`. A matching `waf.host_mode`
+    /// entry (file or console) wins over it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<Mode>,
 }
 
 #[cfg(test)]
@@ -542,6 +622,66 @@ mod tests {
         assert_eq!(s.body_timeout_secs, 120);
         assert!(s.min_body_rate_bytes > 0, "slowloris floor stays on");
         assert_eq!(s.uninspected_body, UninspectedPolicy::Block);
+    }
+
+    #[test]
+    fn per_host_mode_precedence() {
+        let c = Config::parse(
+            r#"
+[server]
+upstream = "http://d:1"
+[waf]
+mode = "monitor"
+[waf.host_mode]
+"Pay.Example.com." = "block"
+"*.example.com" = "block"
+"*.int.example.com" = "monitor"
+[[route]]
+hosts = ["*.example.com", "shop.example.org"]
+upstream = "http://r:1"
+mode = "monitor"
+[[route]]
+hosts = ["api.example.org"]
+upstream = "http://r:2"
+mode = "block"
+[[route]]
+hosts = ["plain.example.org"]
+upstream = "http://r:3"
+"#,
+        )
+        .unwrap();
+        let m = |h: &str| c.mode_override(h).map(|(m, _)| m);
+        // Exact host_mode key, normalized from the file spelling.
+        assert_eq!(
+            c.mode_override("pay.example.com:8443"),
+            Some((Mode::Block, ModeSource::Host("pay.example.com".into())))
+        );
+        // Longest wildcard wins.
+        assert_eq!(
+            c.mode_override("db.int.example.com"),
+            Some((Mode::Monitor, ModeSource::Host("*.int.example.com".into())))
+        );
+        // host_mode beats the route's mode.
+        assert_eq!(m("www.example.com"), Some(Mode::Block));
+        // Route mode when no host_mode entry matches.
+        assert_eq!(m("shop.example.org"), Some(Mode::Monitor));
+        assert_eq!(
+            c.mode_override("API.example.org"),
+            Some((Mode::Block, ModeSource::Route(1)))
+        );
+        // A route without mode and an unrouted host follow the global mode.
+        assert_eq!(m("plain.example.org"), None);
+        assert_eq!(m("other.test"), None);
+        let bad = |t: &str| {
+            Config::parse(&format!(
+                "[server]\nupstream = \"http://d:1\"\n[waf.host_mode]\n{t}\n"
+            ))
+            .is_err()
+        };
+        assert!(bad("\"a b\" = \"block\""));
+        assert!(bad("\"a.test\" = \"off\""));
+        assert!(bad("\"*.\" = \"block\""));
+        assert!(!bad("\"*.a.test\" = \"block\""));
     }
 
     #[test]

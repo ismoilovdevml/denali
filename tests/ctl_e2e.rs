@@ -182,8 +182,50 @@ async fn ctl_drives_a_real_admin_api() {
     assert!(r.ok && r.out.contains("mode: monitor"), "{}", r.out);
     assert_eq!(state.mode(), denali::core::Mode::Monitor);
     let r = ctl(&["--config", cfg, "mode", "get"]).await;
-    assert_eq!(r.out.trim(), "mode: monitor");
-    ctl(&["--config", cfg, "mode", "set", "block"]).await;
+    assert_eq!(
+        r.out.trim(),
+        "mode: monitor (set in the console; denali.toml says block)"
+    );
+    // Per host: set, shown with its source, reset.
+    let r = ctl(&[
+        "--config",
+        cfg,
+        "mode",
+        "set",
+        "block",
+        "--host",
+        "Pay.Example.com",
+    ])
+    .await;
+    assert!(
+        r.ok && r.out.contains("  pay.example.com: block (console)"),
+        "{}",
+        r.out
+    );
+    assert_eq!(
+        state.mode_for(&state.cfg.load(), "pay.example.com:443"),
+        denali::core::Mode::Block
+    );
+    assert_eq!(
+        state.mode_for(&state.cfg.load(), "other.example.com"),
+        denali::core::Mode::Monitor
+    );
+    let r = ctl(&[
+        "--config",
+        cfg,
+        "mode",
+        "reset",
+        "--host",
+        "pay.example.com",
+    ])
+    .await;
+    assert!(r.ok && !r.out.contains("pay.example.com"), "{}", r.out);
+    // Setting the file's value drops the console value instead of pinning it.
+    let r = ctl(&["--config", cfg, "mode", "set", "block"]).await;
+    assert_eq!(r.out.trim(), "mode: block");
+    assert!(state.overrides.lock().mode.is_none());
+    let r = ctl(&["--config", cfg, "mode", "reset"]).await;
+    assert!(r.ok, "{:?}", r.error);
 
     // tokens create: the token alone on stdout.
     let r = ctl(&[

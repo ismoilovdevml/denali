@@ -418,12 +418,21 @@ impl Admin {
             }
             (&Method::GET, "/api/overrides") => json_ok(&console::overrides_json(st)),
             (&Method::DELETE, "/api/overrides") => {
-                let section = parse_query(&query)
-                    .into_iter()
-                    .find(|(k, _)| k == "section")
-                    .map(|(_, v)| v)
-                    .unwrap_or_else(|| "all".into());
-                console::clear_overrides(st, &section, &actor).await
+                let q = parse_query(&query);
+                let get = |n: &str| q.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+                match get("key") {
+                    Some(key) => console::reset_override(st, &key, &actor).await,
+                    None => {
+                        let section = get("section").unwrap_or_else(|| "all".into());
+                        console::clear_overrides(st, &section, &actor).await
+                    }
+                }
+            }
+            (&Method::POST, "/api/exclusions") => console::create_exclusion(st, req, &actor).await,
+            (&Method::POST, "/api/exclusions/dry-run") => console::exclusion_dry_run(st, req).await,
+            (&Method::DELETE, p) if p.starts_with("/api/exclusions/") => {
+                let id = percent_decode(&p["/api/exclusions/".len()..]);
+                console::delete_exclusion(st, &id, &actor).await
             }
             (&Method::DELETE, p) if p.starts_with("/api/bans/") => {
                 let raw = percent_decode(&p["/api/bans/".len()..]);
@@ -446,28 +455,8 @@ impl Admin {
                     err(StatusCode::NOT_FOUND, "IP is not banned")
                 }
             }
-            (&Method::GET, "/api/mode") => json_ok(&json!({ "mode": st.mode() })),
-            (&Method::PUT, "/api/mode") => {
-                #[derive(Deserialize)]
-                struct M {
-                    mode: Mode,
-                }
-                let m: M = match read_json(req).await {
-                    Ok(m) => m,
-                    Err(r) => return r,
-                };
-                let old = st.mode();
-                if let Err(e) = st.update_overrides(|o| o.mode = Some(m.mode)) {
-                    return err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("could not save: {e}"),
-                    );
-                }
-                st.audit
-                    .record_admin(&actor, "mode", json!({ "from": old, "to": m.mode }))
-                    .await;
-                json_ok(&json!({ "mode": st.mode() }))
-            }
+            (&Method::GET, "/api/mode") => json_ok(&console::mode_json(st)),
+            (&Method::PUT, "/api/mode") => console::set_mode(st, req, &actor).await,
             (&Method::POST, "/api/reload") => {
                 let s = st.clone();
                 let r = tokio::task::spawn_blocking(move || s.reload()).await;

@@ -81,12 +81,20 @@ pub enum Overflow {
 /// Drop findings of `rules` (ids, `*` globs allowed) on requests whose normalized path matches one
 /// of `paths` (`*` globs, case-sensitive: `/Admin` is not `/admin`). `locations` (optional) narrows it to parameters: `body:content`,
 /// `query:q`, `header:x-note`, `cookie:theme`, `path`; a bare `body` means every body parameter.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// `hosts` (optional) narrows it to Host headers: exact names or `*.example.com`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Exclusion {
     pub paths: Vec<String>,
     pub rules: Vec<String>,
     pub locations: Vec<String>,
+    /// Only on these Host headers (exact or `*.example.com`, case-insensitive, port ignored);
+    /// empty = every host.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
+    /// Free text shown in the console (why the exception exists).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub description: String,
 }
 
 impl Default for DetectConfig {
@@ -431,6 +439,8 @@ enum LocKind {
 /// location matchers.
 struct CompiledExclusion {
     paths: Vec<String>,
+    /// Normalized host patterns; empty = every host.
+    hosts: Vec<String>,
     /// Indexed by `Rule as usize`.
     rules: Vec<bool>,
     locations: Vec<(LocKind, Option<String>)>,
@@ -481,9 +491,24 @@ impl CompiledExclusion {
             .collect();
         Self {
             paths: x.paths.iter().map(|p| p.trim().to_string()).collect(),
+            hosts: x
+                .hosts
+                .iter()
+                .map(|h| crate::net::host::normalized_host(h.trim()))
+                .filter(|h| !h.is_empty())
+                .collect(),
             rules,
             locations,
         }
+    }
+
+    fn applies(&self, path: &str, host: &str) -> bool {
+        self.paths.iter().any(|p| glob(p, path))
+            && (self.hosts.is_empty()
+                || self
+                    .hosts
+                    .iter()
+                    .any(|p| crate::config::host_matches(p, host)))
     }
 
     fn covers(&self, rule: Rule, loc: &Location) -> bool {
@@ -509,6 +534,37 @@ impl CompiledExclusion {
                     (Some(_), None) => false,
                 }
         })
+    }
+}
+
+/// One `[[detect.exclusion]]` checked against stored findings (console dry runs): the engine's
+/// own matching, without a request body.
+pub struct ExclusionMatcher(CompiledExclusion);
+
+impl ExclusionMatcher {
+    pub fn new(x: &Exclusion) -> Self {
+        Self(CompiledExclusion::new(x))
+    }
+
+    /// Detection rule ids (of the catalog) this exclusion names.
+    pub fn rule_ids(&self) -> Vec<&'static str> {
+        Rule::ALL
+            .iter()
+            .filter(|r| self.0.rules[**r as usize])
+            .map(|r| r.id())
+            .collect()
+    }
+
+    /// True if the exclusion drops a finding of `rule_id` at `loc` on a request to `host` with
+    /// this raw path. Ids outside the detection catalog (custom rules, bot checks) never match.
+    pub fn drops(&self, host: &str, raw_path: &str, rule_id: &str, loc: &Location) -> bool {
+        let Some(r) = Rule::ALL.iter().find(|r| r.id() == rule_id) else {
+            return false;
+        };
+        self.0.applies(
+            &body::normalize_path(raw_path),
+            &crate::net::host::normalized_host(host),
+        ) && self.0.covers(*r, loc)
     }
 }
 
@@ -627,11 +683,21 @@ impl Engine {
                     && path.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())
             }),
             deadline,
-            excl: self
-                .exclusions
-                .iter()
-                .filter(|x| x.paths.iter().any(|p| glob(p, &path)))
-                .collect(),
+            excl: if self.exclusions.is_empty() {
+                Vec::new()
+            } else {
+                let host = crate::net::host::normalized_host(
+                    req.headers
+                        .get(http::header::HOST)
+                        .and_then(|h| h.to_str().ok())
+                        .or_else(|| req.uri.host())
+                        .unwrap_or(""),
+                );
+                self.exclusions
+                    .iter()
+                    .filter(|x| x.applies(&path, &host))
+                    .collect()
+            },
             budget_hit: false,
         };
         let mut proto = Vec::new();

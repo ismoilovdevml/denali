@@ -599,6 +599,7 @@ fn cms_engine() -> Engine {
             paths: vec!["/api/posts*".into()],
             rules: vec!["xss-*".into()],
             locations: vec!["body:content".into()],
+            ..Default::default()
         }],
         ..no_budget()
     })
@@ -667,6 +668,7 @@ fn per_path_exclusions() {
             paths: vec!["/api/posts*".into()],
             rules: vec!["xss-*".into()],
             locations: vec![],
+            ..Default::default()
         }],
         ..no_budget()
     });

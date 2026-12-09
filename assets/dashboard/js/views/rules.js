@@ -30,18 +30,41 @@ function exprOf(r) {
   return parts.join(' AND ') || '(no conditions)';
 }
 
+// ---------------------------------------------------------------- exceptions from an event
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** `/api/v1/items/796` -> `/api/v1/items/*`: numeric, UUID and long hex segments become `*`. */
+export function pathGlob(p) {
+  return String(p || '/').split('?')[0].split('/').map((s) => (/^\d+$/.test(s) || UUID.test(s) || /^[0-9a-f]{16,}$/i.test(s) ? '*' : s)).join('/');
+}
+const hostOnly = (host) => String(host || '').replace(/^\[([^\]]+)\](:\d+)?$/, '$1').replace(/:\d+$/, '').toLowerCase();
+/** A finding location as `[[detect.exclusion]] locations` spells it. */
+function locSpec(l) {
+  if (!l || l.kind === 'connection') return '';
+  if (l.kind === 'path') return 'path';
+  return l.name ? `${l.kind}:${l.name}` : l.kind;
+}
+const uniq = (a) => [...new Set(a)];
+const slug = (s) => String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+const listOf = (v) => String(v || '').split(',').map((x) => x.trim()).filter(Boolean);
+const exprOfExclusion = (x) => `skip ${x.rules.join(', ')} on ${(x.hosts || []).length ? x.hosts.join(', ') : 'every host'} · ${x.paths.join(', ')}${(x.locations || []).length ? ' · only in ' + x.locations.join(', ') : ''}`;
+
 export function render(root, ctx, params) {
   ctx.setHeader('Rules & policies', 'The detection catalog, your own rules, rate limits and IP bans. Rules made here take effect at once and survive restarts.');
   let data = null;
   let selected = null; // id of an existing rule, or null = draft
   let editing = null; // id of the console rule open in the builder, or null = new rule
-  const blankDraft = () => ({ id: '', description: '', action: 'block', score: 5, conds: [{ field: 'paths', value: '' }] });
+  // New rules start as Log: a quick save never blocks anything (issue: builder defaulted to Block).
+  const blankDraft = () => ({ id: '', description: '', action: 'log', score: 5, conds: [{ field: 'paths', value: '' }] });
   let draft = blankDraft();
-  if (params.country) draft = { id: `country-${params.country.toLowerCase()}`, description: '', action: 'block', score: 5, conds: [{ field: 'countries', value: params.country }] };
-  if (params.ip) draft = { id: '', description: '', action: 'block', score: 5, conds: [{ field: 'ips', value: params.ip }] };
+  if (params.country) draft = { id: `country-${params.country.toLowerCase()}`, description: '', action: 'log', score: 5, conds: [{ field: 'countries', value: params.country }] };
+  if (params.ip) draft = { id: '', description: '', action: 'log', score: 5, conds: [{ field: 'ips', value: params.ip }] };
+  // Exception being built from an event (`#rules?exception=<event id>`): { ev, kind, x }.
+  let exc = null;
+  let lastDry = null; // { key, d } of the last rule dry run, for the two-step confirm
 
   const catalogBox = h('div', { class: 'col gap12' });
   const listBox = h('div', { class: 'col' });
+  const exclBox = h('div', { class: 'col gap12' });
   const editor = h('div', { class: 'col gap16' });
   const tester = h('div', { class: 'col gap12' });
   const limits = h('div', { class: 'grid g-layers' });
@@ -53,6 +76,7 @@ export function render(root, ctx, params) {
           h('button', { class: 'btn deep sm', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => { selected = null; editing = null; draft = blankDraft(); drawList(); drawEditor(); } }, icon('plus', 15), 'New rule')),
         listBox),
       h('section', { class: 'glass card card-in wide' }, editor)),
+    h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Detection exceptions' }), h('p', { class: 'card-sub', text: 'Detection rules skipped on some paths (and hosts), instead of switching a rule off everywhere: [[detect.exclusion]] in denali.toml plus the ones made here. Create one from an event with “Create exception…”.' })), exclBox),
     h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Test a request' }), h('p', { class: 'card-sub', text: 'Runs your custom rules and the detection engine on a request you write. Nothing is sent to the upstream.' })), tester),
     h('section', { class: 'glass card card-in' }, catalogBox),
     h('h2', { class: 'section-title', text: 'Rate limits' }), limits,
@@ -95,7 +119,20 @@ export function render(root, ctx, params) {
 
   const dryBox = h('div', { class: 'dry', 'aria-live': 'polite' });
   const tomlBox = h('pre', { class: 'code', hidden: true });
+  const dryKey = (rule) => JSON.stringify({ ...rule, id: '', description: '' });
+  /** What the dry run says the chosen action does to the matched traffic. */
+  const outcomeText = (d, action) => {
+    if (action === 'allow') return d.would_let_through ? [h('b', { text: fmtInt(d.would_let_through) }), ' of them were flagged and would be let through without any check.'] : ['None of them was flagged, so nothing that was caught would get through.'];
+    if (action === 'log') return ['Log only records them: no request would be blocked.'];
+    const verb = action === 'challenge' ? 'challenged' : 'blocked';
+    if (!d.outcome_changes) return [`None of them was allowed traffic that would now be ${verb}.`];
+    return [h('b', { text: fmtInt(d.outcome_changes) }), ` of them were allowed and would now be ${verb}${action === 'score' ? ' (their score reaches the block threshold)' : ''}.`];
+  };
+  /** The rule would stop traffic that is allowed today: Create needs a second click. */
+  const stopsAllowed = (d, action) => !!d && ['block', 'challenge', 'score'].includes(action) && d.outcome_changes > 0;
+  let disarm = () => {};
   const runDry = debounce(async () => {
+    disarm();
     const rule = draftRule();
     if (!can('analyze')) {
       mount(dryBox, h('b', { text: 'Dry run against the events in memory' }), h('span', { text: cannotText('analyze') }));
@@ -107,10 +144,11 @@ export function render(root, ctx, params) {
     }
     try {
       const d = await api('/api/rules/dry-run', { method: 'POST', json: { rule } });
+      lastDry = { key: dryKey(rule), d };
       mount(dryBox,
         h('b', { class: 'row' }, 'Dry run against the events in memory'),
         d.scanned ? h('span', null, 'Would have matched ', h('b', { class: 'mono', text: fmtInt(d.matched) }), ` of ${fmtInt(d.scanned)} recent requests (${fmtAgo(d.from_ms)} to now) from `, h('b', { text: fmtInt(d.unique_ips) }), ' IPs · ',
-          h('b', { text: fmtInt(d.previously_allowed) }), ' of them were allowed, so their outcome would change.') : h('span', { text: 'No events in memory yet to test against.' }),
+          d.matched ? outcomeText(d, draft.action) : 'nothing to change.') : h('span', { text: 'No events in memory yet to test against.' }),
         d.samples.length ? h('details', null, h('summary', { class: 'small', text: `Show ${d.samples.length} matching requests` }),
           h('div', { class: 'table-wrap' }, h('table', null, h('tbody', null, d.samples.map((e) => h('tr', null,
             h('td', { class: 'nowrap small', text: fmtTime(e.ts_ms) }), h('td', null, badge(e.action)), h('td', { class: 'mono small', text: e.client_ip }),
@@ -121,6 +159,7 @@ export function render(root, ctx, params) {
   }, 400);
 
   function drawEditor() {
+    if (exc) { drawException(); return; }
     const existing = selected && data.custom.find((r) => r.id === selected);
     if (existing) {
       const r = existing;
@@ -137,6 +176,12 @@ export function render(root, ctx, params) {
           r.source === 'console' ? h('button', { class: 'btn danger', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => del(r.id) }, icon('trash', 15), 'Delete') : h('span', { class: 'small muted', text: 'Edit denali.toml and reload to change this rule.' })));
       return;
     }
+    mount(editor, builderForm());
+    runDry();
+  }
+
+  /** The rule builder form (new rule, edit, or an allow exception when `head` is given). */
+  function builderForm(head) {
     const editRule = editing && data.custom.find((r) => r.id === editing);
     if (editing && !editRule) editing = null;
     const id = h('input', { type: 'text', value: draft.id, placeholder: 'block-old-admin', 'aria-label': 'Rule id', required: true, maxlength: 64, readonly: !!editing, title: editing ? 'The id stays the same when you edit a rule; duplicate it to make one with a new id.' : '' });
@@ -158,7 +203,7 @@ export function render(root, ctx, params) {
     const add = h('button', { class: 'btn dashed sm', type: 'button' }, icon('plus', 14), 'Add condition');
     add.addEventListener('click', () => { draft.conds.push({ field: 'paths', value: '' }); drawConds(); conds.lastChild.querySelector('select').focus(); });
     const score = h('input', { type: 'number', min: 1, max: 100, value: draft.score, 'aria-label': 'Score to add', hidden: draft.action !== 'score', style: { width: '90px' } });
-    score.addEventListener('input', () => { draft.score = score.value; });
+    score.addEventListener('input', () => { draft.score = score.value; runDry(); });
     const actions = radioGroup([['block', 'Block'], ['challenge', 'Challenge'], ['log', 'Log'], ['allow', 'Allow (skip all checks)'], ['score', 'Add to score']], draft.action,
       (v) => { draft.action = v; score.hidden = v !== 'score'; runDry(); }, { cls: 'row wrap', label: 'Action', itemClass: () => 'pill-opt' });
     const toml = h('button', { class: 'btn', type: 'button', text: 'View as TOML' });
@@ -166,14 +211,27 @@ export function render(root, ctx, params) {
       if (!tomlBox.hidden) { tomlBox.hidden = true; toml.textContent = 'View as TOML'; return; }
       try { const r = await api('/api/rules/toml', { method: 'POST', json: { rule: draftRule() } }); tomlBox.textContent = r.toml; tomlBox.hidden = false; toml.textContent = 'Hide TOML'; } catch (e) { toast(e.message, true); }
     });
-    const save = h('button', { class: 'btn primary', type: 'submit', dataset: { need: 'manage_rules' }, text: editing ? 'Save changes' : 'Create rule' });
-    const cancel = editing ? h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => { selected = editing; editing = null; draft = blankDraft(); drawList(); drawEditor(); } }) : null;
+    const saveLabel = editing ? 'Save changes' : 'Create rule';
+    const save = h('button', { class: 'btn primary', type: 'submit', dataset: { need: 'manage_rules' }, text: saveLabel });
+    const cancel = editing ? h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: () => { selected = editing; editing = null; draft = blankDraft(); drawList(); drawEditor(); } })
+      : head ? h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: endException }) : null;
+    // Two-step confirm: armed after a first click when the rule would stop allowed traffic.
+    const warn = h('p', { class: 'warn-box', role: 'alert', hidden: true });
+    let armed = false;
+    disarm = () => {
+      if (!armed) return;
+      armed = false;
+      warn.hidden = true;
+      save.textContent = saveLabel;
+      save.classList.replace('danger', 'primary');
+    };
     const form = h('form', { class: 'col gap16' },
-      h('div', null, h('span', { class: 'small', style: { color: 'var(--link)', 'font-weight': '700', 'letter-spacing': '.08em', 'text-transform': 'uppercase' }, text: editing ? `Editing · priority ${editRule.priority}` : 'New rule' }), h('h2', { text: editing ? `Edit ${editing}` : 'Rule builder' })),
+      head || h('div', null, h('span', { class: 'small', style: { color: 'var(--link)', 'font-weight': '700', 'letter-spacing': '.08em', 'text-transform': 'uppercase' }, text: editing ? `Editing · priority ${editRule.priority}` : 'New rule' }), h('h2', { text: editing ? `Edit ${editing}` : 'Rule builder' })),
       h('div', { class: 'grid g-kpi' }, h('label', { class: 'field' }, h('span', { text: 'Rule id' }), id), h('label', { class: 'field' }, h('span', { text: 'Description' }), desc)),
       h('div', { class: 'col' }, h('b', { class: 'small', text: 'When the incoming request matches' }), conds, add),
       h('div', { class: 'col' }, h('b', { class: 'small', text: 'Then' }), h('div', { class: 'row wrap' }, actions, score)),
       dryBox,
+      warn,
       h('div', { class: 'row wrap' }, save, cancel, toml, h('span', { class: 'small muted', text: editing ? 'Keeps the id and its place in the order; active immediately.' : 'Saved to the console overrides file and active immediately.' })),
       tomlBox);
     form.addEventListener('submit', async (e) => {
@@ -182,6 +240,19 @@ export function render(root, ctx, params) {
       if (!rule.id) { toast('Give the rule an id', true); id.focus(); return; }
       save.disabled = true;
       try {
+        if (!armed) {
+          let d = lastDry && lastDry.key === dryKey(rule) ? lastDry.d : null;
+          if (!d && can('analyze')) d = await api('/api/rules/dry-run', { method: 'POST', json: { rule } }).catch(() => null);
+          if (stopsAllowed(d, draft.action)) {
+            armed = true;
+            const verb = draft.action === 'challenge' ? 'challenge' : 'block';
+            warn.textContent = `This rule would ${verb} ${fmtInt(d.outcome_changes)} request${d.outcome_changes === 1 ? '' : 's'} that ${d.outcome_changes === 1 ? 'was' : 'were'} allowed (of the ${fmtInt(d.scanned)} in memory). Hosts in monitor mode only log it. Click again to confirm.`;
+            warn.hidden = false;
+            save.textContent = `Confirm: ${verb} ${fmtInt(d.outcome_changes)} allowed request${d.outcome_changes === 1 ? '' : 's'}`;
+            save.classList.replace('primary', 'danger');
+            return;
+          }
+        }
         const r = editing
           ? await api('/api/rules/' + encodeURIComponent(editing), { method: 'PUT', json: { rule: { ...rule, id: editing } } })
           : await api('/api/rules', { method: 'POST', json: { rule } });
@@ -190,11 +261,125 @@ export function render(root, ctx, params) {
         selected = editing || rule.id;
         editing = null;
         draft = blankDraft();
-        drawList(); drawEditor();
-      } catch (er) { toast(er.message, true); } finally { save.disabled = false; }
+        if (head) endException(); else { drawList(); drawEditor(); }
+      } catch (er) { toast(er.message, true); } finally { save.disabled = false; save.focus(); }
+    });
+    return form;
+  }
+
+  // ---------------------------------------------------------------- exception from an event
+  function startException(ev) {
+    const ids = new Set(data.detect.map((r) => r.id));
+    const fs = (ev.findings || []).filter((f) => ids.has(f.rule_id));
+    const host = hostOnly(ev.host);
+    const path = pathGlob(ev.path);
+    exc = {
+      ev,
+      kind: fs.length ? 'exclusion' : 'allow',
+      detect: uniq(fs.map((f) => f.rule_id)),
+      x: { rules: uniq(fs.map((f) => f.rule_id)).join(', '), hosts: host, paths: path, locations: uniq(fs.map((f) => locSpec(f.location)).filter(Boolean)).join(', '), description: `False positive, event ${ev.id}` },
+      allow: {
+        id: `allow-${slug(host)}-${slug(path)}`.replace(/-+$/, '').slice(0, 64), description: `Exception for event ${ev.id}`, action: 'allow', score: 5,
+        conds: [host && { field: 'hosts', value: host }, { field: 'paths', value: path }, ev.method && { field: 'methods', value: ev.method }, { field: 'ips', value: ev.client_ip }].filter(Boolean),
+      },
+    };
+    selected = null; editing = null;
+    if (exc.kind === 'allow') draft = { ...exc.allow, conds: exc.allow.conds.map((c) => ({ ...c })) };
+    drawList(); drawEditor();
+  }
+  function endException() {
+    exc = null;
+    draft = blankDraft();
+    if (location.hash.includes('exception=')) history.replaceState(null, '', '#rules');
+    drawList(); drawEditor();
+  }
+
+  const exDry = h('div', { class: 'dry', 'aria-live': 'polite' });
+  const exToml = h('pre', { class: 'code' });
+  const exclusionDraft = () => ({ rules: listOf(exc.x.rules), hosts: listOf(exc.x.hosts), paths: listOf(exc.x.paths), locations: listOf(exc.x.locations), description: exc.x.description.trim() });
+  const runExDry = debounce(async () => {
+    if (!exc || exc.kind !== 'exclusion') return;
+    if (!can('analyze')) { mount(exDry, h('b', { text: 'Dry run against the events in memory' }), h('span', { text: cannotText('analyze') })); return; }
+    try {
+      const d = await api('/api/exclusions/dry-run', { method: 'POST', json: { exclusion: exclusionDraft() } });
+      exToml.textContent = d.toml;
+      mount(exDry,
+        h('b', null, 'Dry run against the events in memory'),
+        d.scanned ? h('span', null, 'Would drop ', h('b', { class: 'mono', text: fmtInt(d.findings_dropped) }), ` finding${d.findings_dropped === 1 ? '' : 's'} on `, h('b', { class: 'mono', text: fmtInt(d.matched) }), ` of ${fmtInt(d.scanned)} recent requests (${fmtAgo(d.from_ms)} to now) from `, h('b', { text: fmtInt(d.unique_ips) }), ' IPs · ',
+          h('b', { text: fmtInt(d.would_pass) }), ` of them would no longer be blocked or challenged. Skips ${d.rule_ids.join(', ')}.`) : h('span', { text: 'No events in memory yet to test against.' }),
+        d.samples.length ? h('details', null, h('summary', { class: 'small', text: `Show ${d.samples.length} affected requests` }),
+          h('div', { class: 'table-wrap' }, h('table', null, h('tbody', null, d.samples.map((e) => h('tr', null,
+            h('td', { class: 'nowrap small', text: fmtTime(e.ts_ms) }), h('td', null, badge(e.action)), h('td', { class: 'small', text: e.passes ? 'would pass' : `score ${e.score_after}` }), h('td', { class: 'mono small', text: e.client_ip }),
+            h('td', { class: 'path' }, h('span', { class: 'mono small', text: `${e.method} ${e.host}${e.path}` })))))))) : null,
+        h('span', { class: 'small muted', text: d.note }));
+    } catch (e) {
+      exToml.textContent = '';
+      mount(exDry, h('b', { text: 'Dry run' }), h('span', { class: 'form-err', text: e.message }));
+    }
+  }, 400);
+
+  function drawException() {
+    const ev = exc.ev;
+    const head = h('div', { class: 'col gap12' },
+      h('div', null, h('span', { class: 'small', style: { color: 'var(--link)', 'font-weight': '700', 'letter-spacing': '.08em', 'text-transform': 'uppercase' }, text: `Exception · from event ${ev.id}` }), h('h2', { text: 'Create exception' })),
+      h('p', { class: 'notice', role: 'note' }, h('span', null, h('b', { class: 'mono', text: `${ev.method} ${ev.host || ''}${ev.path}` }), ` from ${ev.client_ip} · ${ev.monitored ? 'would block (monitor)' : ev.action} · `, (ev.findings || []).map((f) => f.rule_id).join(', ') || 'no findings')),
+      radioGroup([['exclusion', 'Skip the rule on this path'], ['allow', 'Allow matching requests (skip all checks)']], exc.kind, (v) => {
+        if (v === 'exclusion' && !exc.detect.length) throw new Error('This event has no detection-engine finding to skip; allow it, or edit the custom rule or bot setting that caught it.');
+        exc.kind = v;
+        if (v === 'allow') draft = { ...exc.allow, conds: exc.allow.conds.map((c) => ({ ...c })) };
+        drawException();
+      }, { cls: 'row wrap', label: 'Kind of exception', itemClass: () => 'pill-opt' }));
+    if (exc.kind === 'allow') {
+      mount(editor, builderForm(head));
+      runDry();
+      return;
+    }
+    const field = (key, label, placeholder, hint) => {
+      const i = h('input', { type: 'text', class: 'mono', value: exc.x[key], placeholder, 'aria-label': label });
+      i.addEventListener('input', () => { exc.x[key] = i.value; runExDry(); });
+      return h('label', { class: 'field' }, h('span', { text: label }), i, hint ? h('span', { class: 'small muted', text: hint }) : null);
+    };
+    const create = h('button', { class: 'btn primary', type: 'submit', dataset: { need: 'manage_rules' }, text: 'Create exception' });
+    const form = h('form', { class: 'col gap16' }, head,
+      h('div', { class: 'grid g-kpi' },
+        field('rules', 'Detection rules to skip', 'sqli-001, xss-*', 'Ids from the event; * globs allowed.'),
+        field('paths', 'Paths', '/api/items/*', 'Globs on the normalized path, case-sensitive.'),
+        field('hosts', 'Hosts', 'app.example.com', 'Empty = every host.'),
+        field('locations', 'Only in', 'query:q, body:content', 'Narrowest is safest; empty = anywhere in the request.')),
+      field('description', 'Why', 'False positive on …'),
+      exDry,
+      h('div', { class: 'row wrap' }, create, h('button', { class: 'btn', type: 'button', text: 'Cancel', onclick: endException }), h('span', { class: 'small muted', text: 'Saved to the console overrides file and active immediately; other checks keep running on this path.' })),
+      h('div', { class: 'col' }, h('div', { class: 'row between' }, h('b', { class: 'small', text: 'As TOML for denali.toml' }), h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(exToml.textContent) }, icon('copy', 15), 'Copy')), exToml));
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      create.disabled = true;
+      try {
+        data = await api('/api/exclusions', { method: 'POST', json: { exclusion: exclusionDraft() } });
+        toast('Exception is active');
+        drawExclusions();
+        endException();
+      } catch (er) { toast(er.message, true); } finally { create.disabled = false; }
     });
     mount(editor, form);
-    runDry();
+    runExDry();
+  }
+
+  // ---------------------------------------------------------------- exceptions list
+  function drawExclusions() {
+    const list = data.exclusions || [];
+    mount(exclBox, list.length ? h('div', { class: 'table-wrap' }, h('table', null,
+      h('thead', null, h('tr', null, h('th', { text: 'Exception' }), h('th', { text: 'Source' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
+      h('tbody', null, list.map((e) => h('tr', null,
+        h('td', { class: 'path' }, h('div', { class: 'mono small', text: exprOfExclusion(e.exclusion) }), e.exclusion.description ? h('div', { class: 'small muted', text: e.exclusion.description }) : null),
+        h('td', { class: 'small nowrap', text: e.source === 'console' ? `console · ${e.id}` : 'denali.toml' }),
+        h('td', { class: 'right nowrap' },
+          h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Copy as TOML', onclick: () => copyText(e.toml) }, icon('copy', 15)),
+          e.source === 'console' ? h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_rules' }, 'aria-label': `Delete exception ${e.id}`, onclick: () => delExclusion(e.id) }, icon('trash', 15)) : null))))))
+      : h('p', { class: 'empty', text: 'No exceptions. Open an event and choose “Create exception…” to skip a rule on one path.' }));
+  }
+  async function delExclusion(id) {
+    if (!(await confirmBox(`Delete exception ${id}?`, 'The skipped rules apply to this path again at once.', 'Delete', true))) return;
+    try { data = await api('/api/exclusions/' + encodeURIComponent(id), { method: 'DELETE' }); toast(`Exception ${id} deleted`); drawExclusions(); } catch (e) { toast(e.message, true); }
   }
 
   function fromRule(r) {
@@ -316,8 +501,12 @@ export function render(root, ctx, params) {
 
   api('/api/rules').then((r) => {
     data = r;
-    drawList(); drawEditor(); drawTester(); drawCatalog(); drawLimits();
+    drawList(); drawEditor(); drawTester(); drawCatalog(); drawLimits(); drawExclusions();
     if (params.ip) document.querySelector('.cond input')?.focus();
+    if (params.exception) {
+      api('/api/events/' + encodeURIComponent(params.exception)).then(startException)
+        .catch((e) => { if (e.status !== 401) toast(`Event ${params.exception}: ${e.message}`, true); });
+    }
   }).catch((e) => { if (e.status !== 401) toast(e.message, true); });
   drawBans();
   void fmtNum;
