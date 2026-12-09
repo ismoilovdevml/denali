@@ -333,6 +333,9 @@ pub struct ServerConfig {
     pub uninspected_body: UninspectedPolicy,
     /// Per-path `inspect_body_bytes` / `uninspected_body`: `[[server.body_override]]` tables.
     pub body_override: Vec<BodyOverride>,
+    /// Large-body inspections one client (IPv6: per /64) may hold, running or queued; beyond it
+    /// that client gets 503 whatever `inspect_overload` says. 0 = no per-client cap.
+    pub inspect_queue_per_ip: usize,
     /// CIDRs whose X-Forwarded-For / X-Real-IP we trust for the client address.
     pub trusted_proxies: Vec<String>,
     /// Time to the upstream's response headers.
@@ -389,6 +392,7 @@ impl Default for ServerConfig {
             inspect_overload: OverloadPolicy::Block,
             uninspected_body: UninspectedPolicy::Block,
             body_override: vec![],
+            inspect_queue_per_ip: 16,
             trusted_proxies: vec![],
             upstream_timeout_secs: 60,
             upstream_total_timeout_secs: 0,

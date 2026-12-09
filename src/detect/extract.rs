@@ -171,7 +171,8 @@ fn split_params(s: &str) -> impl Iterator<Item = &str> {
                 start = i;
                 return Some(piece);
             }
-            i += 1;
+            // Jump to the next '&' (or the end).
+            i = memchr::memchr(b'&', &b[i + 1..]).map_or(b.len(), |p| i + 1 + p);
         }
         None
     })

@@ -114,8 +114,20 @@ const MAX_LAYER_BYTES: usize = 64 * 1024;
 const EMBED_SCAN_MAX: usize = 16 * 1024;
 const EMBED_MIN: usize = 12;
 
+const fn b64_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        let c = i as u8;
+        t[i] = c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_');
+        i += 1;
+    }
+    t
+}
+static B64: [bool; 256] = b64_table();
+
 fn b64_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'-' | b'_')
+    B64[c as usize]
 }
 
 /// Base64 tokens embedded in a larger text: quoted JSON values (`{"id":"MSB8fCB3aG9hbWk="}`), PHP

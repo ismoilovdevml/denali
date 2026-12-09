@@ -346,6 +346,60 @@ const fn byte_table() -> [u16; 256] {
 }
 static BYTE_TRIGGERS: [u16; 256] = byte_table();
 
+/// Literal gates: bit sets telling an analyzer which of its expensive checks can match at all.
+/// Each gate is a list of strings, at least one of which occurs in every text the guarded check
+/// matches; they are found in the same automaton pass as `TRIGGERS`, so a long value is read once
+/// instead of once per gate.
+pub(crate) mod gate {
+    pub const RCE_PHP_EXEC: u64 = 1 << 0;
+    pub const RCE_PHP_EVAL: u64 = 1 << 1;
+    pub const RCE_PHP_MISC: u64 = 1 << 2;
+    pub const RCE_JAVA: u64 = 1 << 3;
+    pub const RCE_GADGET: u64 = 1 << 4;
+    pub const SSRF_METADATA: u64 = 1 << 5;
+    pub const LFI_ABSOLUTE: u64 = 1 << 6;
+    // Substring tests in `rce::Rce::scan`, answered by the same pass.
+    pub const RCE_SUBST: u64 = 1 << 7;
+    pub const RCE_IFS: u64 = 1 << 8;
+    pub const RCE_DOWNLOAD: u64 = 1 << 9;
+    pub const RCE_SHELLSHOCK: u64 = 1 << 10;
+    pub const RCE_PHP_OPEN: u64 = 1 << 11;
+    pub const RCE_RUNPHP: u64 = 1 << 12;
+    pub const RCE_THINKPHP: u64 = 1 << 13;
+    pub const RCE_PROTO: u64 = 1 << 14;
+    pub const RCE_SSI: u64 = 1 << 15;
+    pub const RCE_DESER: u64 = 1 << 16;
+    pub const RCE_DEV: u64 = 1 << 17;
+}
+
+/// Every gate with its literals, from the analyzers that own them.
+fn gate_literals() -> Vec<(String, u64)> {
+    let mut v: Vec<(String, u64)> = Vec::new();
+    for (bit, lits) in rce::GATES {
+        v.extend(lits.iter().map(|l| (l.to_string(), *bit)));
+    }
+    v.extend(
+        ssrf::METADATA_PATHS
+            .iter()
+            .map(|l| (l.to_string(), gate::SSRF_METADATA)),
+    );
+    v.extend(
+        lfi::absolute_gate()
+            .into_iter()
+            .map(|l| (l, gate::LFI_ABSOLUTE)),
+    );
+    v
+}
+
+/// What one pass of the prefilter found in a text.
+#[derive(Clone, Copy, Default)]
+struct Lits {
+    /// Analyzer bits (`SQLI`, `XSS`, ...).
+    mask: u16,
+    /// `gate::*` bits.
+    gates: u64,
+}
+
 /// Which analyzers a kind of value may run at all.
 fn kind_mask(kind: Kind) -> u16 {
     match kind {
@@ -383,10 +437,11 @@ fn binaryish(s: &str) -> bool {
         return false;
     }
     let b = s.as_bytes();
-    let ctrl = b
+    // Branch-free count (vectorizes): control bytes other than tab, LF and CR.
+    let ctrl: usize = b
         .iter()
-        .filter(|&&c| c < 0x20 && !matches!(c, b'\t' | b'\n' | b'\r'))
-        .count();
+        .map(|&c| usize::from(c < 0x20 && c != b'\t' && c != b'\n' && c != b'\r'))
+        .sum();
     if s.is_ascii() {
         return ctrl * 10 > b.len();
     }
@@ -398,6 +453,37 @@ fn binaryish(s: &str) -> bool {
         }
     }
     odd * 10 > total
+}
+
+/// Where the SQLi prefilter fires in a long value, recorded by the pass over the whole value.
+#[derive(Default)]
+struct SqliIndex {
+    /// Spans of SQLi trigger strings, sorted by end.
+    at: Vec<(usize, usize)>,
+    /// Per `BLOCK`-byte block: it holds a SQLi trigger byte.
+    blocks: Vec<bool>,
+}
+
+const BLOCK: usize = 64;
+
+/// The prefilter's SQLi verdict for the window `lower[s..e]`: a SQLi trigger byte inside it, or
+/// a SQLi trigger string entirely inside it. The same answer as running the prefilter on the
+/// window, without reading the window again (only its partial edge blocks).
+fn sqli_window(lower: &str, ix: &SqliIndex, s: usize, e: usize) -> bool {
+    let b = lower.as_bytes();
+    let byte =
+        |r: std::ops::Range<usize>| b[r].iter().any(|&c| BYTE_TRIGGERS[c as usize] & SQLI != 0);
+    let (first, last) = (s.div_ceil(BLOCK), e / BLOCK);
+    let bytes = if first >= last {
+        byte(s..e)
+    } else {
+        byte(s..first * BLOCK) || ix.blocks[first..last].contains(&true) || byte(last * BLOCK..e)
+    };
+    bytes
+        || ix.at[ix.at.partition_point(|&(_, end)| end < s)..]
+            .iter()
+            .take_while(|&&(_, end)| end <= e)
+            .any(|&(start, _)| start >= s)
 }
 
 /// Values at least this long check the CPU budget between analyzers, not only between values.
@@ -595,7 +681,9 @@ pub struct Engine {
     exclusions: Vec<CompiledExclusion>,
     llm_paths: Vec<String>,
     uploads: upload::Uploads,
+    /// `TRIGGERS` and gate literals in one automaton; `prefilter_info[pattern]` = (mask, gates).
     prefilter: AhoCorasick,
+    prefilter_info: Vec<(u16, u64)>,
     xss: xss::Xss,
     rce: rce::Rce,
     misc: misc::Misc,
@@ -617,11 +705,28 @@ impl Engine {
                         .any(|x| x.eq_ignore_ascii_case(d.id))
             })
             .collect();
+        // One entry per distinct string, so a literal that is both a trigger and a gate (or in
+        // several gates) is reported once with all its bits.
+        let mut info: Vec<(String, u16, u64)> = Vec::new();
+        let lits = TRIGGERS
+            .iter()
+            .map(|(p, m)| (p.to_string(), *m, 0))
+            .chain(gate_literals().into_iter().map(|(p, g)| (p, 0, g)));
+        for (p, m, g) in lits {
+            match info.iter_mut().find(|(q, _, _)| *q == p) {
+                Some((_, qm, qg)) => {
+                    *qm |= m;
+                    *qg |= g;
+                }
+                None => info.push((p, m, g)),
+            }
+        }
         let prefilter = AhoCorasick::builder()
             .match_kind(MatchKind::Standard)
             .kind(Some(AhoCorasickKind::DFA))
-            .build(TRIGGERS.iter().map(|(p, _)| *p))
+            .build(info.iter().map(|(p, _, _)| p.as_str()))
             .expect("prefilter");
+        let prefilter_info = info.iter().map(|(_, m, g)| (*m, *g)).collect();
         Self {
             cfg: DetectConfig {
                 paranoia,
@@ -645,6 +750,7 @@ impl Engine {
                 })
                 .collect(),
             prefilter,
+            prefilter_info,
             xss: xss::Xss::new(),
             rce: rce::Rce::new(),
             misc: misc::Misc::new(),
@@ -657,15 +763,39 @@ impl Engine {
         self.enabled[r as usize]
     }
 
-    fn triggers(&self, lower: &str) -> u16 {
-        let mut m = 0u16;
-        for &b in lower.as_bytes() {
-            m |= BYTE_TRIGGERS[b as usize];
+    /// Analyzer bits and gates of `lower` in one pass. `sqli` collects where the SQLi
+    /// prefilter fires, for the per-window SQLi prefilter of a long value.
+    fn literals(&self, lower: &str, mut sqli: Option<&mut SqliIndex>) -> Lits {
+        let mut l = Lits::default();
+        for chunk in lower.as_bytes().chunks(BLOCK) {
+            let mut m = 0;
+            for &b in chunk {
+                m |= BYTE_TRIGGERS[b as usize];
+            }
+            l.mask |= m;
+            if let Some(ix) = sqli.as_deref_mut() {
+                ix.blocks.push(m & SQLI != 0);
+            }
         }
         for mat in self.prefilter.find_overlapping_iter(lower) {
-            m |= TRIGGERS[mat.pattern().as_usize()].1;
+            let (m, g) = self.prefilter_info[mat.pattern().as_usize()];
+            l.mask |= m;
+            l.gates |= g;
+            if m & SQLI != 0
+                && let Some(ix) = sqli.as_deref_mut()
+            {
+                ix.at.push((mat.start(), mat.end()));
+            }
         }
-        m
+        if let Some(ix) = sqli {
+            ix.at.sort_unstable_by_key(|&(_, e)| e);
+        }
+        l
+    }
+
+    #[cfg(test)]
+    fn triggers(&self, lower: &str) -> u16 {
+        self.literals(lower, None).mask
     }
 
     /// Inspect path, query, headers, cookies and body. Target: < 50 µs for a typical request.
@@ -921,11 +1051,17 @@ impl Engine {
         let lower: &str = &norm.lower;
         let pl = self.cfg.paranoia;
         let allowed = kind_mask(item.kind);
-        let mask = if allowed == 0 {
-            0
+        // Where the SQLi prefilter fires, for the SQLi windows of a long value.
+        let mut sqli_ix = SqliIndex::default();
+        let (mask, gates) = if allowed == 0 {
+            (0, 0)
         } else {
+            let l = self.literals(lower, (lower.len() > sqli::WINDOW).then_some(&mut sqli_ix));
             // Best-fit line breaks (U+560D ...) only exist outside ASCII.
-            (self.triggers(lower) | if lower.is_ascii() { 0 } else { CRLF }) & allowed
+            (
+                (l.mask | if lower.is_ascii() { 0 } else { CRLF }) & allowed,
+                l.gates,
+            )
         };
         // Long values check the budget between analyzers.
         let long = lower.len() >= LONG_VALUE;
@@ -967,7 +1103,7 @@ impl Engine {
                 lower,
                 pl,
                 layer,
-                &|w: &str| self.triggers(w) & SQLI != 0,
+                &|s, e| sqli_window(lower, &sqli_ix, s, e),
                 hits,
             );
             budget!();
@@ -980,17 +1116,18 @@ impl Engine {
             // Shell syntax is not judged inside binary-looking data (compressed or encrypted blobs
             // decoded as text), where `;`, `|` and short words occur at random.
             let shell = !matches!(item.kind, Kind::Xml | Kind::OtherHeader) && !binaryish(lower);
-            self.rce.scan(&norm.text, lower, &item.name, shell, hits);
+            self.rce
+                .scan(&norm.text, lower, &item.name, shell, gates, hits);
             budget!();
         }
         if mask & LFI != 0 {
-            lfi::scan(lower, hits);
+            lfi::scan(lower, gates, hits);
             budget!();
         }
         if mask & SSRF != 0 {
             // Routing/URL headers: intranet referers and dev hosts are normal there.
             let header = matches!(item.kind, Kind::Referer | Kind::UrlHeader);
-            ssrf::scan(lower, pl, norm.invisible.mapped > 0, header, hits);
+            ssrf::scan(lower, pl, norm.invisible.mapped > 0, header, gates, hits);
         }
         if mask & SSTI != 0 {
             self.misc.ssti(lower, hits);
@@ -1100,5 +1237,238 @@ fn make_finding(rule: Rule, location: Location, evidence: String) -> Finding {
         location,
         evidence: crate::core::truncate(&evidence, 120),
         message: d.description.to_string(),
+    }
+}
+
+/// The engine's gates for `lower`, for analyzer unit tests.
+#[cfg(test)]
+pub(crate) fn test_gates(lower: &str) -> u64 {
+    static E: std::sync::LazyLock<Engine> =
+        std::sync::LazyLock::new(|| Engine::new(&DetectConfig::default()));
+    E.literals(lower, None).gates
+}
+
+#[cfg(test)]
+mod prefilter_tests {
+    use super::*;
+
+    /// Deterministic pseudo-random text over `alphabet`.
+    fn text(seed: u64, len: usize, alphabet: &[u8]) -> String {
+        let mut x = seed;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                alphabet[(x % alphabet.len() as u64) as usize] as char
+            })
+            .collect()
+    }
+
+    fn samples() -> Vec<String> {
+        let b64 = b"abcdefghijklmnopqrstuvwxyz0123456789+/=-_";
+        let prose = b"abcdefghijklmnopqrstuvwxyz      .,;:'\"()<>/\\$#{}%_-=&|!?@*0123456789\n";
+        let mut v: Vec<String> = (0..6)
+            .map(|i| text(i + 1, 20_000, if i % 2 == 0 { b64 } else { prose }))
+            .collect();
+        // Real attack strings and gate literals spread through filler.
+        let mut s = text(99, 4000, b64);
+        for a in [
+            " union select ",
+            "/etc/passwd",
+            "\\..\\etc\\passwd",
+            "/latest/meta-data",
+            "java.lang.runtime",
+            "eval(",
+            "$type",
+            "cos\nsystem\n",
+            "<?php system($_get[1]); ?>",
+            "0x41",
+            "xp_cmdshell",
+        ] {
+            s.push_str(a);
+            s.push_str(&text(s.len() as u64, 1500, b64));
+        }
+        v.push(s);
+        v
+    }
+
+    /// The window prefilter built from one pass answers exactly like a pass over each window.
+    #[test]
+    fn sqli_window_matches_per_window_prefilter() {
+        let e = Engine::new(&DetectConfig::default());
+        for s in samples() {
+            let mut at = SqliIndex::default();
+            e.literals(&s, Some(&mut at));
+            let n = s.len();
+            for (a, len) in (0..n)
+                .step_by(97)
+                .flat_map(|a| [(a, 7), (a, 64), (a, 130), (a, 300), (a, 1024)])
+            {
+                let b = (a + len).min(n);
+                assert_eq!(
+                    sqli_window(&s, &at, a, b),
+                    e.triggers(&s[a..b]) & SQLI != 0,
+                    "window {a}..{b}"
+                );
+            }
+        }
+    }
+
+    /// Each gate bit is set exactly when one of its literals occurs, as separate searches find.
+    #[test]
+    fn gates_match_separate_searches() {
+        let e = Engine::new(&DetectConfig::default());
+        let gates = gate_literals();
+        for s in samples() {
+            for chunk in [&s[..], &s[..s.len() / 3], &s[s.len() / 2..]] {
+                let got = e.literals(chunk, None).gates;
+                let mut want = 0u64;
+                for (lit, bit) in &gates {
+                    if chunk.contains(lit.as_str()) {
+                        want |= bit;
+                    }
+                }
+                assert_eq!(got, want);
+            }
+        }
+        // Every gate has literals, and the LFI pieces are meaningful strings.
+        for bit in [
+            gate::RCE_PHP_EXEC,
+            gate::RCE_PHP_EVAL,
+            gate::RCE_PHP_MISC,
+            gate::RCE_JAVA,
+            gate::RCE_GADGET,
+            gate::SSRF_METADATA,
+            gate::LFI_ABSOLUTE,
+            gate::RCE_SUBST,
+            gate::RCE_IFS,
+            gate::RCE_DOWNLOAD,
+            gate::RCE_SHELLSHOCK,
+            gate::RCE_PHP_OPEN,
+            gate::RCE_RUNPHP,
+            gate::RCE_THINKPHP,
+            gate::RCE_PROTO,
+            gate::RCE_SSI,
+            gate::RCE_DESER,
+            gate::RCE_DEV,
+        ] {
+            assert!(gates.iter().any(|(_, b)| *b == bit));
+        }
+        assert!(lfi::absolute_gate().iter().all(|p| p.len() >= 3));
+    }
+}
+
+#[cfg(test)]
+mod cost {
+    use super::*;
+
+    /// Time each analyzer on one long value (manual profiling aid):
+    /// `DENALI_COST_FILE=body.txt cargo test --release --lib detect::cost -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn analyzer_cost() {
+        let Ok(path) = std::env::var("DENALI_COST_FILE") else {
+            return;
+        };
+        let raw = std::fs::read_to_string(path).unwrap();
+        let e = Engine::new(&DetectConfig::default());
+        let t = |name: &str, f: &mut dyn FnMut()| {
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                let s = Instant::now();
+                f();
+                best = best.min(s.elapsed().as_secs_f64() * 1e3);
+            }
+            println!("{name:>14} {best:8.3} ms");
+        };
+        let mut hits = Vec::new();
+        t("normalize", &mut || {
+            std::hint::black_box(normalize::normalize(&raw));
+        });
+        let n = normalize::normalize(&raw);
+        let lower: &str = &n.lower;
+        t("triggers", &mut || {
+            std::hint::black_box(e.triggers(lower));
+        });
+        t("binaryish", &mut || {
+            std::hint::black_box(binaryish(lower));
+        });
+        t("sqli", &mut || {
+            hits.clear();
+            let mut at = SqliIndex::default();
+            e.literals(lower, Some(&mut at));
+            sqli::scan(
+                lower,
+                1,
+                false,
+                &|s, e2| sqli_window(lower, &at, s, e2),
+                &mut hits,
+            )
+        });
+        t("xss", &mut || {
+            hits.clear();
+            e.xss.scan(lower, 1, &mut hits)
+        });
+        t("rce", &mut || {
+            hits.clear();
+            e.rce.scan(
+                &n.text,
+                lower,
+                "v",
+                true,
+                e.literals(lower, None).gates,
+                &mut hits,
+            )
+        });
+        t("lfi", &mut || {
+            hits.clear();
+            lfi::scan(lower, e.literals(lower, None).gates, &mut hits)
+        });
+        t("ssrf", &mut || {
+            hits.clear();
+            ssrf::scan(
+                lower,
+                1,
+                false,
+                false,
+                e.literals(lower, None).gates,
+                &mut hits,
+            )
+        });
+        t("ssti", &mut || {
+            hits.clear();
+            e.misc.ssti(lower, &mut hits)
+        });
+        t("jndi", &mut || {
+            hits.clear();
+            e.misc.jndi(lower, &mut hits)
+        });
+        t("xxe", &mut || {
+            hits.clear();
+            e.misc.xxe(lower, &mut hits)
+        });
+        t("nosqli", &mut || {
+            hits.clear();
+            e.misc.nosqli(lower, false, &mut hits)
+        });
+        t("crlf", &mut || {
+            hits.clear();
+            protocol::crlf(lower, true, false, &mut hits)
+        });
+        t("oast", &mut || {
+            hits.clear();
+            e.scanner.oast(lower, &mut hits)
+        });
+        t("shell_content", &mut || {
+            hits.clear();
+            upload::shell_content(lower, &mut hits)
+        });
+        t("b64 layers", &mut || {
+            std::hint::black_box(b64::nested_layers(&raw, &n.text, false, &|s| {
+                normalize::normalize(s).text.into_owned()
+            }));
+        });
+        rce::cost(&n.text, lower);
     }
 }

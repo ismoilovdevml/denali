@@ -1,0 +1,188 @@
+== fmt 21:28:25
+FMT_EXIT=0
+== clippy 21:28:26
+CLIPPY_EXIT=0
+== test all 21:28:37
+     Running unittests src/lib.rs (/data/denali/w4-perf-target/debug/build/denali/2038d0388fc07f51/out/denali-2038d0388fc07f51)
+test result: ok. 285 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 8.40s
+     Running unittests src/main.rs (/data/denali/w4-perf-target/debug/build/denali/de71d10dd589896a/out/denali-de71d10dd589896a)
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/detect/main.rs (/data/denali/w4-perf-target/debug/build/denali/56c2f76e47135abf/out/detect-56c2f76e47135abf)
+test result: ok. 30 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 4.13s
+     Running tests/e2e.rs (/data/denali/w4-perf-target/debug/build/denali/55e0439e41466fd7/out/e2e-55e0439e41466fd7)
+test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.94s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+TEST_EXIT=0
+CHECK_DONE 21:29:16
+== build new 21:29:16
+   Compiling denali v0.2.0 (/data/denali/w4-perf)
+    Finished `release` profile [optimized] target(s) in 3m 12s
+-rwxr-xr-x. 2 root root 14894384 Dec  8 21:32 /data/denali/w4-perf-target/rel/release/denali
+RELBUILD_DONE
+== host load before benches: 3.96 6.05 8.69 1/643 804006
+%CPU COMMAND
+ 0.3 snserver
+ 0.3 kworker/1:0-events
+ 0.2 luigi
+ 0.0 systemd
+[21:32:29] == r2 base bin=/data/denali/w4-perf-target/base/release sha=0c7178656393b18b load: 3.96 6.05 8.69
+[21:32:30] == 1. protocols at fixed rates
+http/1.1 rate=1000           rps=     1000 p50=  0.190ms p99=  0.459ms p99.9=  9.489ms ok=1.0000
+https h1 rate=1000           rps=     1000 p50=  0.248ms p99=  0.651ms p99.9= 11.088ms ok=1.0000
+https h2 rate=1000           rps=     1019 p50=  0.278ms p99=  0.540ms p99.9=  4.730ms ok=1.0000
+http/1.1 rate=10000          rps=     9999 p50=  0.285ms p99=  8.678ms p99.9= 12.301ms ok=1.0000
+https h1 rate=10000          rps=     9999 p50=  0.407ms p99= 10.884ms p99.9= 13.621ms ok=1.0000
+https h2 rate=10000          rps=    10014 p50=  0.354ms p99=  0.815ms p99.9= 39.922ms ok=1.0000
+http/1.1 rate=0              rps=    61484 p50=  2.058ms p99=  3.499ms p99.9=  4.092ms ok=1.0000
+https h1 rate=0              rps=    52689 p50=  2.384ms p99=  4.202ms p99.9=  5.131ms ok=1.0000
+https h2 rate=0              rps=    53124 p50= 18.966ms p99= 38.779ms p99.9= 62.535ms ok=1.0000
+[21:35:31] == 2. small GETs while 40 clients POST 512 KiB
+GET alone 2k rps             rps=     2000 p50=  0.284ms p99=  5.549ms p99.9= 10.188ms ok=1.0000
+[21:35:52]    control: the same POST load straight to the upstream
+  Requests/sec:	16587.5997
+  17.294 ms [484]    |
+  21.583 ms [188]    |
+  [200] 248835 responses
+GET under 40x512KiB POST     rps=     2000 p50=  0.242ms p99= 12.631ms p99.9= 13.971ms ok=1.0000
+  Requests/sec:	106.9469
+  [200] 2634 responses
+[21:36:32] PERF_DONE
+[21:36:32] == e-signature: 40 clients POST 1.5 MiB JSON (base64 PKCS#7), inspect_body_bytes = 2 MiB
+  direct:
+  Requests/sec:	10585.0571
+   9.055 ms [898]   |
+  [200] 158771 responses
+  through denali:
+  Slowest:	1.3950 sec
+  Fastest:	0.0693 sec
+  Average:	0.7140 sec
+  Requests/sec:	57.1395
+  0.600 sec [590] |■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■■
+  0.865 sec [141] |■■■■■■■
+  0.997 sec [166] |■■■■■■■■■
+  [200] 868 responses
+  same, 512 KiB realistic JSON:
+  Requests/sec:	245.8908
+  300.458 ms [151]  |■■
+  340.704 ms [145]  |■■
+[21:37:23] == fairness: 127.0.0.1 floods 200 x 512 KiB POSTs; 127.0.0.2 posts 64 KiB JSON (inspect_queue = 64 on both builds)
+  attacker (127.0.0.1):
+  Requests/sec:	8315.9347
+  1.194 sec [965]    |
+  1.327 sec [432]    |
+  [503] 206255 responses
+  victim (127.0.0.2), 100 sequential 64 KiB JSON POSTs: status counts
+    100 200
+  victim latency p50=7.9 ms p90=25.5 ms max=42.7 ms
+  inspect-overload audit events: 7083
+[21:37:49] BENCH_DONE r2 base
+[21:37:49] waiting for a quiet host: other processes use 220.6% CPU (98.5 node-MainThread)
+[21:38:49] == r2 new bin=/data/denali/w4-perf-target/rel/release sha=fc50b62f136dd689 load: 6.16 8.20 8.81
+[21:38:50] == 1. protocols at fixed rates
+http/1.1 rate=1000           rps=     1000 p50=  0.207ms p99=  0.475ms p99.9=  0.930ms ok=1.0000
+https h1 rate=1000           rps=     1000 p50=  0.265ms p99=  0.818ms p99.9= 16.885ms ok=1.0000
+https h2 rate=1000           rps=     1000 p50=  0.402ms p99=  7.282ms p99.9= 10.344ms ok=1.0000
+http/1.1 rate=10000          rps=     9999 p50=  0.249ms p99=  0.550ms p99.9=  1.087ms ok=1.0000
+https h1 rate=10000          rps=    10000 p50=  0.299ms p99=  0.889ms p99.9=  3.814ms ok=1.0000
+https h2 rate=10000          rps=    10019 p50=  0.365ms p99=  0.999ms p99.9= 55.211ms ok=1.0000
+http/1.1 rate=0              rps=    62586 p50=  2.015ms p99=  3.505ms p99.9=  4.197ms ok=1.0000
+https h1 rate=0              rps=    54709 p50=  2.293ms p99=  4.072ms p99.9=  5.071ms ok=1.0000
+https h2 rate=0              rps=    56979 p50= 17.936ms p99= 30.686ms p99.9= 38.785ms ok=1.0000
+[21:41:52] == 2. small GETs while 40 clients POST 512 KiB
+GET alone 2k rps             rps=     2000 p50=  0.213ms p99=  0.404ms p99.9=  0.869ms ok=1.0000
+[21:42:12]    control: the same POST load straight to the upstream
+  Requests/sec:	29037.3380
+  [200] 435583 responses
+GET under 40x512KiB POST     rps=     2000 p50=  1.746ms p99=  5.626ms p99.9=  6.785ms ok=1.0000
+  Requests/sec:	15182.5587
+  107.107 ms [132]    |
+  142.746 ms [135]    |
+  214.024 ms [398]    |
+  249.663 ms [823]    |
+[21:42:52] PERF_DONE
+[21:43:00] == e-signature: 40 clients POST 1.5 MiB JSON (base64 PKCS#7), inspect_body_bytes = 2 MiB
+  direct:
+  Requests/sec:	10452.5566
+   9.985 ms [224]   |
+  [200] 156787 responses
+  through denali:
+  Slowest:	534.5795 ms
+  Fastest:	0.3552 ms
+  Average:	6.3201 ms
+  Requests/sec:	6303.2589
+  374.312 ms [239]    |
+  427.735 ms [356]    |
+  [503] 125078 responses
+  [200] 623 responses
+  same, 512 KiB realistic JSON:
+  Requests/sec:	13835.7860
+  103.512 ms [432]    |
+  137.952 ms [581]    |
+[21:43:51] == fairness: 127.0.0.1 floods 200 x 512 KiB POSTs; 127.0.0.2 posts 64 KiB JSON (inspect_queue = 64 on both builds)
+  attacker (127.0.0.1):
+  Requests/sec:	12717.8698
+  0.288 sec [555]    |
+  0.432 sec [778]    |
+  [503] 316168 responses
+  victim (127.0.0.2), 100 sequential 64 KiB JSON POSTs: status counts
+    100 200
+  victim latency p50=7.4 ms p90=12.8 ms max=18.6 ms
+  inspect-overload audit events: 24628
+[21:44:17] BENCH_DONE r2 new
+[21:44:17] waiting for a quiet host: other processes use 236.7% CPU (87.6 rustc)
+[21:45:17] == r2 nopool bin=/data/denali/w4-perf-target/rel-nopool/release sha=30fdafb2d01017ff load: 8.80 8.74 8.76
+[21:45:18] == 1. protocols at fixed rates
+http/1.1 rate=1000           rps=     1000 p50=  0.197ms p99=  0.678ms p99.9=  5.144ms ok=1.0000
+https h1 rate=1000           rps=     1000 p50=  0.228ms p99=  6.611ms p99.9= 14.699ms ok=1.0000
+https h2 rate=1000           rps=     1009 p50=  0.361ms p99= 18.810ms p99.9= 44.866ms ok=1.0000
+http/1.1 rate=10000          rps=     9998 p50=  0.298ms p99=  3.008ms p99.9=  8.134ms ok=1.0000
+https h1 rate=10000          rps=     9999 p50=  0.640ms p99= 13.912ms p99.9= 22.166ms ok=1.0000
+https h2 rate=10000          rps=    10019 p50=  0.526ms p99= 11.709ms p99.9= 59.642ms ok=1.0000
+http/1.1 rate=0              rps=    18115 p50=  5.975ms p99= 25.097ms p99.9= 38.537ms ok=1.0000
+https h1 rate=0              rps=    47536 p50=  2.380ms p99=  9.321ms p99.9= 16.142ms ok=1.0000
+https h2 rate=0              rps=    50567 p50= 19.314ms p99= 44.563ms p99.9= 58.378ms ok=1.0000
+[21:48:20] == 2. small GETs while 40 clients POST 512 KiB
+GET alone 2k rps             rps=     2000 p50=  0.522ms p99=  9.937ms p99.9= 14.193ms ok=1.0000
+[21:48:40]    control: the same POST load straight to the upstream
+  Requests/sec:	23053.1646
+  17.097 ms [659]    |
+  22.749 ms [219]    |
+  28.402 ms [201]    |
+GET under 40x512KiB POST     rps=     2000 p50=  4.134ms p99= 18.989ms p99.9= 30.385ms ok=1.0000
+  Requests/sec:	7283.8600
+   36.003 ms [680]    |
+  107.669 ms [980]    |
+  125.585 ms [247]    |
+  [503] 176738 responses
+[21:49:20] PERF_DONE
+[21:49:20] BENCH_DONE r2 nopool
+== detect r2 base port 29990 sha=0c7178656393b18b 21:49:20
+│ API Security         │ 100.00%                       │ n/a                          │ 100.00% │
+│ Application Security │ 99.85%                        │ 100.00%                      │ 99.93%  │
+│                      │                               │                        Score │  99.97% │
+检出率: 92.71% (恶意样本总数: 658 , 正确拦截: 610 , 漏报放行: 48)
+误报率: 0.04% (正常样本总数: 33219 , 正确放行: 33206 , 误报拦截: 13)
+准确率: 99.82% (正确拦截 + 正确放行）/样本总数 
+平均耗时: 1.25毫秒
+black 658: blocked 610 (92.71%)
+white 33219: blocked 13 (0.04%)
+codes: {'200': 33250, '400': 4, '403': 623}
+  all: detection 610/658 = 92.71%  FP 13/33219 = 0.04%
+  held-out 80-ff: detection 306/344 = 88.95%  FP 9/16588 = 0.05%
+DETECT_DONE r2 base 21:50:07
+== detect r2 new port 29993 sha=fc50b62f136dd689 21:49:20
+│ API Security         │ 100.00%                       │ n/a                          │ 100.00% │
+│ Application Security │ 99.85%                        │ 100.00%                      │ 99.93%  │
+│                      │                               │                        Score │  99.97% │
+检出率: 92.71% (恶意样本总数: 658 , 正确拦截: 610 , 漏报放行: 48)
+误报率: 0.04% (正常样本总数: 33219 , 正确放行: 33206 , 误报拦截: 13)
+准确率: 99.82% (正确拦截 + 正确放行）/样本总数 
+平均耗时: 1.21毫秒
+black 658: blocked 610 (92.71%)
+white 33219: blocked 13 (0.04%)
+codes: {'200': 33250, '400': 4, '403': 623}
+  all: detection 610/658 = 92.71%  FP 13/33219 = 0.04%
+  held-out 80-ff: detection 306/344 = 88.95%  FP 9/16588 = 0.05%
+DETECT_DONE r2 new 21:50:07
+per-sample verdict differences base vs new: 0 of 33877
+ALL_DONE

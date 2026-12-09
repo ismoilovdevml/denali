@@ -1,0 +1,78 @@
+== base 21:20:50
+split tune PL1: black 314 blocked 304 (96.82%), white 16631 blocked 4 (0.02%)
+split held PL1: black 344 blocked 309 (89.83%), white 16588 blocked 9 (0.05%)
+sqli   n=50   blocked 100.0%
+xss    n=49   blocked 100.0%
+rce    n=39   blocked  97.4%
+lfi    n=34   blocked  97.1%
+ssrf   n=28   blocked 100.0%
+ssti   n=20   blocked 100.0%
+jndi   n=15   blocked 100.0%
+misc   n=20   blocked 100.0%
+benign n=217 false positives (any score > 0, 3 placements each): 0
+== new 21:22:14
+split tune PL1: black 314 blocked 304 (96.82%), white 16631 blocked 4 (0.02%)
+split held PL1: black 344 blocked 309 (89.83%), white 16588 blocked 9 (0.05%)
+sqli   n=50   blocked 100.0%
+xss    n=49   blocked 100.0%
+rce    n=39   blocked  97.4%
+lfi    n=34   blocked  97.1%
+ssrf   n=28   blocked 100.0%
+ssti   n=20   blocked 100.0%
+jndi   n=15   blocked 100.0%
+misc   n=20   blocked 100.0%
+benign n=217 false positives (any score > 0, 3 placements each): 0
+blaze tune: IDENTICAL (16945 samples, rule ids + evidence)
+blaze held: IDENTICAL (16932 samples, rule ids + evidence)
+external corpus: IDENTICAL
+--- timing base
+text markdown     60KB       4.26       5.88         2 ["sqli-002", "rce-002"]
+json records      63KB       0.64       0.80         0 []
+json corpus       63KB       1.83       2.67         0 []
+form prose        63KB       4.37       5.72         0 []
+text prose        63KB       6.29       6.62         0 []
+form base64       63KB       0.48       0.53         0 []
+json base64       62KB       0.09       0.11         0 []
+text markdown    509KB      31.89      33.30         2 ["sqli-002", "rce-002"]
+json records     511KB       5.00       5.45         0 []
+json corpus      511KB       4.36       4.74         0 []
+form prose       511KB      30.92      43.45         0 []
+text prose       511KB      44.39      45.77         0 []
+form base64      511KB       3.26       3.45         0 []
+json base64      511KB       0.40       0.63         0 []
+text markdown   1019KB      63.52      64.91         2 ["sqli-002", "rce-002"]
+json records    1023KB       7.09       7.76         1 ["proto-010"]
+json corpus     1023KB       7.15       7.56         0 []
+form prose      1023KB      57.88      58.80         0 []
+text prose      1023KB      85.58      86.52         0 []
+form base64     1023KB       6.70       7.52         0 []
+json base64     1022KB       0.78       0.92         0 []
+benign GET         p50  18.38 µs   p99  33.01 µs   findings 0
+attack GET         p50  14.92 µs   p99  26.46 µs   findings 1
+benign JSON POST   p50  17.67 µs   p99  29.49 µs   findings 0
+--- timing new
+text markdown     60KB       3.21       4.58         2 ["sqli-002", "rce-002"]
+json records      63KB       0.61       0.73         0 []
+json corpus       63KB       1.56       2.29         0 []
+form prose        63KB       3.54       4.88         0 []
+text prose        63KB       5.20       5.93         0 []
+form base64       63KB       0.37       0.40         0 []
+json base64       62KB       0.08       0.10         0 []
+text markdown    509KB      24.03      26.38         2 ["sqli-002", "rce-002"]
+json records     511KB       4.74       5.21         0 []
+json corpus      511KB       4.04       5.27         0 []
+form prose       511KB      25.61      26.13         0 []
+text prose       511KB      37.37      38.46         0 []
+form base64      511KB       2.30       2.40         0 []
+json base64      511KB       0.39       0.47         0 []
+text markdown   1019KB      47.54      48.19         2 ["sqli-002", "rce-002"]
+json records    1023KB       6.88       7.06         1 ["proto-010"]
+json corpus     1023KB       6.87       7.13         0 []
+form prose      1023KB      47.99      54.39         0 []
+text prose      1023KB      71.86      72.42         0 []
+form base64     1023KB       4.59       4.94         0 []
+json base64     1022KB       0.77       1.12         0 []
+benign GET         p50  14.22 µs   p99  23.91 µs   findings 0
+attack GET         p50  11.88 µs   p99  19.11 µs   findings 1
+benign JSON POST   p50  14.40 µs   p99  24.84 µs   findings 0
+DIFF_DONE

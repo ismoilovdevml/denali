@@ -1,0 +1,19 @@
+== fmt 21:13:40
+FMT_EXIT=0
+== clippy 21:13:41
+CLIPPY_EXIT=0
+== test lib 21:13:51
+test result: ok. 283 passed; 0 failed; 9 ignored; 0 measured; 0 filtered out; finished in 9.58s
+TEST_EXIT=0
+CHECK_DONE 21:14:24
+== build dbg 21:14:24
+   Compiling denali v0.2.0 (/data/denali/w4-perf)
+    Finished `release` profile [optimized + debuginfo] target(s) in 3m 39s
+BUILD_EXIT=0 21:18:03
+== timing it3 21:18:03
+/data/denali/w4-perf-bodies/b64form-512k.txt: 524288 bytes, median 9.01 ms, min 8.91 ms, 58.2 MB/s
+/data/denali/w4-perf-bodies/json-512k.json: 538230 bytes, median 10.15 ms, min 10.05 ms, 53.0 MB/s
+/data/denali/w4-perf-bodies/json-pkcs7-1.5m.json: 1533748 bytes, median 12.00 ms, min 11.90 ms, 127.8 MB/s
+/data/denali/w4-perf-bodies/json-b64text-1.5m.json: 1466743 bytes, median 9.25 ms, min 9.19 ms, 158.5 MB/s
+/data/denali/w4-perf-bodies/json-b64evil-1.5m.json: 1466851 bytes, median 9.59 ms, min 9.51 ms, 153.0 MB/s
+ITER_DONE

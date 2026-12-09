@@ -1,0 +1,62 @@
+== timing base 20:44:03
+/data/denali/w4-perf-bodies/b64form-512k.txt: 524288 bytes, median 35.18 ms, min 34.43 ms, 14.9 MB/s
+/data/denali/w4-perf-bodies/json-512k.json: 538230 bytes, median 12.80 ms, min 12.38 ms, 42.0 MB/s
+/data/denali/w4-perf-bodies/json-pkcs7-1.5m.json: 1533748 bytes, median 54.10 ms, min 51.28 ms, 28.3 MB/s
+/data/denali/w4-perf-bodies/json-b64text-1.5m.json: 1466743 bytes, median 36.72 ms, min 34.81 ms, 39.9 MB/s
+/data/denali/w4-perf-bodies/json-b64evil-1.5m.json: 1466851 bytes, median 37.25 ms, min 36.47 ms, 39.4 MB/s
+== perf 20:44:06
+--- b64form-512k
+    18.69%  bench_inspect  bench_inspect      [.] _RINvNtCsfyWeobK43PS_12aho_corasick9automaton12try_find_fwdRNtNtB4_3dfa3DFAEB4_
+    17.95%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect9normalize9normalize
+    16.08%  bench_inspect  bench_inspect      [.] _RINvNtCsfyWeobK43PS_12aho_corasick9automaton24try_find_overlapping_fwdRNtNtB4_3dfa3DFAEB4_
+     7.52%  bench_inspect  bench_inspect      [.] _RNvXsv_NtNtCsiNekjdl96nZ_4core3str7patternNtB5_11StrSearcherNtB5_8Searcher10next_match
+     6.39%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect4sqli8scan_one
+     5.87%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect9normalize14percent_decode
+     3.39%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect3rce14shell_commands
+     2.39%  bench_inspect  bench_inspect      [.] _RNvXst_NtNtCsiNekjdl96nZ_4core3str7patternReNtB5_7Pattern15is_contained_in
+     2.30%  bench_inspect  bench_inspect      [.] _RNvXsd_NtNtNtNtCsfyWeobK43PS_12aho_corasick6packed5teddy7builder6x86_64INtB5_8SlimAVX2Kj2_ENtB7_9SearcherT4find
+--- json-512k
+     6.84%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect6upload13shell_content
+     6.30%  bench_inspect  bench_inspect      [.] _RINvNtCsfyWeobK43PS_12aho_corasick9automaton24try_find_overlapping_fwdRNtNtB4_3dfa3DFAEB4_
+     6.30%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect9normalize9normalize
+     6.08%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect3b648embedded
+     5.97%  bench_inspect  bench_inspect      [.] _RNvMsu_NtNtCsiNekjdl96nZ_4core3str7patternNtB5_11StrSearcher3new
+     4.67%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect4sqli8scan_one
+     4.34%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect7extract11json_string
+     3.58%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect7extract10parse_body
+     3.47%  bench_inspect  bench_inspect      [.] _RNvMs1_NtCsdBzVUWnUZxe_6denali6detectNtB5_6Engine9scan_text
+     3.37%  bench_inspect  bench_inspect      [.] _RNvXs3_NtNtCsiNekjdl96nZ_4core4hash3sipINtB5_6HasherNtB5_11Sip13RoundsENtB7_6Hasher5writeCsdBzVUWnUZxe_6denali
+     2.82%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect3b6411decode_text
+     2.82%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect7extract4push
+     2.50%  bench_inspect  libc.so.6          [.] __memcmp_evex_movbe
+     2.06%  bench_inspect  bench_inspect      [.] _RNvNtNtCsiNekjdl96nZ_4core3str8converts9from_utf8
+--- json-pkcs7-1.5m
+    19.02%  bench_inspect  bench_inspect      [.] _RINvNtCsfyWeobK43PS_12aho_corasick9automaton12try_find_fwdRNtNtB4_3dfa3DFAEB4_
+    17.83%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect9normalize9normalize
+    15.73%  bench_inspect  bench_inspect      [.] _RINvNtCsfyWeobK43PS_12aho_corasick9automaton24try_find_overlapping_fwdRNtNtB4_3dfa3DFAEB4_
+    15.73%  bench_inspect  bench_inspect      [.] _RNvXsv_NtNtCsiNekjdl96nZ_4core3str7patternNtB5_11StrSearcherNtB5_8Searcher10next_match
+     7.11%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect4sqli8scan_one
+     3.39%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect3rce14shell_commands
+     2.93%  bench_inspect  bench_inspect      [.] _RNvXst_NtNtCsiNekjdl96nZ_4core3str7patternReNtB5_7Pattern15is_contained_in
+     2.66%  bench_inspect  bench_inspect      [.] _RNvMs1_NtCsdBzVUWnUZxe_6denali6detectNtB5_6Engine8triggers
+     2.56%  bench_inspect  bench_inspect      [.] _RNvXsd_NtNtNtNtCsfyWeobK43PS_12aho_corasick6packed5teddy7builder6x86_64INtB5_8SlimAVX2Kj2_ENtB7_9SearcherT4find
+--- json-b64text-1.5m
+    25.55%  bench_inspect  bench_inspect         [.] _RINvNtCsfyWeobK43PS_12aho_corasick9automaton12try_find_fwdRNtNtB4_3dfa3DFAEB4_
+    19.35%  bench_inspect  bench_inspect         [.] _RINvNtCsfyWeobK43PS_12aho_corasick9automaton24try_find_overlapping_fwdRNtNtB4_3dfa3DFAEB4_
+    14.10%  bench_inspect  bench_inspect         [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect9normalize9normalize
+     8.42%  bench_inspect  bench_inspect         [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect4sqli8scan_one
+     5.38%  bench_inspect  bench_inspect         [.] _RNvXst_NtNtCsiNekjdl96nZ_4core3str7patternReNtB5_7Pattern15is_contained_in
+     4.56%  bench_inspect  bench_inspect         [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect3rce14shell_commands
+     3.60%  bench_inspect  bench_inspect         [.] _RNvMs1_NtCsdBzVUWnUZxe_6denali6detectNtB5_6Engine8triggers
+     2.91%  bench_inspect  bench_inspect         [.] _RNvMNtNtNtNtCs6su6VCwLV1Z_6memchr4arch6x86_644avx210packedpairNtB2_6Finder9find_impl
+--- json-b64evil-1.5m
+    24.43%  bench_inspect  bench_inspect      [.] _RINvNtCsfyWeobK43PS_12aho_corasick9automaton12try_find_fwdRNtNtB4_3dfa3DFAEB4_
+    18.30%  bench_inspect  bench_inspect      [.] _RINvNtCsfyWeobK43PS_12aho_corasick9automaton24try_find_overlapping_fwdRNtNtB4_3dfa3DFAEB4_
+    13.84%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect9normalize9normalize
+     7.21%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect4sqli8scan_one
+     4.92%  bench_inspect  bench_inspect      [.] _RNvXst_NtNtCsiNekjdl96nZ_4core3str7patternReNtB5_7Pattern15is_contained_in
+     4.13%  bench_inspect  bench_inspect      [.] _RNvNtNtCsdBzVUWnUZxe_6denali6detect3rce14shell_commands
+     4.04%  bench_inspect  bench_inspect      [.] _RNvXsb_NtNtNtNtCsfyWeobK43PS_12aho_corasick6packed5teddy7builder6x86_64INtB5_8SlimAVX2Kj1_ENtB7_9SearcherT4find
+     3.83%  bench_inspect  bench_inspect      [.] _RNvMs1_NtCsdBzVUWnUZxe_6denali6detectNtB5_6Engine8triggers
+     2.67%  bench_inspect  bench_inspect      [.] _RNvMNtNtNtNtCs6su6VCwLV1Z_6memchr4arch6x86_644avx210packedpairNtB2_6Finder9find_impl
+PROF_DONE

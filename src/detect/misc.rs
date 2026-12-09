@@ -244,7 +244,11 @@ impl Misc {
             });
             return;
         }
-        if let Some(m) = self.nosql_js.find(lower) {
+        // Every alternative needs `$`, `.` or a quote.
+        let b = lower.as_bytes();
+        if (memchr::memchr3(b'$', b'.', b'\'', b).is_some() || memchr::memchr(b'"', b).is_some())
+            && let Some(m) = self.nosql_js.find(lower)
+        {
             out.push(Hit {
                 rule: Rule::NosqliJs,
                 start: m.start(),

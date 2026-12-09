@@ -47,6 +47,18 @@ pub fn percent_decode(input: &[u8], plus_space: bool) -> Vec<u8> {
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
+        // Copy the run up to the next byte that may change in one go.
+        let next = if plus_space {
+            memchr::memchr2(b'%', b'+', &input[i..])
+        } else {
+            memchr::memchr(b'%', &input[i..])
+        }
+        .map_or(input.len(), |p| i + p);
+        out.extend_from_slice(&input[i..next]);
+        i = next;
+        if i == input.len() {
+            break;
+        }
         let b = input[i];
         if b == b'%' {
             if i + 2 < input.len()
@@ -94,7 +106,7 @@ pub fn form_decode(s: &str) -> Cow<'_, str> {
 /// Map overlong UTF-8 encodings of `.`, `/`, `\` (classic IIS/Tomcat traversal tricks) and
 /// convert lossily.
 fn bytes_to_string(mut v: Vec<u8>) -> String {
-    if v.iter().any(|&b| b == 0xC0 || b == 0xC1 || b == 0xE0) {
+    if memchr::memchr3(0xC0, 0xC1, 0xE0, &v).is_some() {
         let mut out = Vec::with_capacity(v.len());
         let mut i = 0;
         while i < v.len() {
@@ -436,9 +448,14 @@ fn has_escape(b: &[u8]) -> bool {
     })
 }
 
+/// Any `%`, `&`, `\`, NUL or non-ASCII byte. Vectorized searches: a byte-at-a-time test over
+/// random-looking text (base64 blobs) mispredicts every other branch and cost more than all the
+/// decoding it guards.
 fn needs_work(s: &str) -> bool {
-    s.bytes()
-        .any(|b| matches!(b, b'%' | b'&' | b'\\' | 0) || b >= 0x80)
+    let b = s.as_bytes();
+    !s.is_ascii()
+        || memchr::memchr3(b'%', b'&', b'\\', b).is_some()
+        || memchr::memchr(0, b).is_some()
 }
 
 pub fn normalize(input: &str) -> Normalized<'_> {

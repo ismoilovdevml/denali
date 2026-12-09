@@ -40,6 +40,7 @@ it to the file. With `[cluster]` they are replicated to every node.
 | `inspect_workers` | `0` | Blocking inspection threads; 0 = one per CPU. |
 | `inspect_queue` | `256` | Large-body inspections allowed to wait for a worker before `inspect_overload` applies. |
 | `inspect_overload` | `"block"` | When the inspection pool and its queue are full: `"block"` (answer 503) or `"allow"` (forward without body inspection, logged with an `inspect-overload` finding). |
+| `inspect_queue_per_ip` | `16` | Large-body inspections one client (IPv6: per /64) may hold, running or queued; beyond it that client gets 503 whatever `inspect_overload` says, so one address cannot fill the queue for everyone. 0 = no per-client cap. |
 | `uninspected_body` | `"block"` | Parseable body (JSON, form, XML, text) larger than `inspect_body_bytes`: `"block"`, `"log"` (forward, logged) or `"allow"`. |
 | `body_override` | `[]` | Per-path `inspect_body_bytes` / `uninspected_body`, see `[[server.body_override]]`. |
 | `trusted_proxies` | `[]` | CIDRs whose X-Forwarded-For / X-Real-IP we trust for the client address. |
