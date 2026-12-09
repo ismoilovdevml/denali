@@ -745,6 +745,7 @@ async fn peer_calls_reuse_one_connection() {
         )
         .await
         .unwrap();
+        settle().await;
     }
     // One connection, or two when a loaded test run lets a call start before the previous
     // connection is back in the pool; without pooling it would be 40.
@@ -753,6 +754,12 @@ async fn peer_calls_reuse_one_connection() {
         (1..=2).contains(&n),
         "40 sequential calls must share a pooled connection, got {n}"
     );
+}
+
+/// A sequential caller waits briefly so the finished connection is back in the pool before the
+/// next call; without it a slow (CI) runner can check out before the return and dial again.
+async fn settle() {
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 }
 
 fn free_port() -> u16 {
@@ -1089,6 +1096,7 @@ async fn tls_reload_swaps_listener_and_client_certificates() {
 
     for _ in 0..10 {
         call().await.unwrap();
+        settle().await;
     }
     // The pool reuses the connection. Under a loaded test run a response can come back before its
     // connection is idle again, so the pool may dial once more: allow that, not one per call.
@@ -1106,6 +1114,7 @@ async fn tls_reload_swaps_listener_and_client_certificates() {
     assert_eq!(listener_cert(&pki, &peer_leaf, listen).await, b.der);
     for _ in 0..5 {
         call().await.unwrap();
+        settle().await;
     }
     let after = accepts.load(Ordering::SeqCst);
     assert!(

@@ -974,7 +974,10 @@ async fn statistics_are_saved_periodically() {
     let a = Auditor::new(&cfg).unwrap();
     a.record(ev(1, Action::Block));
     let t = Instant::now();
-    while !d.join("s.json").exists() && t.elapsed() < Duration::from_secs(5) {
+    // The file appears on rename; the counter moves just after it.
+    while (!d.join("s.json").exists() || a.persist_json()["saves"].as_u64().unwrap_or(0) == 0)
+        && t.elapsed() < Duration::from_secs(10)
+    {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let (_, snap) = persist::decode(&std::fs::read(d.join("s.json")).unwrap()).unwrap();
