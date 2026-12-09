@@ -504,6 +504,7 @@ dependencies = [
  "ipnet",
  "ldap3",
  "ldap3_proto",
+ "libc",
  "maxminddb",
  "memchr",
  "mimalloc",

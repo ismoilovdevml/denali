@@ -100,6 +100,27 @@ Each tool ran against a fresh OWASP Juice Shop and DVWA, once without a WAF and 
     decoder.
   - Meanwhile small GETs kept a p50 of 0.27 ms, but their p99 rose from 0.44 ms to 12.3 ms.
   - Lower `server.inspect_body_bytes` or `detect.cpu_budget_ms` if large text uploads are common.
+- **Large bodies since 0.2.1** (same host, `perf.sh` scenario, v0.2.0 and 0.2.1 run back to back on 2026-12-08;
+  raw output in [`bench/results-v0.2.1/`](../bench/results-v0.2.1)):
+
+  | 4 cores, 40 clients | v0.2.0 | 0.2.1 |
+  |---|---|---|
+  | 512 KiB base64 form POST (`perf.sh`) | 110 req/s | 382 req/s |
+  | small-GET p50 / p99 during those POSTs (alone: 0.21 / 0.37 ms) | 0.23 / 12.1 ms | 0.21 / 0.42 ms |
+  | 1.5 MiB JSON with a base64 PKCS#7 signature (`inspect_body_bytes` 2 MiB) | 79 req/s | 281 req/s |
+  | 512 KiB JSON of ordinary records | 295 req/s | 368 req/s |
+  | HTTP/1.1 small GET: 10k rps p50 / p99, max rps | 0.24 / 0.49 ms, 61,322 | 0.25 / 0.50 ms, 64,291 |
+
+  - The engine reads a long value once for all its literal checks instead of once per check, and the SQLi windows
+    of a long value reuse that pass. Detection is unchanged: GoTestWAF 99.97%, blazehttp 92.71% / 0.04% (held-out
+    half 88.95% / 0.05%) for both builds, the same verdict on all 33,877 blazehttp samples and the same rule ids
+    and evidence in an offline replay of all of them.
+  - Inspection threads run at `nice` +5, so small requests get a core while large bodies are inspected: without
+    it the same build gave 360 req/s and a small-GET p99 of 7.8 ms.
+  - One address can hold at most `server.inspect_queue_per_ip` (16) large-body inspections. With 200 connections
+    from one address flooding 512 KiB POSTs (`inspect_queue = 64`), another address's 64 KiB JSON POSTs got 503 in
+    97 of 100 tries on v0.2.0 and 0 of 100 on 0.2.1.
+  - Long prose in one value (1 MiB of text) is still the slowest kind: about 25 ms of one core.
 - **Soak:**
   - 60 minutes at 3,000 benign and 300 attack requests per second;
   - all 10,799,999 benign requests got 200 and all 1,080,000 attacks got 403;

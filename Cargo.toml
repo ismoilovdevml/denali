@@ -27,6 +27,7 @@ hyper-rustls = { version = "0.27.10", default-features = false, features = ["rin
 hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "server-graceful", "client-legacy", "http1", "http2"] }
 ipnet = "2.12.3"
 ldap3 = { version = "0.12.1", default-features = false, features = ["tls-rustls-ring"] }
+libc = "0.2.191"
 maxminddb = "0.33.0"
 memchr = "2.8.4"
 mimalloc = "0.1.52"

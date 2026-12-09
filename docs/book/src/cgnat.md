@@ -44,6 +44,10 @@ rate_burst = 400.0
 - Prefer challenges to bans for suspicious automation: the heuristics challenge
   (`bot.challenge_threshold`) rather than block (`bot.block_threshold = 0`, the default).
 - Watch the console's ban list; lift a wrong ban there (it is lifted on every cluster node).
+- Large bodies (over `server.inline_inspect_bytes`) are inspected on a shared pool, and one address
+  may hold at most `server.inspect_queue_per_ip` (16) of those inspections at a time; beyond that it
+  gets 503 with `Retry-After: 1`. A slot is held only while the body is inspected (milliseconds),
+  not while it uploads. Raise it for a gateway that sends many large uploads at the same moment.
 
 ## Behind a proxy, every client looks like one IP
 

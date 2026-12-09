@@ -13,7 +13,7 @@ use crate::core::{
 };
 use crate::net::body::{BodyError, BodyLimits, DeadlineBody, GuardedBody, PrefixBody, read_prefix};
 use crate::net::conn::ConnLimiter;
-use crate::net::inspect::InspectPool;
+use crate::net::inspect::{InspectPool, Refused};
 use crate::net::upstream::{EjectPolicy, Pool, TargetHealth};
 use crate::rules::parse_nets;
 use crate::state::AppState;
@@ -217,7 +217,7 @@ impl Proxy {
             h1: build_client(&cfg, false),
             h2: build_client(&cfg, true),
             derived: ArcSwap::from_pointee(derived),
-            inspect: InspectPool::new(s.inspect_workers, s.inspect_queue),
+            inspect: InspectPool::new(s.inspect_workers, s.inspect_queue, s.inspect_queue_per_ip),
             limiter: ConnLimiter::new(s.max_connections, s.max_connections_per_ip),
             upgrades: TaskTracker::new(),
             upgrades_cancel: CancellationToken::new(),
@@ -502,10 +502,18 @@ impl Proxy {
                         truncated,
                         tls: tls.clone(),
                     };
-                    match self.inspect.run(move || job.inspect(&engine)).await {
-                        Some(f) => v.findings.extend(f),
-                        None => {
-                            let block = cfg.server.inspect_overload == OverloadPolicy::Block;
+                    match self
+                        .inspect
+                        .run(client_ip, move || job.inspect(&engine))
+                        .await
+                    {
+                        Ok(f) => v.findings.extend(f),
+                        Err(why) => {
+                            // A client over its own share is always refused: letting it through
+                            // uninspected would make flooding a way around inspection.
+                            let per_ip = why == Refused::Client;
+                            let block =
+                                per_ip || cfg.server.inspect_overload == OverloadPolicy::Block;
                             v.findings.push(Finding {
                                 rule_id: "inspect-overload".into(),
                                 category: Category::Protocol,
@@ -513,7 +521,12 @@ impl Proxy {
                                 location: Location::Connection,
                                 evidence: format!("{ilen} bytes"),
                                 message: format!(
-                                    "inspection pool full; request {} uninspected",
+                                    "{}; request {} uninspected",
+                                    if per_ip {
+                                        "client holds inspect_queue_per_ip inspections"
+                                    } else {
+                                        "inspection pool full"
+                                    },
                                     if block { "refused" } else { "forwarded" }
                                 ),
                             });

@@ -1,8 +1,8 @@
 //! Local file inclusion / path traversal: `../` in all its encodings (already decoded by
 //! `normalize`), sensitive OS files, and stream wrappers.
 
-use super::Hit;
 use super::rules::Rule;
+use super::{Hit, gate};
 use aho_corasick::{AhoCorasick, MatchKind};
 use std::borrow::Cow;
 use std::sync::LazyLock;
@@ -107,6 +107,24 @@ const WRAPPERS: &[&str] = &[
     "ssh2.exec://",
 ];
 
+/// Gate literals for `ABSOLUTE`: the longest piece of each entry without `/`, `\\` or `.`.
+/// `canonical` only rewrites or drops those three bytes, so such a piece of a match in the
+/// canonical text occurs verbatim in the lowercase value the engine's prefilter reads.
+pub(crate) fn absolute_gate() -> Vec<String> {
+    let mut v: Vec<String> = ABSOLUTE
+        .iter()
+        .map(|a| {
+            a.split(['/', '\\', '.'])
+                .max_by_key(|piece| piece.len())
+                .unwrap_or_default()
+                .to_string()
+        })
+        .collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
 fn canonical(lower: &str) -> Cow<'_, str> {
     let lb = lower.as_bytes();
     if memchr::memchr(b'\\', lb).is_none()
@@ -187,7 +205,8 @@ fn traversals(s: &str) -> (usize, usize) {
     (count, first)
 }
 
-pub fn scan(lower: &str, out: &mut Vec<Hit>) {
+/// `gates`: the engine's `gate::*` bits for `lower`.
+pub fn scan(lower: &str, gates: u64, out: &mut Vec<Hit>) {
     let s = canonical(lower);
     if s.contains("..") {
         // Judge each path-like token on its own: separate "../x" mentions in a long text do not add
@@ -237,9 +256,14 @@ pub fn scan(lower: &str, out: &mut Vec<Hit>) {
     }
     // UNC path to an administrative share (\\\\host\\c$\\...) or a registry hive.
     let sb = s.as_bytes();
-    let admin_share = sb
-        .windows(4)
-        .position(|w| w[0] == b'/' && w[1].is_ascii_alphabetic() && w[2] == b'$' && w[3] == b'/');
+    let admin_share = memchr::memchr_iter(b'$', sb)
+        .find(|&i| {
+            i >= 2
+                && sb[i - 2] == b'/'
+                && sb[i - 1].is_ascii_alphabetic()
+                && sb.get(i + 1) == Some(&b'/')
+        })
+        .map(|i| i - 2);
     if let Some(p) = admin_share.or_else(|| s.find("ntuser.dat")) {
         out.push(Hit {
             rule: Rule::LfiUncShare,
@@ -247,7 +271,9 @@ pub fn scan(lower: &str, out: &mut Vec<Hit>) {
             end: (p + 40).min(lower.len()),
         });
     }
-    if let Some(m) = ABSOLUTE_AC.find(&*s) {
+    if gates & gate::LFI_ABSOLUTE != 0
+        && let Some(m) = ABSOLUTE_AC.find(&*s)
+    {
         out.push(Hit {
             rule: Rule::LfiSensitiveFile,
             start: m.start().min(lower.len()),
@@ -305,7 +331,8 @@ mod tests {
 
     fn ids(s: &str) -> Vec<&'static str> {
         let mut out = Vec::new();
-        scan(&s.to_ascii_lowercase(), &mut out);
+        let lower = s.to_ascii_lowercase();
+        scan(&lower, super::super::test_gates(&lower), &mut out);
         out.iter().map(|h| h.rule.id()).collect()
     }
 

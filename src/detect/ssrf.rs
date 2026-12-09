@@ -2,8 +2,8 @@
 //! that mentions "localhost" never matches. Hosts are decoded the way resolvers do it
 //! (decimal / hex / octal / short IPv4 forms, IPv4-mapped IPv6, wildcard DNS like nip.io).
 
-use super::Hit;
 use super::rules::Rule;
+use super::{Hit, gate};
 use std::borrow::Cow;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -15,7 +15,7 @@ pub enum HostClass {
     Public,
 }
 
-const METADATA_PATHS: &[&str] = &[
+pub(crate) const METADATA_PATHS: &[&str] = &[
     "/latest/meta-data",
     "/latest/user-data",
     "/latest/api/token",
@@ -250,7 +250,7 @@ fn split_url(s: &str) -> Option<(&str, &str, usize)> {
     let (scheme, rest_at) = if s.starts_with("//") {
         ("", 2)
     } else {
-        let p = s.find("://")?;
+        let p = memchr::memmem::find(s.as_bytes(), b"://")?;
         let scheme = &s[..p];
         if scheme.is_empty()
             || scheme.len() > 16
@@ -453,7 +453,15 @@ fn class_rule(c: HostClass) -> Option<Rule> {
 /// `obfuscated`: the value contained look-alike characters folded to ASCII (e.g. circled digits).
 /// `header`: the value is a routing/URL header (Referer, X-Forwarded-Host ...), where intranet and
 /// dev hosts are legitimate: private and plain-loopback targets are not reported at paranoia 1.
-pub fn scan(lower: &str, paranoia: u8, obfuscated: bool, header: bool, out: &mut Vec<Hit>) {
+/// `gates`: the engine's `gate::*` bits for `lower`.
+pub fn scan(
+    lower: &str,
+    paranoia: u8,
+    obfuscated: bool,
+    header: bool,
+    gates: u64,
+    out: &mut Vec<Hit>,
+) {
     let ctx = Ctx {
         header: header && paranoia < 2,
         obfuscated,
@@ -464,7 +472,10 @@ pub fn scan(lower: &str, paranoia: u8, obfuscated: bool, header: bool, out: &mut
     // Offsets below index the canonical form; they are clamped by the engine.
     let canon = canon_url(trimmed);
     let t: &str = &canon;
-    for p in METADATA_PATHS {
+    // The gate was computed on `lower`; a rewritten scheme prefix may create a path, so it only
+    // rules the search out when the text is unchanged (the paths contain no whitespace).
+    let metadata = gates & gate::SSRF_METADATA != 0 || matches!(canon, Cow::Owned(_));
+    for p in METADATA_PATHS.iter().filter(|_| metadata) {
         if let Some(i) = t.find(p) {
             out.push(Hit {
                 rule: Rule::SsrfMetadata,
@@ -577,7 +588,7 @@ pub fn scan(lower: &str, paranoia: u8, obfuscated: bool, header: bool, out: &mut
     }
     if paranoia >= 2 {
         let mut from = 0;
-        while let Some(p) = t[from..].find("://") {
+        while let Some(p) = memchr::memmem::find(&t.as_bytes()[from..], b"://") {
             let at = from + p;
             from = at + 3;
             if at == 0 {
@@ -637,7 +648,15 @@ mod tests {
 
     fn ids(s: &str) -> Vec<&'static str> {
         let mut out = Vec::new();
-        scan(&s.to_ascii_lowercase(), 1, false, false, &mut out);
+        let lower = s.to_ascii_lowercase();
+        scan(
+            &lower,
+            1,
+            false,
+            false,
+            super::super::test_gates(&lower),
+            &mut out,
+        );
         out.iter().map(|h| h.rule.id()).collect()
     }
 

@@ -40,8 +40,21 @@ struct Tok {
 
 const MAX_TOKENS: usize = 160;
 
+const fn word_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        t[i] = b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+        i += 1;
+    }
+    t
+}
+static WORD: [bool; 256] = word_table();
+
+/// Identifier byte (a table lookup: the tokenizer spends most of its time in word runs).
 fn is_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80
+    WORD[b as usize]
 }
 
 fn classify(w: &str) -> T {
@@ -1160,17 +1173,18 @@ fn versioned_comment(lower: &str, out: &mut Vec<Hit>) {
 
 /// Values longer than this are also scanned in overlapping windows, so a payload after padding is
 /// still tokenized (each window is bounded by MAX_TOKENS: cost stays linear in the value length).
-const WINDOW: usize = 1024;
+pub(crate) const WINDOW: usize = 1024;
 const OVERLAP: usize = 192;
 
-/// `may_match(window)`: the engine's SQLi prefilter; windows it rules out are not tokenized.
+/// `may_match(s, e)`: the engine's SQLi prefilter for the window `lower[s..e]`; windows it rules
+/// out are not tokenized.
 /// `decoded`: the text came out of a base64 layer; a boolean probe there (`1 and 1=2`) needs no
 /// quote break-out to be suspicious.
 pub fn scan(
     lower: &str,
     paranoia: u8,
     decoded: bool,
-    may_match: &dyn Fn(&str) -> bool,
+    may_match: &dyn Fn(usize, usize) -> bool,
     out: &mut Vec<Hit>,
 ) {
     if lower.len() <= WINDOW {
@@ -1181,7 +1195,7 @@ pub fn scan(
     while !lower.is_char_boundary(e0) {
         e0 -= 1;
     }
-    if may_match(&lower[..e0]) {
+    if may_match(0, e0) {
         scan_one(lower, paranoia, decoded, out);
     }
     let mut start = WINDOW - OVERLAP;
@@ -1202,7 +1216,7 @@ pub fn scan(
         while !lower.is_char_boundary(e) {
             e -= 1;
         }
-        if !may_match(&lower[s..e]) {
+        if !may_match(s, e) {
             start = s + WINDOW - OVERLAP;
             continue;
         }
@@ -1260,7 +1274,7 @@ mod tests {
 
     fn rules(s: &str) -> Vec<&'static str> {
         let mut out = Vec::new();
-        scan(&s.to_ascii_lowercase(), 1, false, &|_| true, &mut out);
+        scan(&s.to_ascii_lowercase(), 1, false, &|_, _| true, &mut out);
         let mut v: Vec<_> = out.iter().map(|h| h.rule.id()).collect();
         v.sort();
         v.dedup();

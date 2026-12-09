@@ -20,6 +20,7 @@ upstream_timeout_secs = 60              # time to the upstream's response header
 # max_connections = 10000               # all listeners; 0 = unlimited
 # max_connections_per_ip = 256          # IPv6 per /64; trusted proxies exempt
 # inspect_workers = 0                   # large-body inspection threads; 0 = one per CPU
+# inspect_queue_per_ip = 16             # large-body inspections one client may hold (running + queued)
 # inspect_overload = "block"            # inspection pool full: "block" (503) or "allow" (uninspected, logged)
 # shutdown_grace_secs = 20              # SIGTERM: time for in-flight requests to finish
 

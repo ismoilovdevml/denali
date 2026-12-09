@@ -154,9 +154,8 @@ pub struct Rce {
     php_split: Regex,
 }
 
+use super::gate;
 use super::re;
-use aho_corasick::AhoCorasick;
-use std::sync::LazyLock;
 
 impl Rce {
     pub fn new() -> Self {
@@ -252,7 +251,16 @@ impl Rce {
     }
 
     /// `text` keeps original case (needed for base64 markers); `lower` is its ASCII-lowercased twin.
-    pub fn scan(&self, text: &str, lower: &str, name: &str, shell: bool, out: &mut Vec<Hit>) {
+    /// `gates`: the engine's `gate::*` bits for `lower`.
+    pub fn scan(
+        &self,
+        text: &str,
+        lower: &str,
+        name: &str,
+        shell: bool,
+        gates: u64,
+        out: &mut Vec<Hit>,
+    ) {
         let b = lower.as_bytes();
         let push = |out: &mut Vec<Hit>, rule: Rule, m: regex::Match| {
             out.push(Hit {
@@ -264,21 +272,25 @@ impl Rce {
 
         if shell {
             shell_commands(lower, out);
-            if lower.contains("$(") || memchr::memchr(b'`', b).is_some() {
+            if gates & gate::RCE_SUBST != 0 || memchr::memchr(b'`', b).is_some() {
                 substitution(lower, out);
             }
-            if (lower.contains("$ifs") || lower.contains("${ifs}"))
+            if gates & gate::RCE_IFS != 0
                 && let Some(m) = self.ifs.find(lower)
             {
                 push(out, Rule::RceIfs, m);
             }
-            if let Some(m) = self.reverse.find(lower) {
+            // Every alternative needs whitespace (`\s`, Unicode: any non-ASCII text may have it),
+            // `/dev/` or `socat ...:`.
+            if (!b.is_ascii()
+                || has_space(b)
+                || memchr::memchr(b':', b).is_some()
+                || gates & gate::RCE_DEV != 0)
+                && let Some(m) = self.reverse.find(lower)
+            {
                 push(out, Rule::RceReverseShell, m);
             }
-            if (lower.contains("curl")
-                || lower.contains("wget")
-                || lower.contains("fetch")
-                || lower.contains("chmod"))
+            if gates & gate::RCE_DOWNLOAD != 0
                 && let Some(m) = self.download.find(lower)
             {
                 push(out, Rule::RceDownloadExec, m);
@@ -287,7 +299,7 @@ impl Rce {
                 push(out, Rule::RceWindowsCmd, m);
             }
         }
-        if (lower.contains("() {") || lower.contains("(){") || lower.contains("( ) {"))
+        if gates & gate::RCE_SHELLSHOCK != 0
             && let Some(m) = self.shellshock.find(lower)
         {
             push(out, Rule::RceShellshock, m);
@@ -297,30 +309,32 @@ impl Rce {
         }
         // Literal gates below are necessary conditions of each regex (every match contains one
         // of the literals), so a regex only scans values that can match it.
-        if (memchr::memchr(b'(', b).is_some() || lower.contains("<?") || lower.contains("$_"))
-            && let Some(m) = (GATE_PHP_EXEC.is_match(lower))
+        let paren = memchr::memchr(b'(', b).is_some();
+        if (paren || gates & gate::RCE_PHP_OPEN != 0)
+            && let Some(m) = (gates & gate::RCE_PHP_EXEC != 0)
                 .then(|| self.php_exec.find(lower))
                 .flatten()
                 .or_else(|| {
-                    GATE_PHP_EVAL
-                        .is_match(lower)
+                    (gates & gate::RCE_PHP_EVAL != 0)
                         .then(|| self.php_eval.find(lower))
                         .flatten()
                 })
                 .or_else(|| {
-                    GATE_PHP_MISC
-                        .is_match(lower)
+                    (gates & gate::RCE_PHP_MISC != 0)
                         .then(|| self.php_misc.find(lower))
                         .flatten()
                 })
         {
             push(out, Rule::RcePhpCode, m);
         }
-        if let Some(m) = self.php_split.find(lower) {
+        // Every alternative needs `(` except the `runphp='yes'` template one.
+        if (paren || gates & gate::RCE_RUNPHP != 0)
+            && let Some(m) = self.php_split.find(lower)
+        {
             push(out, Rule::RcePhpCode, m);
         }
         // ThinkPHP dispatcher abuse (`s=index/\think\app/invokefunction`).
-        if lower.contains("invokefunction") && lower.contains("think") {
+        if gates & gate::RCE_THINKPHP != 0 && lower.contains("think") {
             out.push(Hit {
                 rule: Rule::RcePhpCode,
                 start: 0,
@@ -330,12 +344,12 @@ impl Rce {
         if let Some(m) = self.script.find(lower) {
             push(out, Rule::RceScriptCode, m);
         }
-        if GATE_JAVA.is_match(lower)
+        if gates & gate::RCE_JAVA != 0
             && let Some(m) = self.java.find(lower)
         {
             push(out, Rule::RceJavaExpr, m);
         }
-        if (lower.contains("__proto__") || lower.contains("prototype"))
+        if gates & gate::RCE_PROTO != 0
             && let Some(m) = self.proto_pollution.find(lower)
         {
             push(out, Rule::RceProtoPollution, m);
@@ -343,7 +357,7 @@ impl Rce {
         if let Some(m) = self.asp_shell.find(lower) {
             push(out, Rule::RceAspShell, m);
         }
-        if lower.contains("<!--")
+        if gates & gate::RCE_SSI != 0
             && let Some(m) = self.ssi.find(lower)
         {
             push(out, Rule::SsiDirective, m);
@@ -353,13 +367,15 @@ impl Rce {
         {
             push(out, Rule::LdapInjection, m);
         }
-        deser_markers(text, lower, out);
+        if gates & gate::RCE_DESER != 0 {
+            deser_markers(text, lower, out);
+        }
         if php_deser_gate(b)
             && let Some(m) = self.php_deser.find(lower)
         {
             push(out, Rule::RcePhpDeser, m);
         }
-        if GATE_GADGET.is_match(lower)
+        if gates & gate::RCE_GADGET != 0
             && let Some(m) = self.gadget.find(lower)
         {
             push(out, Rule::RceGadgetDeser, m);
@@ -428,56 +444,75 @@ pub fn php_callable_param(name: &str, lower: &str) -> bool {
     ) && PHP_CALLABLES.contains(&lower.trim())
 }
 
-fn gate(lits: &[&str]) -> AhoCorasick {
-    AhoCorasick::new(lits).expect("rce gate")
-}
-static GATE_PHP_EXEC: LazyLock<AhoCorasick> =
-    LazyLock::new(|| gate(&["system", "exec", "passthru", "popen", "proc_open"]));
-static GATE_PHP_EVAL: LazyLock<AhoCorasick> = LazyLock::new(|| gate(&["eval", "assert"]));
-static GATE_PHP_MISC: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    gate(&[
-        "<?",
-        "phpinfo",
-        "create_function",
-        "include",
-        "require",
-        "call_user_func",
-        "$_",
-    ])
-});
-static GATE_JAVA: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    gate(&[
-        "java.",
-        "getruntime",
-        "processbuilder",
-        "#_memberaccess",
-        "ognlcontext",
-        "#context",
-        "%{",
-        "(#",
-        "classloader",
-        "getclass",
-        "scriptenginemanager",
-    ])
-});
-static GATE_GADGET: LazyLock<AhoCorasick> = LazyLock::new(|| {
-    gate(&[
-        "$type",
-        "@type",
-        "_type",
-        "!!",
-        "!ruby/",
-        "tag:yaml.org",
-        "cos\n",
-        "cposix\n",
-        "csubprocess\n",
-        "c__builtin__\n",
-        "cbuiltins\n",
-        "objectdataprovider",
-        "system.diagnostics.process,",
-        "typeconfusedelegate",
-    ])
-});
+/// Literal gates of the PHP / Java / gadget regexes (every match contains one of the strings)
+/// and the plain substring tests of `Rce::scan`, found by the engine's prefilter pass
+/// (`super::gate`). A gate bit is set exactly when one of its strings occurs in the value.
+pub(crate) const GATES: &[(u64, &[&str])] = &[
+    (gate::RCE_SUBST, &["$("]),
+    (gate::RCE_IFS, &["$ifs", "${ifs}"]),
+    (gate::RCE_DOWNLOAD, &["curl", "wget", "fetch", "chmod"]),
+    (gate::RCE_SHELLSHOCK, &["() {", "(){", "( ) {"]),
+    (gate::RCE_PHP_OPEN, &["<?", "$_"]),
+    (gate::RCE_RUNPHP, &["runphp"]),
+    (gate::RCE_THINKPHP, &["invokefunction"]),
+    (gate::RCE_PROTO, &["__proto__", "prototype"]),
+    (gate::RCE_SSI, &["<!--"]),
+    // `deser_markers`, lowercased (the value is the ASCII-lowercase twin of the text searched).
+    (gate::RCE_DESER, &["ro0ab", "aaeaaad/////", "aced0005"]),
+    (gate::RCE_DEV, &["/dev/"]),
+    (
+        gate::RCE_PHP_EXEC,
+        &["system", "exec", "passthru", "popen", "proc_open"],
+    ),
+    (gate::RCE_PHP_EVAL, &["eval", "assert"]),
+    (
+        gate::RCE_PHP_MISC,
+        &[
+            "<?",
+            "phpinfo",
+            "create_function",
+            "include",
+            "require",
+            "call_user_func",
+            "$_",
+        ],
+    ),
+    (
+        gate::RCE_JAVA,
+        &[
+            "java.",
+            "getruntime",
+            "processbuilder",
+            "#_memberaccess",
+            "ognlcontext",
+            "#context",
+            "%{",
+            "(#",
+            "classloader",
+            "getclass",
+            "scriptenginemanager",
+        ],
+    ),
+    (
+        gate::RCE_GADGET,
+        &[
+            "$type",
+            "@type",
+            "_type",
+            "!!",
+            "!ruby/",
+            "tag:yaml.org",
+            "cos\n",
+            "cposix\n",
+            "csubprocess\n",
+            "c__builtin__\n",
+            "cbuiltins\n",
+            "objectdataprovider",
+            "system.diagnostics.process,",
+            "typeconfusedelegate",
+        ],
+    ),
+];
 
 fn next_non_space(b: &[u8], i: usize) -> Option<u8> {
     b[i..].iter().copied().find(|c| !c.is_ascii_whitespace())
@@ -538,6 +573,12 @@ fn deser_markers(text: &str, lower: &str, out: &mut Vec<Hit>) {
         }
         from = at + 1;
     }
+}
+
+/// Any ASCII whitespace byte (what `\s` matches in ASCII text).
+fn has_space(b: &[u8]) -> bool {
+    memchr::memchr3(b' ', b'\t', b'\n', b).is_some()
+        || memchr::memchr3(b'\r', 0x0b, 0x0c, b).is_some()
 }
 
 fn is_ws(c: u8) -> bool {
@@ -658,15 +699,23 @@ pub fn looks_like_command(lower: &str) -> bool {
 
 fn shell_commands(lower: &str, out: &mut Vec<Hit>) {
     let b = lower.as_bytes();
+    // A line break separates commands only when it is injected at the very start of the value
+    // (`%0aid`); inside multi-line text ("Requirements:\nPython 3.12") it is just prose. So past
+    // the leading whitespace only `;`, `|` and `&` start a command: jump between those.
+    let lead = b.iter().take_while(|x| x.is_ascii_whitespace()).count();
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        // A line break separates commands only when it is injected at the very start of the value
-        // (`%0aid`); inside multi-line text ("Requirements:\nPython 3.12") it is just prose.
-        let is_meta = matches!(c, b';' | b'|' | b'&')
-            || matches!(c, b'\n' | b'\r') && b[..i].iter().all(|x| x.is_ascii_whitespace());
+        let is_meta = matches!(c, b';' | b'|' | b'&') || matches!(c, b'\n' | b'\r') && i < lead;
         if !is_meta {
-            i += 1;
+            if i < lead {
+                i += 1;
+            } else {
+                match memchr::memchr3(b';', b'|', b'&', &b[i..]) {
+                    Some(p) => i += p,
+                    None => break,
+                }
+            }
             continue;
         }
         let meta_at = i;
@@ -811,6 +860,51 @@ fn substitution(lower: &str, out: &mut Vec<Hit>) {
     }
 }
 
+/// Per-regex timing for `detect::cost::analyzer_cost` (manual profiling aid).
+#[cfg(test)]
+pub(crate) fn cost(text: &str, lower: &str) {
+    let r = Rce::new();
+    let mut hits = Vec::new();
+    let t = |name: &str, f: &mut dyn FnMut()| {
+        let mut best = f64::MAX;
+        for _ in 0..7 {
+            let s = std::time::Instant::now();
+            f();
+            best = best.min(s.elapsed().as_secs_f64() * 1e3);
+        }
+        println!("  rce {name:>14} {best:8.3} ms");
+    };
+    t("shell_cmds", &mut || {
+        hits.clear();
+        shell_commands(lower, &mut hits)
+    });
+    for (name, re) in [
+        ("reverse", &r.reverse),
+        ("download", &r.download),
+        ("powershell", &r.powershell),
+        ("wincmd", &r.wincmd),
+        ("php_split", &r.php_split),
+        ("script", &r.script),
+        ("asp_shell", &r.asp_shell),
+        ("java", &r.java),
+        ("gadget", &r.gadget),
+        ("ldap", &r.ldap),
+        ("php_exec", &r.php_exec),
+        ("php_misc", &r.php_misc),
+    ] {
+        t(name, &mut || {
+            std::hint::black_box(re.find(lower));
+        });
+    }
+    t("ldap_gate", &mut || {
+        std::hint::black_box(ldap_gate(lower.as_bytes()));
+    });
+    t("deser_markers", &mut || {
+        hits.clear();
+        deser_markers(text, lower, &mut hits)
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,7 +912,15 @@ mod tests {
     fn ids(s: &str) -> Vec<&'static str> {
         let r = Rce::new();
         let mut out = Vec::new();
-        r.scan(s, &s.to_ascii_lowercase(), "q", true, &mut out);
+        let lower = s.to_ascii_lowercase();
+        r.scan(
+            s,
+            &lower,
+            "q",
+            true,
+            super::super::test_gates(&lower),
+            &mut out,
+        );
         out.iter().map(|h| h.rule.id()).collect()
     }
 
