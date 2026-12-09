@@ -21,6 +21,7 @@ mod report;
 mod tests;
 #[cfg(test)]
 mod tests_edge;
+#[cfg(test)]
 mod tests_hosts;
 #[cfg(test)]
 mod tests_tokens;

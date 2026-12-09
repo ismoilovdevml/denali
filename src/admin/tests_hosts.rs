@@ -164,6 +164,7 @@ async fn host_cap_and_off_switch() {
             hosts: vec!["api.example.com".into()],
             upstream: "http://127.0.0.1:1".into(),
             upstream_http2: None,
+            mode: None,
         }];
     })
     .await;
