@@ -65,7 +65,17 @@ export function areaChart(box, { series, startMs, stepMs, height = 240, unit = '
         defs.appendChild(g);
         svg.appendChild(s('path', { class: 'fade', d: `${d}L${X(n - 1).toFixed(1)} ${Y(0)}L${X(0).toFixed(1)} ${Y(0)}Z`, fill: `url(#${gid})` }));
       }
-      svg.appendChild(s('path', { class: 'ln draw', d, style: { stroke: sx.color, 'stroke-dasharray': sx.dashed ? '4 4' : null } }));
+      if (sx.dashed) {
+        svg.appendChild(s('path', { class: 'ln', d, style: { stroke: sx.color, 'stroke-dasharray': '4 4' } }));
+      } else {
+        // The draw-in animation dashes the stroke; the dash must be the path's own length, or a long
+        // spiky line (24 h at 5-minute steps) breaks into visible gaps where the dash pattern repeats.
+        const ln = s('path', { class: 'ln draw', d, style: { stroke: sx.color } });
+        svg.appendChild(ln);
+        const len = Math.ceil(ln.getTotalLength ? ln.getTotalLength() : 0);
+        if (len > 0) { ln.style.strokeDasharray = `${len} ${len}`; ln.style.setProperty('--len', len); } else ln.classList.remove('draw');
+        ln.addEventListener('animationend', () => { ln.style.strokeDasharray = 'none'; }, { once: true });
+      }
     });
     const cross = s('line', { class: 'cross', x1: 0, x2: 0, y1: m.t, y2: m.t + ih, visibility: 'hidden' });
     const dots = series.map((sx) => s('circle', { r: 4, visibility: 'hidden', style: { fill: sx.color, stroke: 'var(--glass)', 'stroke-width': 2 } }));
