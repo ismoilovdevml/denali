@@ -1,11 +1,12 @@
 // Overview: KPIs, traffic, posture, live map, event stream and top lists. Every figure is real.
-import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage } from '../lib.js';
+import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage, RANGE_OPTIONS, rangeText, defaultRange, coveredSeries } from '../lib.js';
 import { areaChart, sparkline, ring, downsample } from '../charts.js';
 import { centroid, proj, arcPath } from '../geo.js';
 import { topHostsCard, internalNetList, netIpFilter } from '../scopes.js';
 
 const RANGES = { '1h': { label: 'Last hour', key: '10s', points: 360 }, '24h': { label: 'Last 24 hours', key: '1m', points: 1440 }, '7d': { label: 'Last 7 days', key: '1h', points: 168 }, '30d': { label: 'Last 30 days', key: '1d', points: 30 } };
 let range = '24h';
+let rangePicked = false;
 
 function greeting() {
   const hr = new Date().getHours();
@@ -47,7 +48,9 @@ export function render(root, ctx) {
   let disposeChart = () => {};
 
   // ---------------------------------------------------------------- toolbar
-  const rangeSeg = radioGroup(Object.entries(RANGES).map(([k, v]) => [k, k]), range, (k) => { range = k; if (ctx.stats) update(ctx.stats); },
+  // Until a range is picked: 1 hour while the statistics are younger than an hour, else 24 hours.
+  let autoRange = !rangePicked;
+  const rangeSeg = radioGroup(RANGE_OPTIONS, range, (k) => { range = k; rangePicked = true; autoRange = false; if (ctx.stats) update(ctx.stats); },
     { cls: 'seg glass-dark', label: 'Time range' });
   for (const b of rangeSeg.querySelectorAll('button')) { b.dataset.title = RANGES[b.dataset.v].label; b.title = b.dataset.title; }
   const uam = h('button', { class: 'uam glass-dark', type: 'button', role: 'switch', 'aria-checked': 'false', dataset: { need: 'manage_policies' } }, icon('bolt', 16), 'Under-attack mode', h('span', { class: 'switch', 'aria-hidden': 'true' }));
@@ -79,7 +82,7 @@ export function render(root, ctx) {
   parts.k = [kpi('Requests inspected'), kpi('Threats blocked'), kpi('Challenged · AI bots'), kpi('Added latency · p95')];
 
   // ---------------------------------------------------------------- traffic + posture
-  parts.chart = h('div', { class: 'chart-box' });
+  parts.chart = h('div', { class: 'chart-box stretch' });
   parts.chartSub = h('p', { class: 'card-sub' });
   const traffic = h('section', { class: 'glass card card-in wide' },
     h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Traffic & mitigations' }), parts.chartSub),
@@ -128,9 +131,14 @@ export function render(root, ctx) {
   // ---------------------------------------------------------------- render functions
   function update(st) {
     const sys = st.system || {};
+    if (autoRange) {
+      autoRange = false;
+      range = defaultRange(st);
+      for (const b of rangeSeg.querySelectorAll('button')) { b.setAttribute('aria-checked', String(b.dataset.v === range)); b.tabIndex = b.dataset.v === range ? 0 : -1; }
+    }
     range = applyCoverage(rangeSeg, st, range);
     const t = rangeTotals(st);
-    const R = RANGES[range];
+    const R = { ...RANGES[range], label: rangeText(st, range) };
     ctx.setHeader(`${greeting()}, Admin`,
       [st.host ? `Host ${st.host}` : null, st.mode === 'monitor' ? 'Monitor mode: nothing is blocked' : 'Blocking mode', sys.under_attack ? 'under-attack mode on' : null,
         `${fmtInt(sys.custom_rules || 0)} custom rule${sys.custom_rules === 1 ? '' : 's'}`, sys.geoip ? 'GeoIP on' : 'GeoIP off',
@@ -144,7 +152,7 @@ export function render(root, ctx) {
     mount(k1.chip, t.prev ? delta(t.req, t.prev.req) : null);
     mount(k1.spark, sparkline(ds(t.ser.requests), 'var(--pri)'));
     const svc = st.totals.service_requests || 0;
-    k1.note.textContent = `${R.label} · ${fmtNum(st.totals.requests)} since start${svc ? ` · ${fmtNum(svc)} from internal services` : ''}`;
+    k1.note.textContent = (R.label.startsWith('Since start') ? R.label : `${R.label} · ${fmtNum(st.totals.requests)} since start`) + (svc ? ` · ${fmtNum(svc)} from internal services` : '');
     k1.note.title = svc ? 'Requests from configured service clients ([[bot.service_clients]]) are counted as internal services, not as automation.' : '';
     // Monitor mode blocks nothing: show what block mode would have stopped instead of a flat zero.
     const monitor = st.mode === 'monitor';
@@ -166,17 +174,18 @@ export function render(root, ctx) {
     mount(k4.spark, null);
     k4.note.textContent = `p50 ${fmtUs(w.recent.count ? w.recent.p50 : w.p50)} · last 10 min${sys.rss_bytes ? ' · ' + fmtBytes(sys.rss_bytes) + ' RAM' : ''}`;
 
-    // traffic chart
-    const factor = range === '24h' ? 5 : 1;
+    // traffic chart, zoomed to the part of the range the statistics cover
+    const zs = coveredSeries(t.ser, st.since_ms);
+    const factor = range === '24h' && zs.requests.length > 300 ? 5 : 1;
     const dsF = (v) => (factor > 1 ? downsample(v, Math.ceil(v.length / factor)).values : v);
-    const reqs = dsF(t.ser.requests), blk = dsF(t.ser.blocked), chl = dsF(t.ser.challenged);
+    const reqs = dsF(zs.requests), blk = dsF(zs.blocked), chl = dsF(zs.challenged);
     const showMon = monitor || t.mon > 0;
-    const mon = showMon ? dsF(t.ser.monitored || reqs.map(() => 0)) : null;
+    const mon = showMon ? dsF(zs.monitored || reqs.map(() => 0)) : null;
     const allowed = reqs.map((v, i) => Math.max(0, v - blk[i] - chl[i] - (mon ? mon[i] : 0)));
     const sw = (cls, label) => h('span', null, h('i', { class: 'sw ' + cls }), label);
     mount(parts.legend, sw('c-pri', 'Allowed'), sw('c-acc', 'Blocked'), sw('c-acc2', 'Challenged'), showMon ? sw('c-block', 'Would block (monitor)') : null);
-    const step = t.ser.step_ms * factor;
-    parts.chartSub.textContent = `${R.label} · requests per ${step >= 86400e3 ? 'day' : step >= 3600e3 ? 'hour' : step >= 60e3 ? step / 60e3 + ' min' : step / 1e3 + ' s'}${st.since_ms > t.ser.start_ms ? ' · data since ' + fmtAgo(st.since_ms) : ''}`;
+    const step = zs.step_ms * factor;
+    parts.chartSub.textContent = `${R.label} · requests per ${step >= 86400e3 ? 'day' : step >= 3600e3 ? 'hour' : step >= 60e3 ? step / 60e3 + ' min' : step / 1e3 + ' s'}`;
     disposeChart();
     disposeChart = areaChart(parts.chart, {
       series: [
@@ -185,13 +194,14 @@ export function render(root, ctx) {
         { label: 'Challenged', values: chl, color: 'var(--acc2)', dashed: true },
         mon ? { label: 'Would block', values: mon, color: 'var(--c-block)', dashed: true } : null,
       ].filter(Boolean),
-      startMs: t.ser.start_ms, stepMs: step, height: 240,
+      startMs: zs.start_ms, stepMs: step, height: 'fill',
     });
     const labels = [];
+    const spanMs = zs.requests.length * zs.step_ms;
     for (let i = 0; i <= 6; i++) {
-      const ms = t.ser.start_ms + ((t.ser.requests.length * t.ser.step_ms) * i) / 6;
+      const ms = zs.start_ms + (spanMs * i) / 6;
       const d = new Date(ms);
-      labels.push(i === 6 ? 'now' : range === '30d' ? d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : range === '7d' ? d.toLocaleDateString('en-GB', { weekday: 'short' }) : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
+      labels.push(i === 6 ? 'now' : spanMs > 8 * 86400e3 ? d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : spanMs > 2 * 86400e3 ? d.toLocaleDateString('en-GB', { weekday: 'short' }) : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`);
     }
     mount(parts.axis, labels.map((l) => h('span', { text: l })));
 
@@ -291,7 +301,7 @@ export function render(root, ctx) {
         h('td', { class: 'right num', text: fmtInt(r.count) }),
         h('td', { class: 'muted nowrap', text: fmtAgo(r.last_ms) }),
         h('td', { class: 'right nowrap' },
-          h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events for ${r.key}`, onclick: () => ctx.navigate('reports', isIp ? { ip: r.key } : { q: r.key }) }), ' ',
+          h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events for ${r.key}`, onclick: () => ctx.navigate('reports', isIp ? { ip: r.key } : { path: r.key }) }), ' ',
           isIp ? h('button', { class: 'btn sm danger', type: 'button', dataset: { need: 'manage_bans' }, text: 'Ban', 'aria-label': `Ban ${r.key}`, onclick: () => ctx.banIp(r.key, 'top offender') }) : null))))));
   }
 
@@ -332,10 +342,13 @@ export function render(root, ctx) {
   const feed = [];
   const drawFeed = (fresh) => {
     if (!fresh && userBusy(parts.feed)) return;
-    mount(parts.feed, feed.length ? feed.map((e, i) => h('button', { class: 'feed-row row-h' + (fresh && i === 0 ? ' new' : ''), type: 'button', onclick: () => ctx.openEvent(e), 'aria-label': `${eventTitle(e)} from ${e.client_ip}, details` },
-      badge(e.action, (e.monitored ? 'Would block' : null) || undefined),
-      h('div', { class: 'col gap4 grow' }, h('span', { class: 't ell', text: eventTitle(e) }), h('span', { class: 'd mono ell', text: `${e.client_ip}${e.country ? ' · ' + e.country : ''} · ${e.method} ${e.path}` })),
-      h('span', { class: 'age mono', text: fmtAgo(e.ts_ms) })))
+    // Host + path is the most useful part: it is truncated in the middle, never cut to "GET /…".
+    mount(parts.feed, feed.length ? feed.map((e, i) => h('button', { class: 'feed-row row-h' + (fresh && i === 0 ? ' new' : ''), type: 'button', onclick: () => ctx.openEvent(e), 'aria-label': `${eventTitle(e)} from ${e.client_ip} on ${e.host}${e.path}, details` },
+      eventBadge(e),
+      h('div', { class: 'col gap4 grow' },
+        h('span', { class: 'row t-line' }, h('span', { class: 't ell', text: eventTitle(e) }), h('span', { class: 'age mono', text: fmtAgo(e.ts_ms) })),
+        midTrunc(`${e.host}${e.path}`, { tail: 14, cls: 'd mono' }),
+        h('span', { class: 'd mono ell', text: `${e.client_ip}${e.country ? ' · ' + e.country : ''} · ${e.method}` }))))
       : h('p', { class: 'empty', text: 'No blocked, challenged or logged requests yet. They appear here the moment they happen.' }));
   };
   api('/api/events?' + qs({ action: '!allow', limit: 7, ...ctx.hostParams() })).then((r) => { feed.splice(0, feed.length, ...r.events); drawFeed(false); }).catch(() => {});

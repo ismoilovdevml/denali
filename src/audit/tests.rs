@@ -387,6 +387,58 @@ async fn ring_filter_and_lookup() {
     assert!(a.get("ev0001").is_none());
 }
 
+#[test]
+fn filter_by_host_id_path_and_rule() {
+    let mut a = ev(1, Action::Block);
+    a.host = "App.Example.com:8443".into();
+    a.path = "/api/v1/Items/796".into();
+    let mut b = ev(2, Action::Block);
+    b.host = "api.example.com".into();
+    b.findings[0].rule_id = "xss-3".into();
+    let c = ev(3, Action::Allow);
+    let f = |set: fn(&mut EventFilter)| {
+        let mut f = EventFilter::default();
+        set(&mut f);
+        [&a, &b, &c]
+            .iter()
+            .filter(|e| f.matches(e))
+            .map(|e| e.id.clone())
+            .collect::<Vec<_>>()
+    };
+    // Host: case-insensitive, port ignored unless given, `*.` for subdomains.
+    assert_eq!(f(|f| f.host = Some("app.example.com".into())), ["ev0001"]);
+    assert_eq!(
+        f(|f| f.host = Some("app.example.com:8443".into())),
+        ["ev0001"]
+    );
+    assert!(f(|f| f.host = Some("app.example.com:443".into())).is_empty());
+    assert_eq!(
+        f(|f| f.host = Some("*.example.com".into())),
+        ["ev0001", "ev0002"]
+    );
+    assert!(f(|f| f.host = Some("*.app.example.com".into())).is_empty());
+    assert!(f(|f| f.host = Some("example.com".into())).is_empty());
+    assert_eq!(f(|f| f.host = Some("example.test".into())), ["ev0003"]);
+    // Event id: exact, not a substring.
+    assert_eq!(f(|f| f.id = Some(" ev0002 ".into())), ["ev0002"]);
+    assert!(f(|f| f.id = Some("ev000".into())).is_empty());
+    // Path: case-insensitive substring of the path only (not the query).
+    assert_eq!(f(|f| f.path = Some("/items/".into())), ["ev0001"]);
+    assert!(f(|f| f.path = Some("a=1".into())).is_empty());
+    // Rule: exact id or a prefix with `*`.
+    assert_eq!(f(|f| f.rule = Some("SQLI-1".into())), ["ev0001"]);
+    assert_eq!(f(|f| f.rule = Some("xss-*".into())), ["ev0002"]);
+    assert!(f(|f| f.rule = Some("sqli".into())).is_empty());
+    // Conditions combine with AND.
+    assert!(
+        f(|f| {
+            f.host = Some("api.example.com".into());
+            f.rule = Some("sqli-1".into());
+        })
+        .is_empty()
+    );
+}
+
 #[tokio::test]
 async fn stats_aggregation_and_percentiles() {
     let cfg = AuditConfig {

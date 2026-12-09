@@ -33,11 +33,12 @@ export function downsample(values, maxPoints) {
  * Area/line chart with a hover crosshair + tooltip.
  * series: [{ label, values, color: 'var(--pri)', area: true, dashed: false }]
  * startMs/stepMs place the x axis; unit names the bucket for the tooltip.
+ * height 'fill' takes the box's height (a `.chart-box.stretch` that grows with its card).
  */
 export function areaChart(box, { series, startMs, stepMs, height = 240, unit = '' }) {
   const draw = () => {
     const W = Math.max(300, box.clientWidth || 600);
-    const H = height;
+    const H = height === 'fill' ? Math.max(200, box.clientHeight || 240) : height;
     const n = series[0].values.length;
     const maxV = niceMax(Math.max(1, ...series.flatMap((x) => x.values)));
     const m = { l: 16 + 7 * fmtNum(maxV).length, r: 8, t: 8, b: 6 };
@@ -106,8 +107,11 @@ export function areaChart(box, { series, startMs, stepMs, height = 240, unit = '
   };
   draw();
   if (window.ResizeObserver) {
-    let last = box.clientWidth;
-    const ro = new ResizeObserver(() => { if (Math.abs(box.clientWidth - last) > 4) { last = box.clientWidth; draw(); } });
+    let last = box.clientWidth, lastH = box.clientHeight;
+    const ro = new ResizeObserver(() => {
+      const dh = height === 'fill' ? Math.abs(box.clientHeight - lastH) : 0;
+      if (Math.abs(box.clientWidth - last) > 4 || dh > 4) { last = box.clientWidth; lastH = box.clientHeight; draw(); }
+    });
     ro.observe(box);
     return () => ro.disconnect();
   }

@@ -1,8 +1,8 @@
 // Denali console entry point: sign-in, app shell, routing, live data.
 import {
   $, h, s, mount, clear, icon, logo, api, store, toast, THEMES, currentTheme, setTheme, radioGroup,
-  fmtDur, fmtTime, fmtAgo, fmtUs, fmtMs, fmtInt, badge, catLabel, countryName, copyText, confirmBox, ACTION_LABEL, qs,
-  applyPermissions, can, cannotText,
+  fmtDur, fmtTime, fmtAgo, fmtUs, fmtMs, fmtInt, catLabel, countryName, copyText, confirmBox, qs,
+  applyPermissions, can, cannotText, eventBadge, eventLabel, debounce,
 } from './lib.js';
 import { hideTip } from './charts.js';
 import { hostPicker, hostParams } from './scopes.js';
@@ -79,7 +79,7 @@ function openEvent(ev) {
   const close = h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Close details' }, icon('close', 16), 'Close');
   const loc = (l) => (l ? (l.name != null ? `${l.kind}: ${l.name}` : l.kind) : '');
   const drawer = h('aside', { class: 'drawer glass', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Event details' },
-    h('div', { class: 'drawer-head' }, h('div', { class: 'row' }, badge(ev.action, (ACTION_LABEL[ev.action] || ev.action) + (ev.monitored ? ' (monitor)' : '')), h('span', { class: 'mono small', text: ev.id })), close),
+    h('div', { class: 'drawer-head' }, h('div', { class: 'row' }, eventBadge(ev), h('span', { class: 'mono small', text: ev.id })), close),
     h('div', { class: 'drawer-body' },
       h('div', { class: 'row wrap' },
         h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(json) }, icon('copy', 15), 'Copy JSON'),
@@ -92,7 +92,7 @@ function openEvent(ev) {
         ev.country ? ['Country', `${countryName(ev.country)} (${ev.country})`] : null,
         ev.asn ? ['Network', `AS${ev.asn}${ev.as_org ? ' · ' + ev.as_org : ''}`] : null,
         ev.service ? ['Client class', `Internal service · ${ev.service}`] : null,
-        ['Outcome', (ACTION_LABEL[ev.action] || ev.action) + (ev.monitored ? ', would have been blocked (monitor mode)' : '')],
+        ['Outcome', ev.monitored ? `${eventLabel(ev)}: monitor mode logged it and let it through` : eventLabel(ev)],
         ['Anomaly score', String(ev.score)],
         ['Status', String(ev.status)],
         ['WAF time', fmtUs(ev.waf_us)],
@@ -196,7 +196,7 @@ const ctx = {
   get host() { return store.host || ''; },
   hostParams,
   setHost(host) { if (shell.picker) shell.picker.set(host); },
-  setHeader(title, subtitle) { shell.h1.textContent = title; shell.sub.textContent = subtitle || ''; document.title = `${title} · Denali`; },
+  setHeader(title, subtitle) { shell.h1.textContent = title; shell.sub.textContent = subtitle || ''; },
 };
 
 async function route() {
@@ -205,6 +205,9 @@ async function route() {
   hideTip();
   if (current.cleanup) { try { current.cleanup(); } catch (e) { console.error(e); } }
   current = { name, cleanup: null };
+  document.title = `${VIEWS[name].nav} · Denali`;
+  // The search text belongs to the search it started; a later page change clears it.
+  if (shell.searchNav) shell.searchNav = false; else if (shell.search) shell.search.clear();
   for (const a of shell.nav.querySelectorAll('a')) {
     if (a.dataset.view === name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
   }
@@ -239,6 +242,116 @@ function updateChrome(st) {
   shell.healthLine2.textContent = `${fmtInt(st.bans_active)} active ban${st.bans_active === 1 ? '' : 's'} · audit ${st.audit && st.audit.alg === 'hmac-sha256' ? 'HMAC-chained' : st.audit && st.audit.enabled ? 'SHA-256 chain' : 'off'}`;
 }
 
+// ------------------------------------------------------------------ global search
+const SEARCH_KINDS = { id: 'Event', host: 'Host', ip: 'IP', path: 'Path', rule: 'Rule', q: 'Text' };
+const EVENT_ID = /^[0-9a-f]{28}$/i;
+const IP_LIKE = /^(?:\d{1,3}(?:\.\d{1,3}){0,3}\.?\*?|[0-9a-f]*:[0-9a-f:.]*\*?)$/i;
+const HOST_LIKE = /^(?:\*\.)?[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d+)?$/i;
+
+/** Typed suggestions for `q` from the newest events in memory: hosts, IPs, paths and rules that contain it. */
+async function suggest(q) {
+  const out = [];
+  const add = (kind, value, n) => { if (!out.some((x) => x.kind === kind && x.value === value)) out.push({ kind, value, n }); };
+  if (EVENT_ID.test(q)) add('id', q.toLowerCase());
+  const r = await api('/api/events?' + qs({ q, limit: 500 }));
+  const lq = q.toLowerCase();
+  const tally = { host: new Map(), ip: new Map(), path: new Map(), rule: new Map() };
+  const inc = (m, k) => m.set(k, (m.get(k) || 0) + 1);
+  for (const e of r.events) {
+    if (e.id.startsWith(lq) && lq.length >= 6) add('id', e.id);
+    if (e.host && e.host.toLowerCase().includes(lq)) inc(tally.host, e.host.toLowerCase());
+    if (e.client_ip.startsWith(q)) inc(tally.ip, e.client_ip);
+    if (e.path.toLowerCase().includes(lq)) inc(tally.path, e.path.length > 120 ? e.path.slice(0, 120) : e.path);
+    for (const f of e.findings || []) if (f.rule_id.toLowerCase().includes(lq)) inc(tally.rule, f.rule_id);
+  }
+  const top = (m, k) => [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, k);
+  for (const [v, n] of top(tally.host, 3)) add('host', v, n);
+  if (IP_LIKE.test(q) && !tally.ip.has(q)) {
+    const full = /^\d{1,3}(\.\d{1,3}){3}$/.test(q) || (q.includes(':') && !q.endsWith(':'));
+    if (!full || !tally.ip.size) add('ip', full ? q : q.replace(/\*?$/, '*'), tally.ip.size ? [...tally.ip.values()].reduce((a, b) => a + b, 0) : undefined);
+  }
+  for (const [v, n] of top(tally.ip, 3)) add('ip', v, n);
+  for (const [v, n] of top(tally.path, 3)) add('path', v, n);
+  for (const [v, n] of top(tally.rule, 3)) add('rule', v, n);
+  add('q', q, r.count);
+  return { list: out.slice(0, 12), truncated: r.count >= 500 };
+}
+
+/** The top-bar search: a combobox with typed suggestions that lands on a filtered event list. */
+function searchBox() {
+  const listId = 'search-suggest';
+  const input = h('input', {
+    type: 'search', role: 'combobox', 'aria-autocomplete': 'list', 'aria-expanded': 'false', 'aria-controls': listId,
+    'aria-label': 'Search events by IP, host, path, rule or event id', placeholder: 'Search IP, host, path, rule, event id…',
+    autocomplete: 'off', spellcheck: 'false',
+  });
+  const list = h('div', { class: 'suggest glass', role: 'listbox', id: listId, 'aria-label': 'Suggestions', hidden: true });
+  const form = h('form', { class: 'search glass-dark', role: 'search' }, icon('search', 16), input, list);
+  let items = [], active = -1, seq = 0;
+  const close = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); active = -1; };
+  const setActive = (i) => {
+    active = i;
+    list.querySelectorAll('[role=option]').forEach((el, k) => el.setAttribute('aria-selected', String(k === i)));
+    if (i >= 0) { input.setAttribute('aria-activedescendant', `${listId}-${i}`); list.children[i].scrollIntoView({ block: 'nearest' }); } else input.removeAttribute('aria-activedescendant');
+  };
+  const go = (it) => {
+    close();
+    input.value = it.value;
+    shell.searchNav = true;
+    navigate('reports', { [it.kind]: it.value });
+  };
+  const draw = (res) => {
+    items = res.list;
+    mount(list, items.map((it, i) => h('div', {
+      role: 'option', id: `${listId}-${i}`, class: 'opt', 'aria-selected': 'false',
+      onmousedown: (e) => e.preventDefault(), onclick: () => go(it),
+    }, h('span', { class: 'kind k-' + it.kind, text: SEARCH_KINDS[it.kind] }),
+    h('span', { class: 'mono val', text: it.kind === 'q' ? `Everything containing “${it.value}”` : it.value }),
+    it.n != null ? h('span', { class: 'n', text: `${fmtInt(it.n)}${res.truncated && it.kind === 'q' ? '+' : ''} event${it.n === 1 ? '' : 's'}` }) : null)));
+    list.hidden = !items.length;
+    input.setAttribute('aria-expanded', String(!list.hidden));
+    active = -1;
+  };
+  const update = debounce(async () => {
+    const q = input.value.trim();
+    const my = ++seq;
+    if (q.length < 2) { items = []; close(); return; }
+    try { const res = await suggest(q); if (my === seq && document.activeElement === input) draw(res); } catch { /* offline: Enter still works */ }
+  }, 180);
+  input.addEventListener('input', update);
+  input.addEventListener('focus', () => { if (items.length && input.value.trim().length >= 2) { list.hidden = false; input.setAttribute('aria-expanded', 'true'); } });
+  input.addEventListener('blur', () => setTimeout(close, 120));
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (list.hidden) { if (items.length) { list.hidden = false; input.setAttribute('aria-expanded', 'true'); } return; }
+      e.preventDefault();
+      // Cycle through the options and back to the text box (-1).
+      let next = active + (e.key === 'ArrowDown' ? 1 : -1);
+      if (next >= items.length) next = -1; else if (next < -1) next = items.length - 1;
+      setActive(next);
+    } else if (e.key === 'Escape' && !list.hidden) { e.preventDefault(); e.stopPropagation(); close(); }
+  });
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const q = input.value.trim();
+    if (!q) return;
+    if (active >= 0 && items[active]) { go(items[active]); return; }
+    go(classify(q, items));
+  });
+  return { el: form, clear() { seq++; input.value = ''; items = []; close(); } };
+}
+
+/** What a typed query most likely is, when no suggestion was picked. */
+function classify(q, items) {
+  const exact = items.find((it) => it.kind !== 'q' && it.value.toLowerCase() === q.toLowerCase());
+  if (exact) return exact;
+  if (EVENT_ID.test(q)) return { kind: 'id', value: q.toLowerCase() };
+  if (IP_LIKE.test(q) && (q.includes('.') || q.includes(':'))) return { kind: 'ip', value: q };
+  if (q.startsWith('/')) return { kind: 'path', value: q };
+  if (HOST_LIKE.test(q) && /[a-z]/i.test(q) && (!items.length || items.some((it) => it.kind === 'host'))) return { kind: 'host', value: q.toLowerCase() };
+  return { kind: 'q', value: q };
+}
+
 function buildShell() {
   const nav = h('nav', { class: 'nav', 'aria-label': 'Main' },
     h('span', { class: 'nav-h', text: 'Protect' }),
@@ -254,15 +367,7 @@ function buildShell() {
     h('a', { class: 'brand', href: '#overview', 'aria-label': 'Denali overview' }, logo(34), h('div', null, h('b', { text: 'Denali' }), h('span', { text: 'Self-hosted WAF' }))),
     nav, health);
 
-  const search = h('input', { type: 'search', 'aria-label': 'Search events by IP, rule, path or user agent', placeholder: 'Search IP, rule, path, bot…' });
-  const searchForm = h('form', { class: 'search glass-dark', role: 'search' }, icon('search', 16), search);
-  searchForm.addEventListener('submit', (e) => {
-    e.preventDefault();
-    const q = search.value.trim();
-    if (!q) return;
-    const isIp = /^[0-9a-f:.]+$/i.test(q) && (q.includes('.') || q.includes(':'));
-    navigate('reports', isIp ? { ip: q } : { q });
-  });
+  const searchForm = searchBox();
   const sess = store.session || {};
   const user = sess.user || {};
   const who = user.display_name || user.username || 'Admin';
@@ -291,10 +396,10 @@ function buildShell() {
   const main = h('main', { class: 'main', tabindex: '-1', id: 'main' },
     h('header', { class: 'page-head' },
       h('div', null, h('span', { class: 'crumb' }, `Denali · ${location.hostname}`, store.authRequired && store.session ? h('span', { class: 'role-chip', style: { 'margin-left': '8px' }, title: 'Your role decides which actions are available', text: store.session.role } ) : null), h1, sub),
-      h('div', { class: 'head-tools' }, picker.el, searchForm, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
+      h('div', { class: 'head-tools' }, picker.el, searchForm.el, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
     view);
   const skip = h('a', { href: '#main', class: 'sr-only', text: 'Skip to content', onclick: (e) => { e.preventDefault(); main.focus(); } });
-  Object.assign(shell, { nav, health, healthDot, healthTitle, healthLine, healthLine2, h1, sub, view, main, picker });
+  Object.assign(shell, { nav, health, healthDot, healthTitle, healthLine, healthLine2, h1, sub, view, main, picker, search: searchForm });
   mount(root, skip, h('div', { class: 'shell' }, sidebar, main));
 }
 

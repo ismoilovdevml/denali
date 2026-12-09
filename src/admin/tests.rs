@@ -413,6 +413,78 @@ async fn metrics_parse_and_public_flag() {
 }
 
 #[tokio::test]
+async fn events_filter_by_host_id_path_and_rule() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    let (k, v) = bearer();
+    let auth = [(k, v.as_str())];
+    let mut a = sample_event(Action::Block);
+    a.host = "app.example.com:8443".into();
+    a.path = "/api/v1/items/796".into();
+    let a_id = a.id.clone();
+    let mut b = sample_event(Action::Log);
+    b.host = "api.example.com".into();
+    b.findings[0].rule_id = "sqli-12".into();
+    let b_id = b.id.clone();
+    state.audit.record(a);
+    state.audit.record(b);
+    state.audit.record(sample_event(Action::Block));
+    let ids = |r: R| -> Vec<String> {
+        r.json()["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let url = |q: &str| format!("{base}/api/events?{q}");
+    assert_eq!(
+        ids(call(&c, "GET", &url("host=APP.example.com"), &auth, None).await),
+        [a_id.as_str()]
+    );
+    assert_eq!(
+        ids(call(&c, "GET", &url("host=*.example.com"), &auth, None).await),
+        [b_id.as_str(), a_id.as_str()]
+    );
+    assert_eq!(
+        ids(call(&c, "GET", &url("path=%2Fitems%2F"), &auth, None).await),
+        [a_id.as_str()]
+    );
+    assert_eq!(
+        ids(call(&c, "GET", &url("rule=sqli-*"), &auth, None).await),
+        [b_id.as_str()]
+    );
+    assert_eq!(
+        ids(call(&c, "GET", &url("rule=sqli-12&action=log"), &auth, None).await),
+        [b_id.as_str()]
+    );
+    assert!(ids(call(&c, "GET", &url("rule=sqli-12&action=block"), &auth, None).await).is_empty());
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/events?id={b_id}"),
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(ids(r), [b_id.as_str()]);
+    // The export honours the same filters.
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/export?format=json&host=app.example.com"),
+        &auth,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200);
+    assert!(
+        r.body.contains(&a_id) && !r.body.contains(&b_id),
+        "{}",
+        r.body
+    );
+}
+
+#[tokio::test]
 async fn events_bans_and_rules_endpoints() {
     let (state, base, c) = start(Some(TOKEN), |_| {}).await;
     let (k, v) = bearer();

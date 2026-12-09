@@ -1,10 +1,10 @@
 // Analytics: trend per metric, attack categories, week heatmap, status codes, latency, targeted paths.
-import { h, mount, fmtInt, fmtNum, fmtPct, fmtUs, fmtMs, fmtAgo, catLabel, radioGroup, userBusy, applyCoverage } from '../lib.js';
+import { h, mount, fmtInt, fmtNum, fmtPct, fmtUs, fmtMs, fmtAgo, catLabel, radioGroup, userBusy, applyCoverage, RANGE_OPTIONS, RANGE_LABEL, rangeText, defaultRange, coveredSeries } from '../lib.js';
 import { areaChart, donut, downsample, CAT_COLORS } from '../charts.js';
 import { topHostsCard } from '../scopes.js';
 
 const METRICS = [['requests', 'Requests'], ['blocked', 'Blocked'], ['challenged', 'Challenged'], ['logged', 'Logged'], ['monitored', 'Would block']];
-let metric = 'requests', range = '24h', compare = false;
+let metric = 'requests', range = '24h', compare = false, rangePicked = false;
 const sum = (a) => a.reduce((x, y) => x + y, 0);
 
 export function render(root, ctx) {
@@ -29,8 +29,11 @@ export function render(root, ctx) {
   const metricSeg = radioGroup(METRICS, metric, (v) => { metric = v; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Metric' });
   const monBtn = metricSeg.querySelector('button[data-v="monitored"]');
   if (monBtn) monBtn.title = 'Requests monitor mode let through that block mode would have blocked or challenged';
-  const RANGE = { '24h': ['1m', 10, 'last 24 h'], '7d': ['1h', 1, 'last 7 days'], '30d': ['1d', 1, 'last 30 days'] };
-  const rangeSeg = radioGroup([['24h', '24 h'], ['7d', '7 days'], ['30d', '30 days']], range, (v) => { range = v; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Range' });
+  // Same choices as the Overview; until one is picked, 1 hour while the statistics are younger than an hour.
+  const RANGE = { '1h': ['10s', 1], '24h': ['1m', 10], '7d': ['1h', 1], '30d': ['1d', 1] };
+  let autoRange = !rangePicked;
+  const rangeSeg = radioGroup(RANGE_OPTIONS, range, (v) => { range = v; rangePicked = true; autoRange = false; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Time range' });
+  for (const b of rangeSeg.querySelectorAll('button')) { b.dataset.title = RANGE_LABEL[b.dataset.v]; b.title = b.dataset.title; }
   const cmp = h('input', { type: 'checkbox', checked: compare });
   cmp.addEventListener('change', () => { compare = cmp.checked; update(ctx.stats); });
   cmpWrap.append(cmp, ' Compare with the previous 24 h');
@@ -51,6 +54,11 @@ export function render(root, ctx) {
   function update(st) {
     if (!st) return;
     ctx.setHeader('Analytics', headerSub());
+    if (autoRange) {
+      autoRange = false;
+      range = defaultRange(st);
+      for (const b of rangeSeg.querySelectorAll('button')) { b.setAttribute('aria-checked', String(b.dataset.v === range)); b.tabIndex = b.dataset.v === range ? 0 : -1; }
+    }
     range = applyCoverage(rangeSeg, st, range);
     // "Would block" only means something once monitor mode has let something through.
     const anyMon = st.mode === 'monitor' || (st.totals && st.totals.monitored > 0);
@@ -59,15 +67,18 @@ export function render(root, ctx) {
       metric = 'requests';
       for (const b of metricSeg.querySelectorAll('button')) b.setAttribute('aria-checked', String(b.dataset.v === 'requests'));
     }
-    const [serKey, factor, rangeText] = RANGE[range];
-    const ser = st.series[serKey];
+    const [serKey, baseFactor] = RANGE[range];
+    const covered = rangeText(st, range);
+    // Zoom the chart to the covered part of the range (sums are unchanged: earlier buckets are empty).
+    const ser = coveredSeries(st.series[serKey], st.since_ms);
+    const factor = ser.requests.length > 300 ? baseFactor : 1;
     if (!ser.monitored) ser.monitored = ser.requests.map(() => 0);
     const key = metric;
     let vals = factor > 1 ? downsample(ser[key], ser[key].length / factor).values : ser[key];
     const step = ser.step_ms * factor;
     const canCompare = range === '24h' && st.now_ms - st.since_ms >= 48 * 3600e3;
     cmp.disabled = !canCompare;
-    cmpWrap.title = canCompare ? '' : 'Needs 48 hours of uptime';
+    cmpWrap.title = canCompare ? '' : range !== '24h' ? 'Compares the 24h range with the 24 hours before it' : 'Needs 48 hours of statistics';
     const series = [{ label: METRICS.find((m) => m[0] === key)[1], values: vals, color: key === 'blocked' ? 'var(--acc)' : key === 'challenged' ? 'var(--acc2)' : key === 'monitored' ? 'var(--c-block)' : 'var(--pri)', area: true }];
     let prevTotal = null;
     if (compare && canCompare) {
@@ -83,7 +94,7 @@ export function render(root, ctx) {
     const tot = sum(ser[key]);
     const req = sum(ser.requests);
     mount(totals,
-      h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: `${series[0].label}, ${rangeText}` }), h('b', { class: 'num', style: { 'font-size': '26px' }, text: fmtInt(tot) })),
+      h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: `${series[0].label}, ${covered.toLowerCase()}` }), h('b', { class: 'num', style: { 'font-size': '26px' }, text: fmtInt(tot) })),
       key !== 'requests' && req ? h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: 'Share of requests' }), h('b', { class: 'num', style: { 'font-size': '26px' }, text: fmtPct(tot / req) })) : null,
       prevTotal != null ? h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: 'Previous 24 h' }), h('b', { class: 'num', style: { 'font-size': '26px' }, text: fmtInt(prevTotal) })) : null,
       h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: 'Data since' }), h('b', { text: fmtAgo(st.since_ms).replace(' ago', '') + ' ago' })));

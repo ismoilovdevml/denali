@@ -149,8 +149,44 @@ pub struct EventFilter {
     pub country: Option<String>,
     /// Only events at or after this time (Unix ms).
     pub since_ms: Option<u64>,
-    /// Host (port and case ignored), or `*.example.com` for every subdomain.
+    /// Host header, case-insensitive, port ignored unless given; `*.example.com` matches subdomains.
     pub host: Option<String>,
+    /// Exact event id (the `Reference:` on block pages, the `x-denali-event` header).
+    pub id: Option<String>,
+    /// Case-insensitive substring of the path.
+    pub path: Option<String>,
+    /// Rule id of any finding, case-insensitive; a trailing `*` matches a prefix.
+    pub rule: Option<String>,
+}
+
+/// `host` filter: `app.example.com` matches `app.example.com` and `app.example.com:8443`;
+/// `app.example.com:8443` matches only that port; `*.example.com` matches any subdomain.
+fn host_matches(want: &str, host: &str) -> bool {
+    let host = host.trim_end_matches('.');
+    let bare = |h: &str| -> String {
+        // Strip a port, keeping bracketed IPv6 literals intact.
+        let h = if h.starts_with('[') {
+            h.split_once(']')
+                .map_or(h, |(a, _)| a)
+                .trim_start_matches('[')
+        } else if h.matches(':').count() == 1 {
+            h.split_once(':').map_or(h, |(a, _)| a)
+        } else {
+            h
+        };
+        h.to_ascii_lowercase()
+    };
+    let want = want.trim().trim_end_matches('.').to_ascii_lowercase();
+    if let Some(suffix) = want.strip_prefix("*.") {
+        let h = bare(host);
+        return h.len() > suffix.len()
+            && h.ends_with(suffix)
+            && h[..h.len() - suffix.len()].ends_with('.');
+    }
+    if want.contains(':') && !want.starts_with('[') && want.matches(':').count() == 1 {
+        return host.eq_ignore_ascii_case(&want);
+    }
+    bare(host) == bare(&want)
 }
 
 impl EventFilter {
@@ -196,6 +232,47 @@ impl EventFilter {
                 .is_some_and(|c| c.eq_ignore_ascii_case(cc))
         {
             return false;
+        }
+        if let Some(h) = self
+            .host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !host_matches(h, &ev.host)
+        {
+            return false;
+        }
+        if let Some(id) = self.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !ev.id.eq_ignore_ascii_case(id)
+        {
+            return false;
+        }
+        if let Some(p) = self
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !ev.path.to_lowercase().contains(&p.to_lowercase())
+        {
+            return false;
+        }
+        if let Some(r) = self
+            .rule
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let r = r.to_ascii_lowercase();
+            let ok = ev.findings.iter().any(|f| {
+                let id = f.rule_id.to_ascii_lowercase();
+                match r.strip_suffix('*') {
+                    Some(prefix) => id.starts_with(prefix),
+                    None => id == r,
+                }
+            });
+            if !ok {
+                return false;
+            }
         }
         if let Some(q) = self.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let q = q.to_lowercase();

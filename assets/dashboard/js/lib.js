@@ -174,6 +174,21 @@ export function badge(action, label) {
   return h('span', { class: 'badge ' + (ACTION_LABEL[action] ? action : ''), text: label || ACTION_LABEL[action] || action });
 }
 
+/** One label for an event's outcome everywhere: monitored events are "Would block". */
+export const MONITORED_LABEL = 'Would block';
+export const eventLabel = (ev) => (ev.monitored ? MONITORED_LABEL : ACTION_LABEL[ev.action] || ev.action);
+export const eventBadge = (ev) => badge(ev.action, eventLabel(ev));
+
+/**
+ * Text truncated in the middle ("app.example.com/api/v1/…/items/796"): the start shrinks with an
+ * ellipsis, the last `tail` characters always stay visible. The element's text is the full value.
+ */
+export function midTrunc(text, { tail = 16, cls = '' } = {}) {
+  text = String(text ?? '');
+  const cut = text.length > tail + 4 ? text.length - tail : text.length;
+  return h('span', { class: ('mid ' + cls).trim(), title: text }, h('span', { text: text.slice(0, cut) }), cut < text.length ? h('span', { text: text.slice(cut) }) : null);
+}
+
 /** The strongest finding of an event, used as its headline. */
 export function topFinding(ev) {
   if (!ev.findings || !ev.findings.length) return null;
@@ -315,6 +330,8 @@ export function radioGroup(options, value, onpick, { cls = 'seg light', label, i
   };
   btns.forEach((b, i) => {
     b.addEventListener('click', async () => {
+      // Unavailable options stay focusable so their tooltip (the reason) can be read; a click says why.
+      if (b.getAttribute('aria-disabled') === 'true') { if (b.title) toast(b.title, true); return; }
       const prev = btns.find((x) => x.getAttribute('aria-checked') === 'true');
       select(b);
       try { await onpick(b.dataset.v); } catch (e) { if (prev) select(prev); if (e && e.message) toast(e.message, true); }
@@ -356,7 +373,44 @@ export function userBusy(root) {
   try { return a.matches(':focus-visible'); } catch { return false; }
 }
 
-// ------------------------------------------------------------------ data coverage (30-day range)
+// ------------------------------------------------------------------ time ranges and data coverage
+/** The same range choices on every page. */
+export const RANGE_OPTIONS = [['1h', '1h'], ['24h', '24h'], ['7d', '7d'], ['30d', '30d']];
+export const RANGE_LABEL = { '1h': 'Last hour', '24h': 'Last 24 hours', '7d': 'Last 7 days', '30d': 'Last 30 days' };
+export const RANGE_MS = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 };
+
+/** "23 min", "5 h 10 min", "3 days": how long the statistics have been collected. */
+export function fmtSpan(ms) {
+  const m = Math.max(1, Math.round(ms / 60e3));
+  if (m < 60) return `${m} min`;
+  if (m < 48 * 60) return `${Math.floor(m / 60)} h${m % 60 ? ` ${m % 60} min` : ''}`;
+  return `${Math.floor(m / 1440)} days`;
+}
+
+/** Label for a range, saying "since start (23 min)" when the statistics do not cover all of it. */
+export function rangeText(st, key) {
+  const span = RANGE_MS[key];
+  if (st && span && st.now_ms - st.since_ms < span) return `Since start (${fmtSpan(st.now_ms - st.since_ms)})`;
+  return RANGE_LABEL[key] || key;
+}
+
+/** Range to show before the user picks one: 1 hour while the statistics are younger than an hour. */
+export const defaultRange = (st) => (st && st.now_ms - st.since_ms < 3600e3 ? '1h' : '24h');
+
+/**
+ * Zoom a stats series to the part the statistics cover: drops the empty buckets before `since_ms`
+ * (keeping at least `minPoints`), so a fresh start is not a flat line with a spike at the end.
+ */
+export function coveredSeries(ser, sinceMs, minPoints = 12) {
+  const n = ser.requests.length;
+  let i0 = Math.floor((sinceMs - ser.start_ms) / ser.step_ms);
+  i0 = Math.max(0, Math.min(i0, n - minPoints));
+  if (!i0) return ser;
+  const out = { ...ser, start_ms: ser.start_ms + i0 * ser.step_ms };
+  for (const [k, v] of Object.entries(ser)) if (Array.isArray(v) && v.length === n) out[k] = v.slice(i0);
+  return out;
+}
+
 /** Whether the statistics reach far enough back for the 30-day range, with a reason when not. */
 export function rangeCoverage(st, key) {
   if (key !== '30d' || !st) return { ok: true, why: '' };
@@ -368,12 +422,15 @@ export function rangeCoverage(st, key) {
   return { ok: false, why: `30 days needs more than 7 days of statistics; they start ${fmtTime(st.since_ms, true)} (${fmtAgo(st.since_ms)}). ${kept}` };
 }
 
-/** Grey out range buttons the data does not cover; returns the range to use (falls back to 7d). */
+/**
+ * Grey out range buttons the data does not cover; returns the range to use (falls back to 7d).
+ * They stay focusable with aria-disabled, so the tooltip explaining why is reachable.
+ */
 export function applyCoverage(group, st, current, fallback = '7d') {
   let use = current;
   for (const b of group.querySelectorAll('button')) {
     const c = rangeCoverage(st, b.dataset.v);
-    b.disabled = !c.ok;
+    if (c.ok) b.removeAttribute('aria-disabled'); else b.setAttribute('aria-disabled', 'true');
     b.classList.toggle('na', !c.ok);
     b.title = c.ok ? (b.dataset.title || '') : c.why;
     if (!c.ok && b.dataset.v === current) use = fallback;

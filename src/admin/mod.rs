@@ -1131,6 +1131,9 @@ pub(super) fn filter_from_query(q: &str) -> EventFilter {
             "limit" => f.limit = v.and_then(|x| x.parse().ok()),
             "since_ms" => f.since_ms = v.and_then(|x| x.parse().ok()),
             "host" => f.host = v,
+            "id" => f.id = v,
+            "path" => f.path = v,
+            "rule" => f.rule = v,
             _ => {}
         }
     }

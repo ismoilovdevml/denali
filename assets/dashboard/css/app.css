@@ -435,9 +435,26 @@ pre.code { margin: 0; padding: 14px; border-radius: 14px; background: color-mix(
   .main { padding: 18px 14px 40px; gap: 16px; }
   .page-head h1 { font-size: 28px; }
   .search { min-width: 0; flex: 1 1 200px; }
+  .suggest { left: 0; right: 0; width: auto; }
   .seg { flex-wrap: wrap; max-width: 100%; }
   .g-2-1 > .wide { grid-column: auto; }
   .card { padding: 18px; }
+  .g-kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 480px) {
+  .main { padding: 14px 10px 32px; }
+  .page-head h1 { font-size: 24px; }
+  .head-tools { width: 100%; }
+  .g-kpi { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .kpi { padding: 14px; border-radius: 18px; gap: 6px; }
+  .kpi .val { font-size: 22px; }
+  .card { padding: 14px; border-radius: 18px; }
+  th, td { padding: 8px 6px; }
+  td.path { max-width: 160px; }
+  .hide-sm { display: none; }
+  .events-card .row.wrap > input, .events-card .row.wrap > select { flex: 1 1 140px; }
+  .toolbar .tools, .toolbar .tools > * { flex: 1 1 auto; }
 }
 
 /* ---------------------------------------------------------------- print (Reports -> Save as PDF) */
@@ -513,3 +530,50 @@ tr.sel td { background: color-mix(in srgb, var(--acc2) 12%, transparent); }
 .net-tile:focus-visible { outline: 3px solid var(--acc2); outline-offset: 2px; }
 .net-tile b { font-family: 'JetBrains Mono', ui-monospace, monospace; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .net-tile small { font-size: 12px; color: var(--muted); }
+
+/* Page title and subtitle stay readable over the bright parts of every theme's sky (sun, clouds):
+   a soft blurred scrim behind the text. The head sits above the cards so search suggestions do too. */
+.page-head { position: relative; z-index: 20; }
+.page-head > div:first-child { position: relative; isolation: isolate; }
+.page-head > div:first-child::before { content: ''; position: absolute; inset: -4px 0 -4px -14px; z-index: -1; pointer-events: none; border-radius: 32px; background: rgba(10, 10, 30, .3); filter: blur(18px); }
+.page-head h1 { text-shadow: 0 2px 16px rgba(0, 0, 0, .45); }
+.page-head p { color: #fff; text-shadow: 0 1px 8px rgba(0, 0, 0, .6); }
+.crumb { color: rgba(255, 255, 255, .9); text-shadow: 0 1px 6px rgba(0, 0, 0, .55); }
+.toolbar > label { text-shadow: 0 1px 6px rgba(0, 0, 0, .55); }
+
+/* Charts that grow with their card (Overview traffic next to a taller posture card). */
+.chart-box.stretch { flex: 1 1 auto; min-height: 240px; }
+.chart-box.stretch > svg { position: absolute; inset: 0; }
+
+/* Middle truncation: the start shrinks with an ellipsis, the end (id, file name) stays. */
+.mid { display: flex; min-width: 0; max-width: 100%; overflow: hidden; white-space: nowrap; }
+.mid > span:first-child { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+.mid > span + span { flex: none; }
+td.path > .mid { display: flex; }
+/* Event stream: title + age, host and path (middle-truncated), then client and method. */
+.feed-row > .col { min-width: 0; }
+.feed-row .t-line { justify-content: space-between; gap: 8px; min-width: 0; }
+.feed-row .t-line .age { margin-left: 0; flex: none; }
+
+/* Top-bar search suggestions. */
+.search { position: relative; }
+.suggest { position: absolute; top: calc(100% + 6px); right: 0; width: max(100%, 420px); max-width: calc(100vw - 20px); max-height: 380px; overflow-y: auto; z-index: 35; border-radius: 14px; padding: 6px; display: flex; flex-direction: column; gap: 2px; color: var(--ink);
+  /* The theme glass twice: nearly opaque, so the toolbar underneath does not show through. */
+  background: linear-gradient(var(--glass), var(--glass)), linear-gradient(var(--glass), var(--glass)); }
+.suggest .opt { display: flex; align-items: center; gap: 10px; min-height: 38px; padding: 6px 10px; border-radius: 10px; cursor: pointer; font-size: 13px; }
+.suggest .opt:hover, .suggest .opt[aria-selected="true"] { background: color-mix(in srgb, var(--acc) 14%, transparent); }
+.suggest .kind { flex: none; min-width: 46px; text-align: center; font-size: 11px; font-weight: 800; padding: 3px 6px; border-radius: 6px; background: color-mix(in srgb, var(--pri) 16%, transparent); color: var(--pri-t); }
+.suggest .k-q { background: color-mix(in srgb, var(--ink) 10%, transparent); color: var(--ink2); }
+.suggest .val { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.suggest .n { flex: none; font-size: 12px; color: var(--muted); }
+
+/* Reports: filter chips for values that came from the search. */
+.filter-chips:empty { display: none; }
+.fchip { display: inline-flex; align-items: center; gap: 8px; max-width: 100%; padding: 4px 4px 4px 12px; border-radius: 999px; font-size: 13px; background: color-mix(in srgb, var(--pri) 12%, transparent); }
+.fchip .mono { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fchip .linkbtn { font-size: 18px; line-height: 1; padding: 2px 8px; }
+
+/* Settings -> Admin activity detail as fields. */
+table.admin-log td { vertical-align: top; }
+.detail-kv { margin: 0; grid-template-columns: max-content minmax(0, 1fr); gap: 2px 10px; font-size: 12px; min-width: 220px; }
+.detail-kv dd { font-weight: 600; }
