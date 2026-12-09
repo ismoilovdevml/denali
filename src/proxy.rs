@@ -413,11 +413,6 @@ impl Proxy {
             }
         }
 
-        let monitor = state.mode() == Mode::Monitor;
-        let (pre, _) = decide(&v.findings, v.bypass, v.forced, &cfg.waf);
-        // Denied on cheap facts alone: answer without reading a byte of the body.
-        let early = !monitor && matches!(pre, Action::Block | Action::Challenge);
-
         let host = parts
             .headers
             .get(header::HOST)
@@ -425,6 +420,12 @@ impl Proxy {
             .or_else(|| uri.host())
             .unwrap_or("")
             .to_string();
+        // `waf.host_mode` / `[[route]] mode`, else the global mode.
+        let monitor = state.mode_for(cfg, &host) == Mode::Monitor;
+        let (pre, _) = decide(&v.findings, v.bypass, v.forced, &cfg.waf);
+        // Denied on cheap facts alone: answer without reading a byte of the body.
+        let early = !monitor && matches!(pre, Action::Block | Action::Challenge);
+
         let pool = d.pool_for(&host);
 
         let mut out_body = OutBody::Empty;

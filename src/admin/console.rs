@@ -6,6 +6,7 @@
 use super::http_util::*;
 use super::overrides::SavedBan;
 use crate::core::{Action, Event, ReqView, TlsInfo, now_ms};
+use crate::detect::Exclusion;
 use crate::geo::GeoInfo;
 use crate::rules::{AccessConfig, RuleConfig, RuleSet};
 use crate::state::AppState;
@@ -253,7 +254,20 @@ pub fn bot(st: &AppState) -> Value {
         }
     }
     let llm_paths = cfg.detect.llm_paths.len();
+    // Console values of this screen that replace denali.toml values (badges + "reset to file").
+    let drift: Vec<Value> = st
+        .overrides
+        .lock()
+        .drift(&st.base_cfg.load())
+        .into_iter()
+        .filter(|d| {
+            d["key"]
+                .as_str()
+                .is_some_and(|k| k.starts_with("bot.") || k.starts_with("ai/"))
+        })
+        .collect();
     json!({
+        "drift": drift,
         "enabled": b.enabled,
         "stats": s,
         "classes": {
@@ -578,6 +592,7 @@ pub fn rules(st: &AppState) -> Value {
         },
         "waf": cfg.waf,
         "geoip": st.geo.load().enabled(),
+        "exclusions": exclusions_json(st),
     })
 }
 
@@ -746,20 +761,29 @@ fn with_event_view<T>(ev: &Event, f: impl FnOnce(&ReqView, &str, &GeoInfo) -> T)
     f(&view, &norm, &geo)
 }
 
-/// Run a draft rule against the events in memory: how many it matches and how many of those
-/// were allowed (i.e. would change outcome).
-pub fn dry_run_events(rule: &RuleConfig, events: &[Arc<Event>]) -> anyhow::Result<Value> {
+/// Run a draft rule against the events in memory: how many it matches, how many of those were
+/// allowed, and how many forwarded requests the rule would stop (`outcome_changes`: block and
+/// challenge stop every one; a score rule those whose score would reach `block_threshold`) or
+/// flagged requests an allow rule would let through (`would_let_through`).
+pub fn dry_run_events(
+    rule: &RuleConfig,
+    events: &[Arc<Event>],
+    block_threshold: u32,
+) -> anyhow::Result<Value> {
     let mut r = rule.clone();
     r.enabled = Some(true);
     let set = RuleSet::compile(std::slice::from_ref(&r), &AccessConfig::default())?;
     let mut matched = 0u64;
     let mut allowed = 0u64;
+    let mut changes = 0u64;
+    let mut let_through = 0u64;
     let mut ips: HashSet<IpAddr> = HashSet::new();
     let mut samples = Vec::new();
     for ev in events {
         let hit = with_event_view(ev, |v, d, g| {
             let o = set.evaluate(v, d, g);
-            o.action.is_some() || !o.findings.is_empty()
+            // An allow rule matches as `bypass`, without an action or finding.
+            o.bypass || o.action.is_some() || !o.findings.is_empty()
         });
         if hit {
             matched += 1;
@@ -767,6 +791,18 @@ pub fn dry_run_events(rule: &RuleConfig, events: &[Arc<Event>]) -> anyhow::Resul
             if ev.action == Action::Allow {
                 allowed += 1;
             }
+            // Forwarded and not a would-block (monitor) event.
+            let forwarded =
+                ev.action == Action::Allow || (ev.action == Action::Log && !ev.monitored);
+            changes += u64::from(
+                forwarded
+                    && match r.action {
+                        Some(Action::Block | Action::Challenge) => true,
+                        Some(_) => false,
+                        None => ev.score.saturating_add(r.score) >= block_threshold,
+                    },
+            );
+            let_through += u64::from(r.action == Some(Action::Allow) && !forwarded);
             if samples.len() < 20 {
                 samples.push(json!({
                     "id": ev.id, "ts_ms": ev.ts_ms, "client_ip": ev.client_ip, "country": ev.country,
@@ -781,6 +817,8 @@ pub fn dry_run_events(rule: &RuleConfig, events: &[Arc<Event>]) -> anyhow::Resul
         "to_ms": events.first().map(|e| e.ts_ms),
         "matched": matched,
         "previously_allowed": allowed,
+        "outcome_changes": changes,
+        "would_let_through": let_through,
         "unique_ips": ips.len(),
         "samples": samples,
     }))
@@ -800,7 +838,8 @@ pub async fn dry_run(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
         Err(e) => return err(StatusCode::BAD_REQUEST, &e),
     };
     let events = st.audit.ring_events();
-    let r = tokio::task::spawn_blocking(move || dry_run_events(&rule, &events)).await;
+    let threshold = st.cfg.load().waf.block_threshold;
+    let r = tokio::task::spawn_blocking(move || dry_run_events(&rule, &events, threshold)).await;
     match r {
         Ok(Ok(v)) => json_ok(&v),
         Ok(Err(e)) => err(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -916,9 +955,14 @@ pub async fn inspect(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
         }
         let us = t.elapsed().as_micros() as u64;
         let (action, score) = crate::proxy::decide(&findings, ro.bypass, ro.action, &cfg.waf);
+        let host = headers
+            .get(http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .or_else(|| uri.host())
+            .unwrap_or("");
         json!({
             "action": action,
-            "mode": st2.mode(),
+            "mode": st2.mode_for(&cfg, host),
             "score": score,
             "block_threshold": cfg.waf.block_threshold,
             "log_threshold": cfg.waf.log_threshold,
@@ -935,6 +979,390 @@ pub async fn inspect(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
         Ok(v) => json_ok(&v),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
+}
+
+// ------------------------------------------------------------------------------------------
+// Enforcement mode: global, per host, per route
+
+/// `GET /api/mode`: the global mode (file, console, running), every explicit per-host / per-route
+/// mode, and the hosts seen in recent traffic with the mode each one runs in and why.
+pub fn mode_json(st: &AppState) -> Value {
+    use crate::config::ModeSource;
+    let cfg = st.cfg.load();
+    let file = st.base_cfg.load();
+    let ov = st.overrides.lock().clone();
+    let global = st.mode();
+    let mut explicit: Vec<Value> = cfg
+        .waf
+        .host_mode
+        .iter()
+        .map(|(p, m)| {
+            json!({
+                "kind": "host", "pattern": p, "mode": m,
+                "source": if ov.host_modes.contains_key(p) { "console" } else { "file" },
+                "file": file.waf.host_mode.get(p),
+            })
+        })
+        .collect();
+    for (i, r) in cfg.routes.iter().enumerate() {
+        if let Some(m) = r.mode {
+            explicit.push(json!({
+                "kind": "route", "route": i, "pattern": r.hosts.join(", "), "hosts": r.hosts,
+                "mode": m, "source": "file", "file": m,
+            }));
+        }
+    }
+    // Hosts seen: the events in memory (with what they did) plus the top hosts since start.
+    #[derive(Default)]
+    struct Seen {
+        events: u64,
+        would_block: u64,
+        blocked: u64,
+    }
+    let mut seen: std::collections::BTreeMap<String, Seen> = Default::default();
+    let ring = st.audit.ring_events();
+    for ev in &ring {
+        let h = crate::net::host::normalized_host(&ev.host);
+        if h.is_empty() {
+            continue;
+        }
+        let s = seen.entry(h).or_default();
+        s.events += 1;
+        if ev.monitored {
+            s.would_block += 1;
+        } else if matches!(ev.action, Action::Block | Action::Challenge) {
+            s.blocked += 1;
+        }
+    }
+    if let Some(top) = st.audit.stats()["top"]["hosts"].as_array() {
+        for t in top {
+            if let Some(k) = t["key"].as_str() {
+                let h = crate::net::host::normalized_host(k);
+                if !h.is_empty() {
+                    seen.entry(h).or_default();
+                }
+            }
+        }
+    }
+    let mut hosts: Vec<(String, Seen)> = seen.into_iter().collect();
+    hosts.sort_by(|a, b| b.1.events.cmp(&a.1.events).then_with(|| a.0.cmp(&b.0)));
+    hosts.truncate(500);
+    let hosts: Vec<Value> = hosts
+        .into_iter()
+        .map(|(h, s)| {
+            let (mode, source, pattern) = match cfg.mode_override(&h) {
+                Some((m, ModeSource::Host(p))) => (m, "host", Some(p)),
+                Some((m, ModeSource::Route(i))) => {
+                    (m, "route", Some(cfg.routes[i].hosts.join(", ")))
+                }
+                None => (global, "global", None),
+            };
+            json!({
+                "host": h, "mode": mode, "source": source, "pattern": pattern,
+                "events": s.events, "would_block": s.would_block, "blocked": s.blocked,
+            })
+        })
+        .collect();
+    json!({
+        "mode": global,
+        "file_mode": file.waf.mode,
+        "console_mode": ov.mode,
+        "explicit": explicit,
+        "hosts": hosts,
+        "events_scanned": ring.len(),
+    })
+}
+
+#[derive(Deserialize)]
+pub struct ModeBody {
+    /// null with `host` = drop the console mode of that host (back to the file / global mode).
+    mode: Option<crate::core::Mode>,
+    /// Host pattern (exact or `*.example.com`); absent = the global mode.
+    #[serde(default)]
+    host: Option<String>,
+}
+
+/// `PUT /api/mode` `{mode}` (global) or `{mode, host}` (one host pattern; mode null = reset).
+/// Setting the global mode to what `denali.toml` says drops the console value instead of
+/// pinning it, so a later edit of the file takes effect.
+pub async fn set_mode(st: &Arc<AppState>, req: Request<Incoming>, actor: &str) -> Resp {
+    let b: ModeBody = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let host = match b.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
+        None => None,
+        Some(h) => match crate::config::normalize_host_pattern(h) {
+            Ok(h) => Some(h),
+            Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+        },
+    };
+    let detail;
+    let r = match (&host, b.mode) {
+        (None, None) => return err(StatusCode::BAD_REQUEST, "mode must be block or monitor"),
+        (None, Some(m)) => {
+            detail = json!({ "from": st.mode(), "to": m });
+            let file = st.base_cfg.load().waf.mode;
+            st.update_overrides(|o| o.mode = (m != file).then_some(m))
+        }
+        (Some(h), m) => {
+            let cfg = st.cfg.load();
+            detail = json!({ "host": h, "from": st.mode_for(&cfg, h), "to": m });
+            st.update_overrides(|o| match m {
+                Some(m) => {
+                    o.host_modes.insert(h.clone(), m);
+                }
+                None => {
+                    o.host_modes.remove(h);
+                }
+            })
+        }
+    };
+    if let Err(e) = r {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("could not save: {e}"),
+        );
+    }
+    st.audit.record_admin(actor, "mode", detail).await;
+    json_ok(&mode_json(st))
+}
+
+// ------------------------------------------------------------------------------------------
+// Detection exceptions (`[[detect.exclusion]]` made in the console)
+
+/// TOML for one exclusion, to copy into denali.toml.
+pub fn exclusion_toml(x: &Exclusion) -> String {
+    let mut out = String::from("[[detect.exclusion]]\n");
+    let fields: [(&str, &Vec<String>); 4] = [
+        ("paths", &x.paths),
+        ("rules", &x.rules),
+        ("hosts", &x.hosts),
+        ("locations", &x.locations),
+    ];
+    for (k, v) in fields {
+        if !v.is_empty()
+            && let Ok(tv) = toml::Value::try_from(v.clone())
+        {
+            out.push_str(&format!("{k} = {tv}\n"));
+        }
+    }
+    if !x.description.is_empty() {
+        out.push_str(&format!(
+            "description = {}\n",
+            toml::Value::String(x.description.clone())
+        ));
+    }
+    out
+}
+
+/// Normalise a draft exception and check it. Returns a user-facing error.
+fn clean_exclusion(mut x: Exclusion) -> Result<Exclusion, String> {
+    for l in [&mut x.paths, &mut x.rules, &mut x.locations] {
+        l.iter_mut().for_each(|s| *s = s.trim().to_string());
+        l.retain(|s| !s.is_empty());
+    }
+    x.rules.iter_mut().for_each(|r| *r = r.to_ascii_lowercase());
+    x.description = crate::core::truncate(x.description.trim(), 300);
+    if x.paths.is_empty() || x.paths.iter().any(|p| !p.starts_with(['/', '*'])) {
+        return Err("paths: at least one glob starting with '/' or '*'".into());
+    }
+    if x.paths.iter().any(|p| p.trim_matches('*').is_empty()) {
+        return Err("paths: a bare * would cover every path; name the path".into());
+    }
+    if x.rules.is_empty() {
+        return Err("rules: name the detection rule(s) to skip, e.g. sqli-001".into());
+    }
+    if x.rules.iter().any(|r| r.trim_matches('*').is_empty()) {
+        return Err(
+            "rules: a bare * would switch off all detection; use an allow rule for that".into(),
+        );
+    }
+    let hosts: Result<Vec<String>, String> = x
+        .hosts
+        .iter()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty())
+        .map(crate::config::normalize_host_pattern)
+        .collect();
+    x.hosts = hosts?;
+    for l in &x.locations {
+        let kind = l.split_once(':').map_or(l.as_str(), |(k, _)| k);
+        if !["path", "query", "args", "body", "header", "cookie"]
+            .contains(&kind.to_ascii_lowercase().as_str())
+        {
+            return Err(format!(
+                "locations: {l:?}; use path, query:NAME, body:NAME, header:NAME or cookie:NAME"
+            ));
+        }
+    }
+    let m = crate::detect::ExclusionMatcher::new(&x);
+    if m.rule_ids().is_empty() {
+        return Err(format!(
+            "rules: {} match no detection rule (custom rules and bot checks cannot be excluded here; edit or narrow the rule instead)",
+            x.rules.join(", ")
+        ));
+    }
+    Ok(x)
+}
+
+#[derive(Deserialize)]
+pub struct ExclusionBody {
+    #[serde(default)]
+    id: String,
+    exclusion: Exclusion,
+}
+
+/// Run a draft exception against the events in memory: findings it would drop, and requests
+/// whose outcome would change (scored without the dropped findings).
+pub fn dry_run_exclusion(
+    x: &Exclusion,
+    events: &[Arc<Event>],
+    waf: &crate::config::WafConfig,
+) -> Value {
+    let m = crate::detect::ExclusionMatcher::new(x);
+    let (mut matched, mut dropped, mut now_pass) = (0u64, 0u64, 0u64);
+    let mut ips: HashSet<IpAddr> = HashSet::new();
+    let mut samples = Vec::new();
+    for ev in events {
+        let keep: Vec<crate::core::Finding> = ev
+            .findings
+            .iter()
+            .filter(|f| !m.drops(&ev.host, &ev.path, &f.rule_id, &f.location))
+            .cloned()
+            .collect();
+        let n = (ev.findings.len() - keep.len()) as u64;
+        if n == 0 {
+            continue;
+        }
+        matched += 1;
+        dropped += n;
+        ips.insert(ev.client_ip);
+        let (before, _) = crate::proxy::decide(&ev.findings, false, None, waf);
+        let (after, score) = crate::proxy::decide(&keep, false, None, waf);
+        let passes = matches!(before, Action::Block | Action::Challenge)
+            && !matches!(after, Action::Block | Action::Challenge);
+        now_pass += u64::from(passes);
+        if samples.len() < 20 {
+            samples.push(json!({
+                "id": ev.id, "ts_ms": ev.ts_ms, "client_ip": ev.client_ip, "method": ev.method,
+                "host": ev.host, "path": ev.path, "query": ev.query, "action": ev.action,
+                "monitored": ev.monitored, "score_after": score, "passes": passes,
+            }));
+        }
+    }
+    json!({
+        "scanned": events.len(),
+        "from_ms": events.last().map(|e| e.ts_ms),
+        "to_ms": events.first().map(|e| e.ts_ms),
+        "matched": matched,
+        "findings_dropped": dropped,
+        "would_pass": now_pass,
+        "unique_ips": ips.len(),
+        "rule_ids": m.rule_ids(),
+        "samples": samples,
+        "toml": exclusion_toml(x),
+        "note": "Scored again without the dropped findings; custom rules, bans and bot checks are not replayed.",
+    })
+}
+
+pub async fn exclusion_dry_run(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
+    let b: ExclusionBody = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let x = match clean_exclusion(b.exclusion) {
+        Ok(x) => x,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+    };
+    let events = st.audit.ring_events();
+    let waf = st.cfg.load().waf.clone();
+    match tokio::task::spawn_blocking(move || dry_run_exclusion(&x, &events, &waf)).await {
+        Ok(v) => json_ok(&v),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// `POST /api/exclusions`: add a console exception (id optional, generated when empty).
+pub async fn create_exclusion(st: &Arc<AppState>, req: Request<Incoming>, actor: &str) -> Resp {
+    let b: ExclusionBody = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let x = match clean_exclusion(b.exclusion) {
+        Ok(x) => x,
+        Err(e) => return err(StatusCode::BAD_REQUEST, &e),
+    };
+    let id = match b.id.trim() {
+        "" => format!("ex-{:08x}", rand::random::<u32>()),
+        s => s.to_string(),
+    };
+    if id.len() > 64
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c))
+    {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "exception id: 1-64 characters, letters, digits, - _ .",
+        );
+    }
+    if st.overrides.lock().exclusions.contains_key(&id) {
+        return err(
+            StatusCode::CONFLICT,
+            "an exception with this id already exists",
+        );
+    }
+    let detail = json!({ "id": id, "toml": exclusion_toml(&x) });
+    match st.update_overrides(|o| {
+        o.exclusions.insert(id.clone(), x);
+    }) {
+        Ok(()) => {
+            st.audit
+                .record_admin(actor, "exclusion_create", detail)
+                .await;
+            json_ok(&rules(st))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+pub async fn delete_exclusion(st: &Arc<AppState>, id: &str, actor: &str) -> Resp {
+    if !st.overrides.lock().exclusions.contains_key(id) {
+        return err(
+            StatusCode::NOT_FOUND,
+            "only exceptions made in the console can be deleted here; edit denali.toml for the others",
+        );
+    }
+    match st.update_overrides(|o| {
+        o.exclusions.remove(id);
+    }) {
+        Ok(()) => {
+            st.audit
+                .record_admin(actor, "exclusion_delete", json!({ "id": id }))
+                .await;
+            json_ok(&rules(st))
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// File and console exceptions for the rules screen.
+fn exclusions_json(st: &AppState) -> Vec<Value> {
+    let file = st.base_cfg.load();
+    let ov = st.overrides.lock();
+    let row = |id: Option<&str>, x: &Exclusion| {
+        json!({
+            "id": id, "source": if id.is_some() { "console" } else { "file" },
+            "exclusion": x, "toml": exclusion_toml(x),
+        })
+    };
+    file.detect
+        .exclusion
+        .iter()
+        .map(|x| row(None, x))
+        .chain(ov.exclusions.iter().map(|(id, x)| row(Some(id), x)))
+        .collect()
 }
 
 // ------------------------------------------------------------------------------------------
@@ -961,21 +1389,51 @@ pub fn forget_ban(st: &AppState, ip: IpAddr) -> anyhow::Result<()> {
     st.update_overrides(|o| o.bans.retain(|b| b.ip != ip))
 }
 
+/// `GET /api/overrides`: the console layer, plus `drift`: every value it sets in place of a
+/// `denali.toml` value, with both values (see `Overrides::drift`).
 pub fn overrides_json(st: &AppState) -> Value {
     let o = st.overrides.lock().clone();
+    let drift = o.drift(&st.base_cfg.load());
     json!({
         "path": st.overrides_path.as_ref().map(|p| p.display().to_string()),
         "persisted": st.overrides_path.is_some(),
         "empty": o.is_empty(),
+        "drift": drift,
         "overrides": o,
     })
 }
 
+/// `DELETE /api/overrides?key=K`: reset one console value to the file's (see
+/// `Overrides::reset` for the keys).
+pub async fn reset_override(st: &Arc<AppState>, key: &str, actor: &str) -> Resp {
+    let mut found = false;
+    let r = st.update_overrides(|o| found = o.reset(key));
+    match r {
+        Ok(()) if found => {
+            st.audit
+                .record_admin(actor, "overrides_reset", json!({ "key": key }))
+                .await;
+            json_ok(&overrides_json(st))
+        }
+        Ok(()) => err(StatusCode::NOT_FOUND, "the console does not set this value"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
 pub async fn clear_overrides(st: &Arc<AppState>, section: &str, actor: &str) -> Resp {
-    if !["all", "mode", "bot", "rules", "bans"].contains(&section) {
+    const SECTIONS: &[&str] = &[
+        "all",
+        "mode",
+        "host_modes",
+        "bot",
+        "rules",
+        "exclusions",
+        "bans",
+    ];
+    if !SECTIONS.contains(&section) {
         return err(
             StatusCode::BAD_REQUEST,
-            "section must be all, mode, bot, rules or bans",
+            "section must be all, mode, host_modes, bot, rules, exclusions or bans",
         );
     }
     let lifted: Vec<IpAddr> = if section == "all" || section == "bans" {
@@ -985,8 +1443,10 @@ pub async fn clear_overrides(st: &Arc<AppState>, section: &str, actor: &str) -> 
     };
     let r = st.update_overrides(|o| match section {
         "mode" => o.mode = None,
+        "host_modes" => o.host_modes.clear(),
         "bot" => o.bot = Default::default(),
         "rules" => o.rules.clear(),
+        "exclusions" => o.exclusions.clear(),
         "bans" => o.bans.clear(),
         _ => {
             let v = o.version;

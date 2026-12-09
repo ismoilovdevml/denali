@@ -118,6 +118,14 @@ impl AppState {
         Some(self.upstream_tls_ms.load(Ordering::Relaxed)).filter(|t| *t > 0)
     }
 
+    /// Mode for a request to this Host: a per-host / per-route mode of `cfg` (the live config),
+    /// else the global mode.
+    pub fn mode_for(&self, cfg: &Config, host: &str) -> Mode {
+        cfg.mode_override(host)
+            .map(|(m, _)| m)
+            .unwrap_or_else(|| self.mode())
+    }
+
     /// The cluster this node belongs to (None when `[cluster]` is off).
     pub fn cluster(&self) -> Option<&Arc<crate::cluster::Cluster>> {
         self.cluster.get()
@@ -198,6 +206,11 @@ impl AppState {
         }
         if let Some(c) = self.cluster() {
             c.record_overrides(&guard, &next);
+        }
+        // Console exceptions (`[[detect.exclusion]]`) live in the detection engine.
+        if guard.exclusions != next.exclusions {
+            self.detect
+                .store(Arc::new(detect::Engine::new(&cfg.detect)));
         }
         self.rules.store(Arc::new(rules));
         self.bot.reconfigure(&self.effective_bot(&cfg.bot));

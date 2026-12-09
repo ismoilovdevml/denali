@@ -7,6 +7,8 @@
 //! | `bot/<field>`    | a `BotOverrides` field (e.g. `challenge_all` = under attack) |
 //! | `ai/<name>`      | per-crawler AI policy (`BotOverrides::ai_crawlers`)          |
 //! | `rule/<id>`      | `{pos, rule}`: a console rule; `pos` orders rules            |
+//! | `hostmode/<host>`| per-host mode (`Overrides::host_modes`)                      |
+//! | `excl/<id>`      | a console detection exception (`Overrides::exclusions`)      |
 //!
 //! Fields are discovered through serde, so fields added to `Overrides` / `BotOverrides` later are
 //! replicated without changes here. `null` is a delete (tombstone).
@@ -23,10 +25,23 @@ pub const OV: &str = "ov/";
 pub const BOT: &str = "bot/";
 pub const AI: &str = "ai/";
 pub const RULE: &str = "rule/";
+pub const HOSTMODE: &str = "hostmode/";
+pub const EXCL: &str = "excl/";
 /// `tok/<id>`: an API token record without the per-node usage fields (`crate::auth::tokens`).
 pub const TOK: &str = "tok/";
 
-const OV_SKIP: &[&str] = &["version", "updated_ms", "bot", "rules", "bans"];
+const OV_SKIP: &[&str] = &[
+    "version",
+    "updated_ms",
+    "bot",
+    "rules",
+    "bans",
+    "host_modes",
+    "exclusions",
+];
+
+/// Top-level map fields of `Overrides` replicated one entry per key: (field, key prefix).
+const MAPS: &[(&str, &str)] = &[("host_modes", HOSTMODE), ("exclusions", EXCL)];
 const MAX_KEY: usize = 256;
 
 pub fn ban_key(ip: IpAddr) -> String {
@@ -57,7 +72,9 @@ pub fn in_override_space(key: &str, value: &Value) -> bool {
     if key.starts_with(BAN) {
         return value.get("persist").and_then(Value::as_bool) == Some(true);
     }
-    [OV, BOT, AI, RULE].iter().any(|p| key.starts_with(p))
+    [OV, BOT, AI, RULE, HOSTMODE, EXCL]
+        .iter()
+        .any(|p| key.starts_with(p))
 }
 
 /// The part of a value compared when diffing (a rule's position is bookkeeping, not content).
@@ -88,6 +105,16 @@ pub fn desired(ov: &Overrides) -> BTreeMap<String, Value> {
                 } else if !v.is_null() {
                     out.insert(format!("{BOT}{f}"), v.clone());
                 }
+            }
+        }
+        for (field, prefix) in MAPS {
+            for (k, v) in o
+                .get(*field)
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+            {
+                out.insert(format!("{prefix}{k}"), v.clone());
             }
         }
     }
@@ -203,9 +230,19 @@ pub fn rebuild(store: &Store, ov: &mut Overrides, now_ms: u64) -> anyhow::Result
     let mut ai = Map::new();
     let mut rules: Vec<(Hlc, String, Value)> = Vec::new();
     let mut bans: Vec<SavedBan> = Vec::new();
+    let mut maps: Vec<(Map<String, Value>, bool)> = vec![(Map::new(), false); MAPS.len()];
     for (k, e) in store.iter() {
         let live = !e.value.is_null();
-        if let Some(f) = k.strip_prefix(OV) {
+        if let Some((i, name)) = MAPS
+            .iter()
+            .enumerate()
+            .find_map(|(i, (_, p))| k.strip_prefix(p).map(|n| (i, n)))
+        {
+            maps[i].1 = true;
+            if live {
+                maps[i].0.insert(name.to_string(), e.value.clone());
+            }
+        } else if let Some(f) = k.strip_prefix(OV) {
             if OV_SKIP.contains(&f) {
                 continue;
             }
@@ -249,6 +286,12 @@ pub fn rebuild(store: &Store, ov: &mut Overrides, now_ms: u64) -> anyhow::Result
         bot.insert("ai_crawlers".into(), Value::Object(ai));
     }
     top.insert("bot".into(), Value::Object(bot));
+    // Like the AI map: a store that has never seen one of these keys keeps the local map.
+    for ((field, _), (m, seen)) in MAPS.iter().zip(maps) {
+        if seen {
+            top.insert(field.to_string(), Value::Object(m));
+        }
+    }
     rules.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     let rules_seen = store.iter().any(|(k, _)| k.starts_with(RULE));
     if rules_seen {
@@ -297,6 +340,21 @@ pub fn validate(c: &Change) -> Result<(), String> {
         }
         return Ok(());
     }
+    if let Some(h) = c.key.strip_prefix(HOSTMODE) {
+        crate::config::normalize_host_pattern(h).map_err(|e| format!("{}: {e}", c.key))?;
+        if !c.value.is_null() {
+            serde_json::from_value::<crate::core::Mode>(c.value.clone())
+                .map_err(|e| format!("{}: {e}", c.key))?;
+        }
+        return Ok(());
+    }
+    if c.key.strip_prefix(EXCL).is_some_and(|id| !id.is_empty()) {
+        if !c.value.is_null() {
+            serde_json::from_value::<crate::detect::Exclusion>(c.value.clone())
+                .map_err(|e| format!("{}: {e}", c.key))?;
+        }
+        return Ok(());
+    }
     if [OV, BOT, AI].iter().any(|p| c.key.starts_with(p)) {
         return Ok(());
     }
@@ -341,6 +399,17 @@ mod tests {
                 until_ms: 0,
                 reason: "manual".into(),
             }],
+            host_modes: [("app.example.com".to_string(), Mode::Block)].into(),
+            exclusions: [(
+                "ex-1".to_string(),
+                crate::detect::Exclusion {
+                    paths: vec!["/api/x".into()],
+                    rules: vec!["sqli-001".into()],
+                    hosts: vec!["app.example.com".into()],
+                    ..Default::default()
+                },
+            )]
+            .into(),
             ..Default::default()
         }
     }
@@ -358,6 +427,12 @@ mod tests {
         assert!(store.get("ai/GPTBot").is_some());
         assert!(store.get("rule/r1").is_some());
         assert!(store.get("ban/192.0.2.7").is_some());
+        assert_eq!(
+            store.get("hostmode/app.example.com").unwrap().value,
+            "block"
+        );
+        assert!(store.get("excl/ex-1").is_some());
+        assert!(store.get("ov/host_modes").is_none() && store.get("ov/exclusions").is_none());
         assert!(diff(&ov, &store, stamper("a")).is_empty());
 
         let mut other = Overrides::default();
@@ -366,7 +441,45 @@ mod tests {
         assert_eq!(other.bot, ov.bot);
         assert_eq!(other.rules.len(), 1);
         assert_eq!(other.bans, ov.bans);
+        assert_eq!(other.host_modes, ov.host_modes);
+        assert_eq!(other.exclusions, ov.exclusions);
         assert!(diff(&other, &store, stamper("a")).is_empty());
+    }
+
+    #[test]
+    fn host_modes_replicate_per_host() {
+        // Two nodes set the mode of different hosts at the same time: both survive.
+        let mut store = Store::default();
+        let base = Overrides::default();
+        let mut a = base.clone();
+        a.host_modes.insert("a.example.com".into(), Mode::Block);
+        let mut b = base.clone();
+        b.host_modes.insert("b.example.com".into(), Mode::Monitor);
+        for c in diff_edit(&base, &a, &store, stamper("a")) {
+            store.merge(c);
+        }
+        for c in diff_edit(&base, &b, &Store::default(), stamper("b")) {
+            store.merge(c);
+        }
+        let mut merged = base.clone();
+        rebuild(&store, &mut merged, 5).unwrap();
+        assert_eq!(merged.host_modes.len(), 2);
+        // A reset is a tombstone for that host only.
+        let mut reset = merged.clone();
+        reset.host_modes.remove("a.example.com");
+        // (A later clock than the writes above, so the tombstone wins.)
+        let ch = diff_edit(&merged, &reset, &store, || Hlc::new(5000, 0, "a"));
+        assert_eq!(ch.len(), 1);
+        assert_eq!(
+            (ch[0].key.as_str(), &ch[0].value),
+            ("hostmode/a.example.com", &Value::Null)
+        );
+        store.merge(ch[0].clone());
+        rebuild(&store, &mut merged, 5).unwrap();
+        assert_eq!(
+            merged.host_modes.keys().collect::<Vec<_>>(),
+            vec!["b.example.com"]
+        );
     }
 
     #[test]
@@ -437,5 +550,11 @@ mod tests {
         assert!(validate(&bad("etc/passwd", json!(1))).is_err());
         assert!(validate(&bad("rule/a", json!({"rule": {"id": "b"}}))).is_err());
         assert!(validate(&bad("ban/10.0.0.1", Value::Null)).is_ok());
+        assert!(validate(&bad("hostmode/a.example.com", json!("off"))).is_err());
+        assert!(validate(&bad("hostmode/a b", json!("block"))).is_err());
+        assert!(validate(&bad("hostmode/a.example.com", json!("monitor"))).is_ok());
+        assert!(validate(&bad("excl/x", json!({"paths": "not-a-list"}))).is_err());
+        assert!(validate(&bad("excl/", Value::Null)).is_err());
+        assert!(validate(&bad("excl/x", json!({"paths": ["/a"], "rules": ["xss-*"]}))).is_ok());
     }
 }

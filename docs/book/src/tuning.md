@@ -59,9 +59,20 @@ paths = ["/admin/editor/save*"]
 ips = ["198.51.100.0/24"]
 ```
 
-Per-path exclusions of single detection rules (rather than disabling a rule everywhere or allowing a
-whole path) are being added as `[[detect.exclusion]]`; when your version has them they are listed in
-the [configuration reference](configuration.md#detect).
+To switch off one detection rule on one path (and host) instead of everywhere, or instead of allowing
+the whole path, use `[[detect.exclusion]]` (see the [configuration reference](configuration.md#detectexclusion)):
+every other check keeps running there.
+
+From the console: open the event, choose **Create exception…**. The rule builder opens prefilled from
+the event (host, path with ids turned into `*`, method, client IP, the triggering rule ids and where
+they matched). Pick **Skip the rule on this path** (a detection exception) or **Allow matching
+requests** (an allow rule that skips every check); the dry run shows, against the events in memory,
+how many findings would be dropped and which requests would no longer be blocked. Exceptions made
+this way are listed under **Rules & Policies → Detection exceptions** with their TOML. Findings of
+custom rules and bot checks cannot be skipped per path: narrow or edit that rule instead.
+
+New rules start with the **Log** action. When the chosen action would block or challenge requests
+that were allowed (per the dry run), **Create rule** asks for a second click that states how many.
 
 Changes apply with `systemctl reload denali`. Rules created in the console apply at once and are
 stored in the console state file.
@@ -70,7 +81,14 @@ stored in the console state file.
 
 When monitor mode shows no false positives for a full cycle, set `waf.mode = "block"` (file or
 console). Keep watching blocked events for the first days; a `block` that should not happen can be
-turned into an allow rule in the console.
+turned into an exception in the console.
+
+With many sites behind one Denali, switch host by host: `[waf.host_mode]` in the file
+(`"shop.example.com" = "block"`, `*.example.com` wildcards allowed), `mode` on a `[[route]]`, or
+**Settings → Protection → Mode per host**, which lists the hosts seen with their "would block" counts.
+Switching to Block in the console asks for confirmation and names the hosts it reaches. A console
+value wins over `denali.toml` and is marked "overrides denali.toml" with a **Reset to file** action,
+so a file managed by Ansible or GitOps never drifts silently.
 
 Rate limits run in monitor mode too; they only do not refuse anything. **Rules & policies → Rate
 limits** shows, per path limit, how many requests block mode would have limited. Check those counts

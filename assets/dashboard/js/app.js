@@ -80,8 +80,9 @@ function openEvent(ev) {
     h('div', { class: 'drawer-body' },
       h('div', { class: 'row wrap' },
         h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(json) }, icon('copy', 15), 'Copy JSON'),
+        h('button', { class: 'btn sm primary', type: 'button', dataset: { need: 'manage_rules' }, title: 'Open the rule builder prefilled from this event: allow it, or skip the triggering rule on this path', onclick: () => { closeDrawer(); navigate('rules', { exception: ev.id }); } }, 'Create exception…'),
         h('button', { class: 'btn sm', type: 'button', onclick: () => { closeDrawer(); navigate('reports', { ip: ev.client_ip }); } }, 'Events from this IP'),
-        h('button', { class: 'btn sm danger', type: 'button', dataset: { need: 'manage_bans' }, onclick: () => banIp(ev.client_ip, `event ${ev.id}`) }, 'Ban ' + ev.client_ip)),
+        h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_bans' }, onclick: () => banIp(ev.client_ip, `event ${ev.id}`) }, 'Ban IP…')),
       h('section', null, h('h3', { text: 'Summary' }), kv([
         ['Time', `${fmtTime(ev.ts_ms, true)} (${fmtAgo(ev.ts_ms)})`],
         ['Client IP', ev.client_ip, true],
@@ -122,9 +123,43 @@ function closeDrawer() {
   if (prev && prev.isConnected && prev.focus) prev.focus(); else if (shell.main) shell.main.focus();
 }
 
+/** RFC 1918 / CGNAT / loopback / link-local / IPv6 ULA: usually a server, a NAT gateway or an office. */
+function isPrivateIp(ip) {
+  const v4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(ip);
+  if (v4) {
+    const [a, b] = [Number(v4[1]), Number(v4[2])];
+    return a === 10 || a === 127 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254);
+  }
+  const l = ip.toLowerCase();
+  return l === '::1' || /^f[cd]/.test(l) || /^fe[89ab]/.test(l);
+}
+
+/** What `ip` did in the last hour, from the events in memory (flagged and logged requests). */
+async function ipActivity(ip) {
+  const since = Date.now() - 3600e3;
+  const r = await api('/api/events?' + qs({ ip, since_ms: since, limit: 5000 }));
+  const hosts = new Map();
+  const acts = { block: 0, challenge: 0, log: 0, allow: 0, would: 0 };
+  for (const e of r.events) {
+    hosts.set(e.host || '—', (hosts.get(e.host || '—') || 0) + 1);
+    if (e.monitored) acts.would++; else acts[e.action] = (acts[e.action] || 0) + 1;
+  }
+  return { count: r.events.length, hosts: [...hosts.entries()].sort((a, b) => b[1] - a[1]), acts };
+}
+
 async function banIp(ip, reason) {
   if (!can('manage_bans')) { toast(cannotText('manage_bans'), true); return; }
-  const ok = await confirmBox(`Ban ${ip}?`, `Every request from ${ip} will be blocked for 1 hour. The ban survives a restart and can be lifted under Rules & Policies.`, 'Ban for 1 hour', true);
+  let act = null;
+  try { act = await ipActivity(ip); } catch { /* shown as unknown below */ }
+  const parts = act ? [['blocked', act.acts.block], ['would block (monitor)', act.acts.would], ['challenged', act.acts.challenge], ['logged', act.acts.log], ['allowed', act.acts.allow]].filter((x) => x[1]).map(([l, n]) => `${fmtInt(n)} ${l}`) : [];
+  const body = h('div', { class: 'col gap12' },
+    act ? h('p', null, act.count
+      ? [`In the last hour: `, h('b', { text: `${fmtInt(act.count)} request${act.count === 1 ? '' : 's'}` }), ` kept in memory (${parts.join(', ')}) on `, h('b', { text: `${act.hosts.length} host${act.hosts.length === 1 ? '' : 's'}` }), ':']
+      : 'No requests from this address in the last hour among the events kept in memory (allowed requests are only kept with [audit] log_allowed).') : h('p', { class: 'muted', text: 'Recent activity could not be loaded.' }),
+    act && act.hosts.length ? h('ul', { class: 'scope-list' }, act.hosts.slice(0, 8).map(([hn, n]) => h('li', null, h('span', { class: 'mono', text: hn }), ` · ${fmtInt(n)}`)), act.hosts.length > 8 ? h('li', { class: 'muted', text: `and ${act.hosts.length - 8} more` }) : null) : null,
+    isPrivateIp(ip) ? h('p', { class: 'warn-box', text: `${ip} is a private address: usually one of your own servers, a NAT gateway or an office network. A ban blocks every request from it, including legitimate ones.` }) : null,
+    h('p', { class: 'muted', text: `Every request from ${ip} will be blocked for 1 hour. The ban survives a restart and can be lifted under Rules & Policies.` }));
+  const ok = await confirmBox(`Ban ${ip}?`, body, 'Ban for 1 hour', true);
   if (!ok) return;
   try {
     await api('/api/bans', { method: 'POST', json: { ip, secs: 3600, reason: reason || 'banned from the console' } });

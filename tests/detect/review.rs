@@ -295,6 +295,7 @@ fn exclusions_stay_case_sensitive() {
             paths: vec!["/api/posts*".into()],
             rules: vec!["xss-*".into()],
             locations: vec![],
+            ..Default::default()
         }],
         ..no_budget()
     });

@@ -45,10 +45,40 @@ export function render(root, ctx) {
     mount(panel, h('p', { class: 'empty', style: { color: '#fff' }, text: 'Loading…' }));
     let mode, ov;
     try { [mode, ov] = await Promise.all([api('/api/mode'), api('/api/overrides')]); } catch (e) { mount(panel, h('p', { class: 'form-err', text: e.message })); return; }
+    const onOff = (x) => (x === true ? 'on' : x === false ? 'off' : x);
+    const drift = (ov.drift || []).map((d) => ({ ...d, file: onOff(d.file), console: onOff(d.console) }));
+    const driftOf = (key) => drift.find((d) => d.key === key);
+    const resetKey = async (key, label) => {
+      if (!(await confirmBox(`Reset ${label} to denali.toml?`, 'The console value is dropped and the value from denali.toml applies again, now and after every reload.', 'Reset to file'))) return;
+      try { await api('/api/overrides?key=' + encodeURIComponent(key), { method: 'DELETE' }); toast('Reset to denali.toml'); ctx.refreshStats(); protection(); } catch (e) { toast(e.message, true); }
+    };
+    /** "overrides denali.toml" badge + reset link for a console value. */
+    const driftMark = (key, label) => {
+      const d = driftOf(key);
+      if (!d) return null;
+      return h('span', { class: 'row wrap', style: { gap: '8px' } },
+        d.differs ? h('span', { class: 'badge drift', title: `denali.toml says ${d.file}; the console sets ${d.console}`, text: `overrides denali.toml (${d.file})` }) : h('span', { class: 'badge pinned', title: 'Same as denali.toml today, but a later edit of the file will not apply until this is reset.', text: 'pinned by the console' }),
+        h('button', { class: 'linkbtn', type: 'button', dataset: { need: 'clear_overrides' }, text: 'Reset to file', 'aria-label': `Reset ${label} to denali.toml`, onclick: () => resetKey(key, label) }));
+    };
+    const hosts = mode.hosts || [];
+    const plural = (n, w) => `${fmtInt(n)} ${w}${n === 1 ? '' : 's'}`;
+    /** Confirmation for a switch, saying which hosts it reaches. */
+    const scopeBody = (to, affected, keep, note) => {
+      const wb = affected.reduce((s, x) => s + x.would_block, 0);
+      return h('div', { class: 'col gap12' },
+        h('p', null, to === 'block'
+          ? [affected.length ? ['Blocks requests on ', h('b', { text: plural(affected.length, 'host') }), ' seen recently'] : 'Blocks requests on every host without a mode of its own (no traffic seen yet)', wb ? [', where ', h('b', { text: fmtInt(wb) }), ` request${wb === 1 ? ' was' : 's were'} logged as “would block” among the events in memory.`] : '.']
+          : [affected.length ? ['Stops blocking on ', h('b', { text: plural(affected.length, 'host') }), ' seen recently'] : 'Stops blocking on every host without a mode of its own', ': attacks there are logged but forwarded.']),
+        affected.length ? h('ul', { class: 'scope-list' }, affected.slice(0, 10).map((x) => h('li', null, h('span', { class: 'mono', text: x.host }), x.would_block ? ` · ${fmtInt(x.would_block)} would block` : null)), affected.length > 10 ? h('li', { class: 'muted', text: `and ${affected.length - 10} more` }) : null) : null,
+        keep.length ? h('p', { class: 'small muted', text: `Not affected (own mode): ${keep.slice(0, 8).map((x) => `${x.host} (${x.mode})`).join(', ')}${keep.length > 8 ? ` and ${keep.length - 8} more` : ''}.` }) : null,
+        note ? h('p', { class: 'small muted', text: note }) : null);
+    };
     const modeSeg = radioGroup([['block', 'Block'], ['monitor', 'Monitor']], mode.mode, async (m) => {
-      const ok = await confirmBox(m === 'monitor' ? 'Switch to monitor mode?' : 'Switch to blocking mode?',
-        m === 'monitor' ? 'Attacks will be logged but not blocked or challenged until you switch back. Use it to tune rules without risk to users.' : 'Requests that reach the block threshold will be blocked again.',
-        m === 'monitor' ? 'Switch to monitor' : 'Enable blocking', m === 'monitor');
+      const affected = hosts.filter((x) => x.source === 'global' && x.mode !== m);
+      const keep = hosts.filter((x) => x.source !== 'global' && x.mode !== m);
+      const ok = await confirmBox(m === 'monitor' ? 'Switch every host to monitor mode?' : 'Switch to blocking mode?',
+        scopeBody(m, affected, keep, m === 'monitor' ? 'Use it to tune rules without risk to users.' : 'Hosts with their own mode (below) are not changed. To roll out host by host, set the mode per host instead.'),
+        m === 'monitor' ? 'Switch to monitor' : `Block on ${affected.length ? plural(affected.length, 'host') : 'all hosts'}`, m === 'block');
       if (!ok) throw new Error('');
       await api('/api/mode', { method: 'PUT', json: { mode: m } });
       toast(`Mode: ${m}`);
@@ -56,6 +86,52 @@ export function render(root, ctx) {
       protection();
     }, { label: 'Enforcement mode' });
     modeSeg.dataset.need = 'set_mode';
+
+    // ---- per host
+    const setHost = async (host, m) => {
+      const x = hosts.find((y) => y.host === host);
+      if (m === 'block') {
+        const ok = await confirmBox(`Block on ${host}?`, scopeBody('block', host.startsWith('*.') ? hosts.filter((y) => y.host.endsWith(host.slice(1))) : [x || { host, would_block: 0 }], [], 'Saved in the console; wins over denali.toml for this host. Reset it to go back to the file.'), `Block on ${host}`, true);
+        if (!ok) throw new Error('');
+      }
+      await api('/api/mode', { method: 'PUT', json: { host, mode: m } });
+      toast(m ? `${host}: ${m}` : `${host}: back to inherited mode`);
+      ctx.refreshStats();
+      protection();
+    };
+    const explicit = mode.explicit || [];
+    const srcText = (x) => {
+      if (x.source === 'global') return `global (${mode.mode})`;
+      if (x.source === 'route') return `[[route]] ${x.pattern}`;
+      const e = explicit.find((y) => y.kind === 'host' && y.pattern === x.pattern);
+      return e && e.source === 'console' ? `console: ${x.pattern}` : `[waf.host_mode] ${x.pattern}`;
+    };
+    const hostRows = hosts.slice(0, 100).map((x) => {
+      const own = explicit.find((e) => e.kind === 'host' && e.pattern === x.host);
+      const seg = radioGroup([['block', 'Block'], ['monitor', 'Monitor']], x.mode, (m) => setHost(x.host, m), { label: `Mode for ${x.host}` });
+      seg.dataset.need = 'set_mode';
+      return h('tr', null,
+        h('td', { class: 'mono small' }, x.host),
+        h('td', null, seg),
+        h('td', { class: 'small' }, h('div', { text: srcText(x) }), own && own.source === 'console' ? driftMark(`host_mode/${x.host}`, x.host) : null),
+        h('td', { class: 'right num', text: fmtInt(x.would_block) }),
+        h('td', { class: 'right num', text: fmtInt(x.blocked) }));
+    });
+    const patternRows = explicit.filter((e) => !(e.kind === 'host' && hosts.some((x) => x.host === e.pattern))).map((e) => h('tr', null,
+      h('td', { class: 'mono small', text: e.pattern }),
+      h('td', null, h('span', { class: 'badge ' + (e.mode === 'block' ? 'block' : 'log'), text: e.mode })),
+      h('td', { class: 'small' }, h('div', { text: e.kind === 'route' ? `[[route]] in denali.toml` : e.source === 'console' ? 'console' : 'denali.toml [waf.host_mode]' }), e.source === 'console' ? driftMark(`host_mode/${e.pattern}`, e.pattern) : null),
+      h('td', { class: 'right num', text: '—' }), h('td', { class: 'right num', text: '—' })));
+    const hostIn = h('input', { type: 'text', class: 'mono grow', placeholder: 'app.example.com or *.example.com', 'aria-label': 'Host or host pattern', list: 'host-options' });
+    const hostMode = h('select', { 'aria-label': 'Mode for this host' }, h('option', { value: 'monitor', text: 'Monitor' }), h('option', { value: 'block', text: 'Block' }));
+    const hostForm = h('form', { class: 'row wrap', dataset: { need: 'set_mode' } }, hostIn,
+      h('datalist', { id: 'host-options' }, hosts.map((x) => h('option', { value: x.host }))), hostMode, h('button', { class: 'btn', type: 'submit', text: 'Set mode' }));
+    hostForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const host = hostIn.value.trim();
+      if (!host) { hostIn.focus(); return; }
+      try { await setHost(host, hostMode.value); } catch (er) { if (er.message) toast(er.message, true); }
+    });
     const reload = h('button', { class: 'btn', type: 'button', dataset: { need: 'reload_config' } }, icon('refresh', 16), 'Reload denali.toml');
     reload.addEventListener('click', async () => {
       reload.disabled = true;
@@ -68,19 +144,39 @@ export function render(root, ctx) {
       try { await api('/api/overrides?section=' + section, { method: 'DELETE' }); toast('Console changes discarded'); ctx.refreshStats(); protection(); } catch (e) { toast(e.message, true); }
     };
     const row = (label, value, section) => [h('dt', { text: label }), h('dd', { class: 'row between' }, h('span', { text: value }), section && value !== 'none' ? h('button', { class: 'linkbtn', type: 'button', dataset: { need: 'clear_overrides' }, text: 'Discard', 'aria-label': `Discard ${label}`, onclick: () => discard(section, label.toLowerCase()) }) : null)];
+    const own = hosts.filter((x) => x.source !== 'global').length;
+    const hostModes = Object.keys(o.host_modes || {});
+    const excl = Object.keys(o.exclusions || {});
+    const driftRows = drift.map((d) => h('tr', null,
+      h('td', { class: 'small' }, d.label), h('td', { class: 'mono small', text: String(d.console) }), h('td', { class: 'mono small', text: String(d.file) }),
+      h('td', null, h('span', { class: 'badge ' + (d.differs ? 'drift' : 'pinned'), text: d.differs ? 'overrides denali.toml' : 'pinned (same as file)' })),
+      h('td', { class: 'right' }, h('button', { class: 'linkbtn', type: 'button', dataset: { need: 'clear_overrides' }, text: 'Reset to file', 'aria-label': `Reset ${d.label} to denali.toml`, onclick: () => resetKey(d.key, d.label) }))));
     mount(panel,
       h('div', { class: 'grid g-2-1' },
-        h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Enforcement mode' }), h('p', { class: 'card-sub', text: mode.mode === 'monitor' ? 'Monitor: everything is inspected and logged, nothing is blocked.' : 'Block: requests over the anomaly threshold are blocked; bots may be challenged.' })), modeSeg),
+        h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Enforcement mode' }), h('p', { class: 'card-sub', text: (mode.mode === 'monitor' ? 'Monitor: everything is inspected and logged, nothing is blocked' : 'Block: requests over the anomaly threshold are blocked; bots may be challenged') + ` on every host without its own mode${own ? ` (${plural(own, 'host')} seen recently have one, see below)` : ''}.` })),
+          h('div', { class: 'row wrap' }, modeSeg, driftMark('mode', 'the enforcement mode'))),
         h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Configuration file' }), h('p', { class: 'card-sub', text: 'Re-reads denali.toml without dropping connections (same as SIGHUP). Listener and audit settings need a restart. Console changes stay layered on top.' })), reload)),
       h('section', { class: 'glass card card-in' },
-        h('div', null, h('h2', { text: 'Changes made in the console' }), h('p', { class: 'card-sub', text: ov.persisted ? 'Saved atomically to the file below, loaded at startup and kept across reloads.' : 'Not persisted: no audit path or config file to put them next to. Set [admin] state_file.' })),
+        h('div', null, h('h2', { text: 'Mode per host' }), h('p', { class: 'card-sub', text: 'Roll blocking out host by host. A host takes its own mode (console or [waf.host_mode]), else its [[route]] mode, else the global mode. Hosts below are the ones seen in recent traffic; “would block” counts the monitor-mode events in memory.' })),
+        hostForm,
+        hostRows.length || patternRows.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'host-modes' },
+          h('thead', null, h('tr', null, h('th', { text: 'Host' }), h('th', { text: 'Mode' }), h('th', { text: 'From' }), h('th', { class: 'right', text: 'Would block' }), h('th', { class: 'right', text: 'Blocked' }))),
+          h('tbody', null, patternRows, hostRows))) : h('p', { class: 'empty', text: 'No hosts seen yet. Type a host above to give it its own mode before traffic arrives.' })),
+      h('section', { class: 'glass card card-in' },
+        h('div', null, h('h2', { text: 'Changes made in the console' }), h('p', { class: 'card-sub', text: ov.persisted ? 'Saved atomically to the file below, loaded at startup and kept across reloads. They win over denali.toml, so a config managed by Ansible or GitOps can differ from what runs: the table lists every such value.' : 'Not persisted: no audit path or config file to put them next to. Set [admin] state_file.' })),
         h('dl', { class: 'kv' },
           h('dt', { text: 'File' }), h('dd', { class: 'mono', text: ov.path || '— (memory only)' }),
           row('Mode', o.mode || 'none', 'mode'),
+          row('Host modes', hostModes.length ? `${hostModes.length}: ${hostModes.join(', ')}` : 'none', 'host_modes'),
           row('Bot policy', botChanges ? `${botChanges} setting${botChanges > 1 ? 's' : ''}${Object.keys(o.bot.ai_crawlers).length ? `, ${Object.keys(o.bot.ai_crawlers).length} agent polic${Object.keys(o.bot.ai_crawlers).length > 1 ? 'ies' : 'y'}` : ''}` : 'none', 'bot'),
           row('Rules', o.rules.length ? `${o.rules.length}: ${o.rules.map((r) => r.id).join(', ')}` : 'none', 'rules'),
+          row('Exceptions', excl.length ? `${excl.length}: ${excl.join(', ')}` : 'none', 'exclusions'),
           row('Bans', o.bans.length ? String(o.bans.length) : 'none', 'bans'),
           h('dt', { text: 'Last change' }), h('dd', { text: o.updated_ms ? fmtTime(o.updated_ms, true) : 'never' })),
+        driftRows.length ? h('div', { class: 'col gap12' }, h('h3', { text: 'Values that replace denali.toml' }),
+          h('div', { class: 'table-wrap' }, h('table', null,
+            h('thead', null, h('tr', null, h('th', { text: 'Setting' }), h('th', { text: 'Console' }), h('th', { text: 'denali.toml' }), h('th', { text: 'State' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
+            h('tbody', null, driftRows)))) : null,
         !ov.empty ? h('button', { class: 'btn danger', type: 'button', dataset: { need: 'clear_overrides' }, onclick: () => discard('all', 'all console changes') }, 'Discard all console changes') : null));
   }
 

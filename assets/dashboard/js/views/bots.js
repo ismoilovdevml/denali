@@ -37,6 +37,21 @@ export function render(root, ctx) {
     return null;
   }
 
+  /** "overrides denali.toml" badge and "Reset to file" for a console value that differs from the file. */
+  function driftMark(key, label) {
+    const raw = (data.drift || []).find((x) => x.key === key && x.differs);
+    if (!raw) return null;
+    const v = (x) => (x === true ? 'on' : x === false ? 'off' : x);
+    const d = { ...raw, file: v(raw.file), console: v(raw.console) };
+    const reset = async () => {
+      if (!(await confirmBox(`Reset ${label} to denali.toml?`, `denali.toml says ${d.file}; the console value (${d.console}) is dropped.`, 'Reset to file'))) return;
+      try { await api('/api/overrides?key=' + encodeURIComponent(key), { method: 'DELETE' }); data = await api('/api/bot'); toast('Reset to denali.toml'); draw(); } catch (e) { toast(e.message, true); }
+    };
+    return h('div', { class: 'row wrap', style: { gap: '8px' } },
+      h('span', { class: 'badge drift', title: `denali.toml says ${d.file}; the console sets ${d.console}`, text: `overrides denali.toml (${d.file})` }),
+      h('button', { class: 'linkbtn', type: 'button', dataset: { need: 'clear_overrides' }, text: 'Reset to file', 'aria-label': `Reset ${label} to denali.toml`, onclick: reset }));
+  }
+
   function draw() {
     const b = data;
     const c = b.classes;
@@ -83,7 +98,9 @@ export function render(root, ctx) {
     } });
     const policyCard = h('section', { class: 'glass card card-in' },
       h('div', null, h('h2', { text: 'Default AI policy' }), h('p', { class: 'card-sub', text: 'Applies to every AI agent without its own policy below.' })),
+      driftMark('bot.ai_default_action', 'the default AI policy'),
       policyGroup,
+      driftMark('bot.challenge_all', 'under-attack mode'),
       !b.challenge_enabled ? h('p', { class: 'small', style: { color: 'var(--warn-t)', 'font-weight': '700' }, text: 'The proof-of-work challenge is off, so “Challenge” lets agents through.' }) : null,
       h('div', { class: 'row between divider', style: { 'padding-top': '12px' } }, h('div', null, h('b', { text: 'Under-attack mode' }), h('p', { class: 'small muted', text: 'Challenge every browser without a pass.' })), uam));
 
@@ -91,6 +108,7 @@ export function render(root, ctx) {
       h('div', { class: 'row between' }, h('b', { text: l.name }),
         l.on == null ? h('span', { class: 'chip flat', text: l.key === 'ja4' ? 'part of heuristics' : b.llm_paths.length ? `${b.llm_paths.length} LLM path${b.llm_paths.length > 1 ? 's' : ''}` : 'off' })
           : switchEl({ checked: l.on, label: l.name, disabled: !b.enabled, onchange: (on) => put({ layer: { key: l.key, on } }, `${l.name}: ${on ? 'on' : 'off'}`) })),
+      driftMark(`bot.${l.key}`, l.name),
       h('p', { class: 'small muted', text: l.desc }),
       h('div', { class: 'foot' }, h('span', { class: 'muted', text: `Caught since start · ${l.caught_label}` }), h('span', { class: 'mono', style: { 'font-weight': '700' }, text: fmtInt(l.caught) })))));
 

@@ -48,12 +48,18 @@ upstream_timeout_secs = 60              # time to the upstream's response header
 # [[route]]
 # hosts = ["api.example.com", "*.example.org"]
 # upstream = "http://10.0.0.5:8000"
+# mode = "block"                        # optional: this route's own mode; unset = waf.mode
 
 [waf]
-mode = "block"                          # "block" or "monitor" (log only)
+mode = "block"                          # "block" or "monitor" (log only); hosts with their own mode keep it
 block_threshold = 5                     # anomaly score that blocks (one critical finding = 5)
 log_threshold = 4                       # requests whose only signal is a low bot suspicion (max 3) are
                                         # counted, not logged; any other finding is always logged
+
+# Roll block mode out host by host: exact host > longest *.wildcard > [[route]] mode > waf.mode.
+# [waf.host_mode]
+# "shop.example.com" = "block"
+# "*.internal.example.com" = "monitor"
 
 [access]
 allow = []                              # CIDRs that skip every check
@@ -75,6 +81,7 @@ llm_paths = []                          # prompt-injection checks only here, e.g
 # paths = ["/api/posts*"]
 # rules = ["xss-*"]
 # locations = ["body:content"]          # optional; empty = every location
+# hosts = ["cms.example.com"]           # optional; empty = every host
 
 [bot]
 rate_rps = 50.0                         # per client IP (IPv6 grouped by /64)
@@ -180,8 +187,10 @@ token_file = "/etc/denali/admin.token"  # break-glass admin login (and Authoriza
 metrics_public = false
 # trusted_proxies = []                  # proxies whose X-Forwarded-For/-Proto the console believes (client IP for
                                         # sessions, audit, login lockout). Unset = server.trusted_proxies; [] = none
-# Changes made in the web console (bans, AI policy, rules, under-attack mode) are saved here and
-# layered over this file at startup and on reload. Default: denali-console.json next to the audit log.
+# Changes made in the web console (mode and per-host mode, bans, AI policy, rules, exceptions,
+# under-attack mode) are saved here and layered over this file at startup and on reload; they win
+# over this file (Settings -> Protection lists the differences). Default: denali-console.json next
+# to the audit log.
 # state_file = "/var/lib/denali/denali-console.json"
 # Where this edge is, for the arcs on the console's attack map (needs [geoip]).
 # edge_lat = 50.11

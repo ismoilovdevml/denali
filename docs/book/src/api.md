@@ -135,7 +135,8 @@ in the table need `admin`.
 | `POST /api/bans`, `DELETE /api/bans/{ip}` | | yes | yes |
 | `PUT /api/bot/policy` | | yes | yes |
 | `POST/PUT/DELETE /api/rules...` | | yes | yes |
-| `POST /api/rules/dry-run`, `/api/rules/toml`, `/api/inspect` | | yes | yes |
+| `POST /api/exclusions`, `DELETE /api/exclusions/{id}` | | yes | yes |
+| `POST /api/rules/dry-run`, `/api/rules/toml`, `/api/exclusions/dry-run`, `/api/inspect` | | yes | yes |
 | `PUT /api/mode`, `DELETE /api/overrides` | | yes | yes |
 | `GET /api/export`, `/api/report` | | yes | yes |
 | `GET /api/config`, `POST /api/reload` | | | yes |
@@ -143,6 +144,34 @@ in the table need `admin`.
 
 The same table is served by `GET /api/identity/providers` (`endpoints`) and enforced by
 `auth::required_action`.
+
+## Enforcement mode, console changes and exceptions
+
+```text
+GET    /api/mode                      global mode (running, denali.toml, console), every per-host /
+                                      per-route mode, and the hosts seen in recent traffic with the
+                                      mode each runs in, where it comes from and its would-block count
+PUT    /api/mode                      {"mode": "block"}                       global
+                                      {"mode": "block", "host": "app.example.com"}  one host or *.pattern
+                                      {"mode": null, "host": "app.example.com"}     drop that host's console mode
+GET    /api/overrides                 the console layer; `drift` lists every value it sets in place of a
+                                      denali.toml value: {key, label, file, console, differs}
+DELETE /api/overrides?key=K           reset one value to denali.toml (K from `drift`: mode,
+                                      host_mode/<host>, bot.<setting>, ai/<agent>; also rule/<id>,
+                                      exclusion/<id>)
+DELETE /api/overrides?section=S       all, mode, host_modes, bot, rules, exclusions or bans
+POST   /api/exclusions                {"id": "fp-search", "exclusion": {"paths": ["/search"],
+                                      "rules": ["xss-*"], "hosts": ["shop.example.com"],
+                                      "locations": ["query:q"], "description": "..."}}  (id optional)
+POST   /api/exclusions/dry-run        {"exclusion": {...}}: findings dropped and requests that would
+                                      no longer be blocked, among the events in memory, plus the TOML
+DELETE /api/exclusions/{id}           a console exception (file ones: edit denali.toml)
+```
+
+Setting the global mode to the value `denali.toml` has removes the console value instead of pinning
+it, so a later edit of the file applies. A per-host value is kept as set (it is an explicit choice for
+that host). `POST /api/rules/dry-run` also returns `outcome_changes` (forwarded requests the rule
+would block or challenge) and `would_let_through` (flagged requests an allow rule would pass).
 
 ## Security notes
 

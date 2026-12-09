@@ -872,6 +872,283 @@ async fn console_changes_persist_and_survive_reload() {
 }
 
 #[tokio::test]
+async fn host_modes_drift_and_reset_over_the_api() {
+    let (state, base, c) = start(Some(TOKEN), |cfg| {
+        cfg.waf.mode = Mode::Monitor;
+        cfg.waf
+            .host_mode
+            .insert("pay.example.com".into(), Mode::Block);
+    })
+    .await;
+    let mut ev = sample_event(Action::Log);
+    ev.monitored = true;
+    ev.host = "app.example.com:443".into();
+    state.audit.record(ev);
+    let (k, v) = bearer();
+    let a = [(k, v.as_str()), ("content-type", "application/json")];
+    let ok = |r: R| {
+        assert_eq!(r.status, 200, "{}", r.body);
+        r.json()
+    };
+    let m = ok(call(&c, "GET", &format!("{base}/api/mode"), &a, None).await);
+    assert_eq!(m["mode"], "monitor");
+    assert_eq!(m["file_mode"], "monitor");
+    assert_eq!(m["explicit"][0]["pattern"], "pay.example.com");
+    assert_eq!(m["explicit"][0]["source"], "file");
+    let app = |m: &Value| {
+        m["hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["host"] == "app.example.com")
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(app(&m)["source"], "global");
+    assert_eq!(app(&m)["would_block"], 1);
+
+    // Per host from the console: wins over the file entry, reported as drift.
+    let m = ok(call(
+        &c,
+        "PUT",
+        &format!("{base}/api/mode"),
+        &a,
+        Some(r#"{"mode":"block","host":"App.Example.com"}"#),
+    )
+    .await);
+    assert_eq!(app(&m)["mode"], "block");
+    assert_eq!(app(&m)["source"], "host");
+    ok(call(
+        &c,
+        "PUT",
+        &format!("{base}/api/mode"),
+        &a,
+        Some(r#"{"mode":"monitor","host":"pay.example.com"}"#),
+    )
+    .await);
+    let cfg = state.cfg.load();
+    assert_eq!(state.mode_for(&cfg, "app.example.com"), Mode::Block);
+    assert_eq!(state.mode_for(&cfg, "pay.example.com"), Mode::Monitor);
+    assert_eq!(
+        call(
+            &c,
+            "PUT",
+            &format!("{base}/api/mode"),
+            &a,
+            Some(r#"{"mode":"block","host":"https://x/"}"#)
+        )
+        .await
+        .status,
+        400
+    );
+    let o = ok(call(&c, "GET", &format!("{base}/api/overrides"), &a, None).await);
+    let drift = o["drift"].as_array().unwrap();
+    let pay = drift
+        .iter()
+        .find(|d| d["key"] == "host_mode/pay.example.com")
+        .unwrap();
+    assert_eq!(
+        (&pay["file"], &pay["console"]),
+        (&json!("block"), &json!("monitor"))
+    );
+    assert_eq!(pay["differs"], true);
+
+    // Reset one key: the file's value applies again, the other console value stays.
+    let o = ok(call(
+        &c,
+        "DELETE",
+        &format!("{base}/api/overrides?key=host_mode/pay.example.com"),
+        &a,
+        None,
+    )
+    .await);
+    assert_eq!(o["drift"].as_array().unwrap().len(), 1);
+    let cfg = state.cfg.load();
+    assert_eq!(state.mode_for(&cfg, "pay.example.com"), Mode::Block);
+    assert_eq!(state.mode_for(&cfg, "app.example.com"), Mode::Block);
+    assert_eq!(
+        call(
+            &c,
+            "DELETE",
+            &format!("{base}/api/overrides?key=host_mode/pay.example.com"),
+            &a,
+            None
+        )
+        .await
+        .status,
+        404
+    );
+    // Global: the file's value is not pinned; another value is.
+    ok(call(
+        &c,
+        "PUT",
+        &format!("{base}/api/mode"),
+        &a,
+        Some(r#"{"mode":"block"}"#),
+    )
+    .await);
+    assert_eq!(state.overrides.lock().mode, Some(Mode::Block));
+    ok(call(
+        &c,
+        "PUT",
+        &format!("{base}/api/mode"),
+        &a,
+        Some(r#"{"mode":"monitor"}"#),
+    )
+    .await);
+    assert_eq!(state.overrides.lock().mode, None);
+    // mode null with a host = back to inherited.
+    ok(call(
+        &c,
+        "PUT",
+        &format!("{base}/api/mode"),
+        &a,
+        Some(r#"{"mode":null,"host":"app.example.com"}"#),
+    )
+    .await);
+    assert!(state.overrides.lock().host_modes.is_empty());
+}
+
+#[tokio::test]
+async fn exceptions_from_events_dry_run_and_apply() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    let probe_ids = |host: &str| -> Vec<String> {
+        let uri: http::Uri = "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"
+            .parse()
+            .unwrap();
+        let mut hm = http::HeaderMap::new();
+        hm.insert(http::header::HOST, host.parse().unwrap());
+        let view = crate::core::ReqView {
+            client_ip: "192.0.2.1".parse().unwrap(),
+            method: &http::Method::GET,
+            uri: &uri,
+            path: "/search",
+            query: "q=%3Cscript%3Ealert(1)%3C/script%3E",
+            headers: &hm,
+            body: b"",
+            body_truncated: false,
+            tls: None,
+        };
+        state
+            .detect
+            .load()
+            .inspect(&view)
+            .into_iter()
+            .map(|f| f.rule_id)
+            .collect()
+    };
+    // The XSS rule the real engine reports for this request; the stored event carries it.
+    let catalog_xss = probe_ids("shop.test")
+        .into_iter()
+        .find(|r| r.starts_with("xss-"))
+        .expect("an xss finding");
+    let probe = |host: &str| probe_ids(host).contains(&catalog_xss);
+    // sample_event: host shop.test, path /search, finding on query q.
+    let mut ev = sample_event(Action::Block);
+    ev.findings[0].rule_id = catalog_xss.clone();
+    ev.findings[0].score = 7;
+    state.audit.record(ev);
+    let (k, v) = bearer();
+    let a = [(k, v.as_str()), ("content-type", "application/json")];
+    let body = |hosts: &str, loc: &str| {
+        format!(
+            r#"{{"exclusion":{{"paths":["/search"],"rules":["{catalog_xss}"],"hosts":[{hosts}],"locations":[{loc}],"description":"false positive"}}}}"#
+        )
+    };
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/exclusions/dry-run"),
+        &a,
+        Some(&body(r#""shop.test""#, r#""query:q""#)),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["matched"], 1);
+    assert_eq!(j["would_pass"], 1);
+    assert!(
+        j["toml"]
+            .as_str()
+            .unwrap()
+            .starts_with("[[detect.exclusion]]\npaths = [\"/search\"]")
+    );
+    // Another host or location: nothing dropped.
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/exclusions/dry-run"),
+        &a,
+        Some(&body(r#""other.test""#, r#""query:q""#)),
+    )
+    .await;
+    assert_eq!(r.json()["matched"], 0);
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/exclusions/dry-run"),
+        &a,
+        Some(&body(r#""shop.test""#, r#""body:q""#)),
+    )
+    .await;
+    assert_eq!(r.json()["matched"], 0);
+    // Refused: no known rule, bare *, unknown location kind.
+    for bad in [
+        r#"{"exclusion":{"paths":["/a"],"rules":["no-such-rule"]}}"#,
+        r#"{"exclusion":{"paths":["/a"],"rules":["*"]}}"#,
+        r#"{"exclusion":{"paths":["*"],"rules":["xss-*"]}}"#,
+        r#"{"exclusion":{"paths":["/a"],"rules":["xss-*"],"locations":["nope:x"]}}"#,
+        r#"{"exclusion":{"paths":["/a"],"rules":["xss-*"],"hosts":["a b"]}}"#,
+    ] {
+        let r = call(&c, "POST", &format!("{base}/api/exclusions"), &a, Some(bad)).await;
+        assert_eq!(r.status, 400, "{bad}: {}", r.body);
+    }
+    // Create: the detection engine is rebuilt and drops the finding on that host only.
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/exclusions"),
+        &a,
+        Some(&format!(
+            r#"{{"id":"fp-search",{}"#,
+            &body(r#""shop.test""#, "")[1..]
+        )),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let ex = r.json()["exclusions"].as_array().unwrap().clone();
+    assert_eq!(ex.len(), 1);
+    assert_eq!(ex[0]["source"], "console");
+    assert_eq!(ex[0]["id"], "fp-search");
+    assert!(!probe("shop.test"), "excluded on shop.test");
+    assert!(probe("other.test"), "still detected elsewhere");
+    assert_eq!(
+        call(
+            &c,
+            "POST",
+            &format!("{base}/api/exclusions"),
+            &a,
+            Some(r#"{"id":"fp-search","exclusion":{"paths":["/a"],"rules":["xss-*"]}}"#)
+        )
+        .await
+        .status,
+        409
+    );
+    // Delete (or reset through the overrides key) restores detection.
+    let r = call(
+        &c,
+        "DELETE",
+        &format!("{base}/api/exclusions/fp-search"),
+        &a,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(probe("shop.test"));
+    assert!(state.overrides.lock().exclusions.is_empty());
+}
+
+#[tokio::test]
 async fn dry_run_counts_matches_and_previously_allowed() {
     let (state, base, c) = start(Some(TOKEN), |_| {}).await;
     state
@@ -901,7 +1178,41 @@ async fn dry_run_counts_matches_and_previously_allowed() {
     assert_eq!(j["scanned"], 4);
     assert_eq!(j["matched"], 2);
     assert_eq!(j["previously_allowed"], 1);
+    assert_eq!(
+        j["outcome_changes"], 1,
+        "the allowed one would now be blocked"
+    );
     assert_eq!(j["samples"].as_array().unwrap().len(), 2);
+    // Log changes no outcome; allow lets the blocked one through.
+    for (action, changes, through) in [("log", 0, 0), ("allow", 0, 1), ("challenge", 1, 0)] {
+        let r = call(
+            &c,
+            "POST",
+            &format!("{base}/api/rules/dry-run"),
+            &a,
+            Some(&format!(
+                r#"{{"rule":{{"action":"{action}","paths":["/admin*"],"countries":["de"]}}}}"#
+            )),
+        )
+        .await;
+        let j = r.json();
+        assert_eq!(j["outcome_changes"], changes, "{action}");
+        assert_eq!(j["would_let_through"], through, "{action}");
+    }
+    // A score rule changes an outcome only where the score reaches block_threshold (5).
+    let mut low = geo_event(Action::Allow, "DE", 64496, "/admin/low");
+    low.score = 1;
+    state.audit.record(low);
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/rules/dry-run"),
+        &a,
+        Some(r#"{"rule":{"score":2,"paths":["/admin*"],"countries":["de"]}}"#),
+    )
+    .await;
+    // /admin/a (score 7 + 2) would block; /admin/low (1 + 2) would not.
+    assert_eq!(r.json()["outcome_changes"], 1, "{}", r.body);
     let r = call(
         &c,
         "POST",
