@@ -47,6 +47,7 @@ fn ev(i: u64, action: Action) -> Event {
         country: None,
         asn: None,
         as_org: None,
+        service: None,
     }
 }
 
@@ -933,4 +934,117 @@ async fn statistics_are_saved_periodically() {
         ..cfg.clone()
     };
     assert!(off.stats_file().is_none());
+}
+
+fn bot_notice(score: u32) -> Finding {
+    Finding {
+        rule_id: "bot-suspicion".into(),
+        category: Category::Bot,
+        score,
+        location: Location::Header("user-agent".into()),
+        evidence: "python-requests/2.32".into(),
+        message: "automation suspicion 2: HTTP library user-agent".into(),
+    }
+}
+
+fn series_total(j: &serde_json::Value, step: &str, key: &str) -> u64 {
+    j["series"][step][key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64().unwrap())
+        .sum()
+}
+
+/// Low-signal bot hints are kept out of findings and categories; a bot-suspicion notice counts as
+/// a finding only when it alone stopped the request. Service-client requests and monitored
+/// (would-block) requests have their own counters and per-bucket series, and all of it survives
+/// a snapshot round trip.
+#[test]
+fn hints_services_and_monitored_series_are_counted_apart() {
+    use stats::{Stats, StatsSnap};
+    let s = Stats::new(64);
+    // Allowed library client: a hint.
+    let mut e = ev(1, Action::Allow);
+    e.findings = vec![bot_notice(2)];
+    s.observe(&e);
+    // Logged (empty UA reaches the log threshold) but not stopped: still a hint.
+    let mut e = ev(2, Action::Log);
+    e.findings = vec![bot_notice(3)];
+    s.observe(&e);
+    // Blocked SQL injection from a library client: SQLi counts, the bot notice is a hint.
+    let mut e = ev(3, Action::Block);
+    e.findings.push(bot_notice(2));
+    s.observe(&e);
+    // Challenged on suspicion alone: a real bot finding.
+    let mut e = ev(4, Action::Challenge);
+    e.findings = vec![bot_notice(3)];
+    s.observe(&e);
+    // Would have been challenged on suspicion alone (monitor mode): a real bot finding.
+    let mut e = ev(5, Action::Log);
+    e.monitored = true;
+    e.findings = vec![bot_notice(3)];
+    s.observe(&e);
+    // A service client.
+    let mut e = ev(6, Action::Allow);
+    e.service = Some("backend".into());
+    s.observe(&e);
+
+    let now = now_ms();
+    let j = s.json(now, 10);
+    assert_eq!(j["totals"]["requests"], 6);
+    assert_eq!(j["totals"]["hints"], 3);
+    assert_eq!(j["totals"]["findings"], 3, "SQLi + two bot findings");
+    assert_eq!(j["categories"]["bot"], 2);
+    assert_eq!(j["categories"]["sqli"], 1);
+    assert_eq!(j["totals"]["service_requests"], 1);
+    assert_eq!(j["service_clients"]["requests"], 1);
+    assert_eq!(j["service_clients"]["top"][0]["key"], "backend");
+    assert_eq!(j["totals"]["monitored"], 1);
+    for k in ["10s", "1m", "1h", "1d"] {
+        assert_eq!(series_total(&j, k, "monitored"), 1, "series {k}");
+        assert_eq!(
+            j["series"][k]["monitored"].as_array().unwrap().len(),
+            j["series"][k]["requests"].as_array().unwrap().len()
+        );
+    }
+    let mut prom = String::new();
+    s.prometheus(&mut prom);
+    assert!(prom.contains("denali_bot_hints_total 3\n"), "{prom}");
+    assert!(prom.contains("denali_service_client_requests_total 1\n"));
+    assert!(prom.contains("denali_findings_total{category=\"bot\"} 2\n"));
+
+    // Through JSON, as on disk.
+    let text = serde_json::to_string(&s.snapshot(now)).unwrap();
+    let back: StatsSnap = serde_json::from_str(&text).unwrap();
+    let r = Stats::new(64);
+    r.restore(&back, now);
+    let k = r.json(now, 10);
+    for key in [
+        "requests",
+        "hints",
+        "findings",
+        "service_requests",
+        "monitored",
+    ] {
+        assert_eq!(k["totals"][key], j["totals"][key], "totals.{key}");
+    }
+    assert_eq!(k["categories"], j["categories"]);
+    assert_eq!(k["service_clients"]["top"][0]["count"], 1);
+    for step in ["10s", "1m", "1h", "1d"] {
+        assert_eq!(series_total(&k, step, "monitored"), 1, "restored {step}");
+    }
+
+    // A snapshot written before these counters existed still loads.
+    let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+    for f in ["hints", "service", "services", "series_monitored"] {
+        old.as_object_mut().unwrap().remove(f);
+    }
+    let old: StatsSnap = serde_json::from_value(old).unwrap();
+    let r = Stats::new(64);
+    r.restore(&old, now);
+    let k = r.json(now, 10);
+    assert_eq!(k["totals"]["requests"], 6);
+    assert_eq!(k["totals"]["hints"], 0);
+    assert_eq!(series_total(&k, "1m", "monitored"), 0);
 }

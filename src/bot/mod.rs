@@ -2,7 +2,9 @@
 //! proof-of-work challenge, trap paths and scanner behaviour.
 //!
 //! Order inside `check`: trap path -> scanner flag (set by `observe`) -> rate limits ->
-//! attack-tool UA -> AI crawler policy -> automation heuristics -> challenge decision.
+//! attack-tool UA -> AI crawler policy -> service clients -> automation heuristics -> challenge
+//! decision. Service clients (`[[bot.service_clients]]`, see [`service`]) skip the heuristics and,
+//! when matched by network, the challenge; every earlier step still applies to them.
 //! Every step is lock-light: one DashMap shard lock per request for the per-client state,
 //! an `ArcSwap` load for the compiled config, one Aho-Corasick pass over the User-Agent.
 
@@ -12,6 +14,7 @@ pub mod glob;
 pub mod heuristics;
 pub mod ja4;
 pub mod ja4db;
+pub mod service;
 pub mod state;
 pub mod webbotauth;
 
@@ -23,6 +26,7 @@ use challenge::{COOKIE_NAME, PageAssets, Signer, VERIFY_PATH};
 use dashmap::DashMap;
 use glob::{GlobSet, is_safe_redirect, normalize_path, query_param};
 use serde::{Deserialize, Serialize};
+pub use service::{ServiceClient, ServiceMatch};
 pub use state::OverflowPolicy;
 use state::{IpTable, Limits, client_key, path_hash};
 use std::collections::HashMap;
@@ -187,6 +191,11 @@ pub struct BotConfig {
     pub auto_ban: bool,
     /// CIDRs never banned automatically (still rate limited and blocked per request).
     pub trusted_networks: Vec<String>,
+    /// Known machine-to-machine callers (`[[bot.service_clients]]`): still checked for attacks,
+    /// rate limited and subject to custom rules, but not scored by the automation heuristics
+    /// (and, when matched by network, never challenged). Reported as "internal service".
+    /// See [`service`].
+    pub service_clients: Vec<ServiceClient>,
 
     // Rate limiting.
     pub rate_limit_enabled: bool,
@@ -309,6 +318,7 @@ impl Default for BotConfig {
             state_dir: String::new(),
             auto_ban: true,
             trusted_networks: Vec::new(),
+            service_clients: Vec::new(),
             rate_limit_enabled: true,
             rate_rps: 50.0,
             rate_burst: 200.0,
@@ -380,6 +390,8 @@ pub struct BotVerdict {
     /// Explanation for the client when the block needs one (a non-browser request under attack
     /// mode). The proxy shows it on the block page; see [`no_js_response`].
     pub message: Option<&'static str>,
+    /// The request comes from a configured service client (`[[bot.service_clients]]`).
+    pub service: Option<ServiceMatch>,
 }
 
 /// Shown to clients that cannot run the challenge while it is required.
@@ -424,6 +436,7 @@ struct Compiled {
     ja4: ja4db::Ja4Db,
     /// Normalized Signature-Agent URL -> action.
     agents: HashMap<String, Action>,
+    services: Vec<service::CompiledService>,
 }
 
 fn refill_ms(rps: f64, burst: f64) -> u64 {
@@ -549,6 +562,7 @@ impl Compiled {
             table,
             ja4: ja4db::Ja4Db::build(&cfg.ja4_db, &cfg.ja4_tools),
             agents,
+            services: service::compile(&cfg.service_clients),
             cfg: cfg.clone(),
         }
     }
@@ -609,6 +623,8 @@ struct Stats {
     no_js_blocked: AtomicU64,
     /// Requests whose JA4 matched a known non-browser TLS stack.
     tls_tool_hits: AtomicU64,
+    /// Requests from configured service clients that reached the heuristics step (not scored).
+    service_clients: AtomicU64,
     wba_verified: AtomicU64,
     wba_unverified: AtomicU64,
     ai_hits: DashMap<String, AtomicU64>,
@@ -701,11 +717,29 @@ impl BotGuard {
             .store(Arc::new(Compiled::new(cfg, generation, &self.secret)));
     }
 
+    /// The configured service client this request comes from, if any (`[[bot.service_clients]]`,
+    /// matched on the resolved client IP and the User-Agent). Works with bot defence off too, so
+    /// reporting stays right.
+    pub fn service_client(&self, req: &ReqView) -> Option<ServiceMatch> {
+        let c = self.cfg.load();
+        if c.services.is_empty() {
+            return None;
+        }
+        service::find(&c.services, req.client_ip, req.user_agent())
+    }
+
     /// Runs before the detection engine on every request.
     pub fn check(&self, req: &ReqView, now_ms: u64) -> BotVerdict {
         let c = self.cfg.load();
         let cfg = &c.cfg;
-        let mut v = BotVerdict::default();
+        let mut v = BotVerdict {
+            service: if c.services.is_empty() {
+                None
+            } else {
+                service::find(&c.services, req.client_ip, req.user_agent())
+            },
+            ..Default::default()
+        };
         if !cfg.enabled {
             return v;
         }
@@ -955,6 +989,15 @@ impl BotGuard {
             // Declared crawlers are judged by their policy, not by browser heuristics; an unverified
             // Signature-Agent header proves nothing, so the heuristics still run for it.
             run_heuristics = verified.is_none() && class.ai.is_none();
+        }
+        // Service clients are known machine callers: no automation guesswork. A network match also
+        // lifts every challenge (a User-Agent alone is the client's claim and does not).
+        if let Some(svc) = &v.service {
+            inc(&self.stats.service_clients);
+            run_heuristics = false;
+            if svc.by_network {
+                skip_challenge = true;
+            }
         }
         if run_heuristics
             && cfg.heuristics_enabled
@@ -1380,6 +1423,7 @@ impl BotGuard {
             "scanner_bans": g(&s.scanner_bans),
             "scanner_agents": g(&s.scanner_agents),
             "ja4_tool_matches": g(&s.tls_tool_hits),
+            "service_clients_exempted": g(&s.service_clients),
             "web_bot_auth": {
                 "verified": g(&s.wba_verified),
                 "unverified": g(&s.wba_unverified),

@@ -11,7 +11,7 @@ pub enum Format {
     Json,
 }
 
-pub const CSV_HEADER: &str = "time_utc,ts_ms,event_id,action,monitored,status,score,client_ip,country,asn,as_org,method,host,path,query,user_agent,ja4,rules,categories,waf_us,upstream_ms\n";
+pub const CSV_HEADER: &str = "time_utc,ts_ms,event_id,action,monitored,status,score,client_ip,country,asn,as_org,method,host,path,query,user_agent,ja4,rules,categories,waf_us,upstream_ms,service\n";
 
 /// Quote a CSV field. Values that a spreadsheet would run as a formula get a leading `'`
 /// (paths and user agents are attacker-controlled).
@@ -67,7 +67,7 @@ pub fn csv_row(ev: &Event) -> String {
     let mut cats: Vec<&str> = ev.findings.iter().map(|f| f.category.as_str()).collect();
     cats.sort_unstable();
     cats.dedup();
-    let fields: [String; 21] = [
+    let fields: [String; 22] = [
         rfc3339(ev.ts_ms),
         ev.ts_ms.to_string(),
         ev.id.clone(),
@@ -91,6 +91,7 @@ pub fn csv_row(ev: &Event) -> String {
         ev.upstream_ms
             .map(|m| format!("{m:.3}"))
             .unwrap_or_default(),
+        ev.service.clone().unwrap_or_default(),
     ];
     for (i, f) in fields.iter().enumerate() {
         if i > 0 {

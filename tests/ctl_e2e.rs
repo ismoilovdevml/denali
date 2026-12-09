@@ -79,6 +79,7 @@ fn event(ip: &str, path: &str) -> Event {
         country: None,
         asn: None,
         as_org: None,
+        service: None,
     }
 }
 

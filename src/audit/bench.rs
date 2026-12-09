@@ -43,6 +43,7 @@ fn long_event(i: usize, cc: &str) -> Event {
         country: Some(cc.into()),
         asn: Some(64496),
         as_org: Some("Example Net".into()),
+        service: None,
     }
 }
 

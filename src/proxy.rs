@@ -152,6 +152,8 @@ struct Verdict {
     block_status: Option<(u16, Option<u64>)>,
     /// Explanation for a client the bot guard refused (non-browser under attack mode).
     message: Option<&'static str>,
+    /// Matched `[[bot.service_clients]]` entry (reported as "internal service").
+    service: Option<crate::bot::ServiceMatch>,
 }
 
 /// Request data owned for inspection on the blocking pool.
@@ -369,6 +371,7 @@ impl Proxy {
                 tls: tls.as_deref(),
             };
             if let Some(ban) = state.bans.check(&client_ip, now) {
+                v.service = state.bot.service_client(&view);
                 v.forced = Some(Action::Block);
                 v.skip_detect = true;
                 v.findings.push(Finding {
@@ -402,7 +405,9 @@ impl Proxy {
                         v.block_status = Some((st, bv.retry_after_secs));
                     }
                     v.message = bv.message;
+                    v.service = bv.service;
                 } else {
+                    v.service = state.bot.service_client(&view);
                     v.skip_detect = true;
                 }
             }
@@ -609,6 +614,7 @@ impl Proxy {
             country: geo.country.clone(),
             asn: geo.asn,
             as_org: geo.as_org.clone(),
+            service: v.service.as_ref().map(|s| s.name.to_string()),
         };
 
         // API callers get JSON they can parse instead of an HTML page.
@@ -779,6 +785,7 @@ impl Proxy {
             country: geo.country.clone(),
             asn: geo.asn,
             as_org: geo.as_org.clone(),
+            service: None,
         };
         self.state.audit.record(ev);
         let api = wants_json(

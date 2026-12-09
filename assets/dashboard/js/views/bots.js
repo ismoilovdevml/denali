@@ -21,6 +21,22 @@ export function render(root, ctx) {
     draw();
   }
 
+  // Which service clients the "Internal services" class holds, or how to set one up when server-to-
+  // server traffic is being counted as automation.
+  function serviceNote(b) {
+    const sc = b.service_clients || {};
+    const top = sc.top || [];
+    if (top.length) {
+      return h('p', { class: 'small muted' }, h('b', { text: 'Internal services: ' }),
+        top.slice(0, 6).map((t) => `${t.key} ${fmtNum(t.count)}`).join(' · '));
+    }
+    if (!sc.configured && b.classes.automation > 0 && b.classes.automation >= b.classes.total * 0.2) {
+      return h('p', { class: 'small muted' }, 'Much of the automation may be your own servers calling each other. List them under ',
+        h('code', { text: '[[bot.service_clients]]' }), ' (networks, optionally with user agents) to count them as internal services: they are still checked for attacks.');
+    }
+    return null;
+  }
+
   function draw() {
     const b = data;
     const c = b.classes;
@@ -28,8 +44,9 @@ export function render(root, ctx) {
       ['ai', 'AI crawlers & agents', c.ai, 'g-ai', 'Matched by user agent or signed-agent headers'],
       ['automation', 'Suspected automation', c.automation, 'g-automation', 'HTTP libraries, headless browsers, odd TLS'],
       ['scanner', 'Scanners & probes', c.scanners, 'g-scanner', 'Attack tools, trap paths, error floods'],
+      ['service', 'Internal services', c.service || 0, 'g-other', 'Configured service clients: attack-checked, not scored as bots'],
       ['other', 'No bot signal', c.other, 'c-pri', 'Everything else (mostly people)'],
-    ];
+    ].filter((x) => x[0] !== 'service' || x[2] > 0 || (b.service_clients && b.service_clients.configured));
     const tot = cls.reduce((a, x) => a + x[2], 0);
     const classCard = h('section', { class: 'glass card card-in wide' },
       h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Who is visiting, really' }),
@@ -40,7 +57,8 @@ export function render(root, ctx) {
       h('div', { class: 'grid g-kpi' }, cls.map((x) => h('div', { class: 'col gap4' },
         h('span', { class: 'row small', style: { 'font-weight': '700' } }, h('i', { class: 'sw ' + x[3] }), x[1]),
         h('span', { class: 'mono', style: { 'font-size': '20px', 'font-weight': '700' }, text: fmtNum(x[2]) }),
-        h('span', { class: 'small muted', text: x[4] })))));
+        h('span', { class: 'small muted', text: x[4] })))),
+      serviceNote(b));
 
     const policyGroup = h('div', { class: 'col', role: 'radiogroup', 'aria-label': 'Default AI policy' });
     const cards = POLICIES.map(([v, label, desc]) => {

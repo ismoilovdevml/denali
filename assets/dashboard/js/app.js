@@ -87,6 +87,7 @@ function openEvent(ev) {
         ['Client IP', ev.client_ip, true],
         ev.country ? ['Country', `${countryName(ev.country)} (${ev.country})`] : null,
         ev.asn ? ['Network', `AS${ev.asn}${ev.as_org ? ' · ' + ev.as_org : ''}`] : null,
+        ev.service ? ['Client class', `Internal service · ${ev.service}`] : null,
         ['Outcome', (ACTION_LABEL[ev.action] || ev.action) + (ev.monitored ? ', would have been blocked (monitor mode)' : '')],
         ['Anomaly score', String(ev.score)],
         ['Status', String(ev.status)],

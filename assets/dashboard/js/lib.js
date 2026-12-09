@@ -182,6 +182,8 @@ export function topFinding(ev) {
 export function eventTitle(ev) {
   const f = topFinding(ev);
   if (!f) return ev.action === 'challenge' ? 'Proof-of-work challenge' : ev.action === 'allow' ? 'Allowed request' : 'Request';
+  // Only low bot-suspicion notices on a request that went through: a hint, not an attack.
+  if (!ev.monitored && (ev.action === 'allow' || ev.action === 'log') && ev.findings.every((x) => x.rule_id === 'bot-suspicion')) return 'Low bot signal (hint)';
   return catLabel(f.category);
 }
 

@@ -37,6 +37,7 @@ Score model: each finding adds its score (a critical finding is 5); `waf.block_t
 | Many rules misfire after raising paranoia | lower `detect.paranoia` (1 is the default and the least noisy) |
 | A trusted internal client (monitoring, partner) | `[[rule]]` with `ips` and `action = "allow"`, or `access.allow` (skips **every** check) |
 | A path that carries code or markup by design (CMS editor, API that accepts SQL) | `[[rule]]` with `paths` (and ideally `ips` / `methods`) and `action = "allow"` |
+| Server-to-server traffic (empty or HTTP-library user agents from your own servers) shows up as "suspected automation" | `[[bot.service_clients]]` with the servers' `networks` (optionally `user_agents`): still attack-checked, reported as internal services, never challenged; see [configuration](configuration.md#botservice_clients) |
 | Your own API clients trip the bot heuristics | `bot.allow_agents = ["my-client/"]`, or `bot.exempt_paths` for paths that must never be challenged |
 | JSON/XHR endpoints get the challenge page | they are exempt by default under `/api/*`; add others to `bot.exempt_paths` |
 | Legitimate bursts hit the rate limit | raise `bot.rate_rps` / `rate_burst`, or add a `[[bot.path_limits]]` entry; see [CGNAT](cgnat.md) |

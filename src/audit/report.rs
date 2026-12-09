@@ -191,6 +191,8 @@ pub struct Report {
     pub countries: Vec<(String, u64)>,
     /// (agent, requests)
     pub bots: Vec<(String, u64)>,
+    /// (service client name, requests): `[[bot.service_clients]]`, the "internal service" class.
+    pub services: Vec<(String, u64)>,
     /// (ip, hostile requests)
     pub ips: Vec<(String, u64)>,
     pub events: Vec<EventRow>,
@@ -319,10 +321,10 @@ pub mod xlsx {
             ws.set_column_width(1, 20)?;
             ws.set_column_width(2, 60)?;
         }
-        let sheets: [Sheet; 4] = [
+        let sheets: [Sheet; 5] = [
             (
                 "Attacks",
-                "Top attack types (findings)",
+                "Top attack types (findings; low-signal bot hints excluded)",
                 ["Category", "Findings"],
                 &r.attacks,
             ),
@@ -343,6 +345,12 @@ pub mod xlsx {
                 "Top offending IPs (hostile requests)",
                 ["IP", "Requests"],
                 &r.ips,
+            ),
+            (
+                "Services",
+                "Internal services (service clients, requests)",
+                ["Service client", "Requests"],
+                &r.services,
             ),
         ];
         for (name, title, head, data) in sheets {

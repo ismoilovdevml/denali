@@ -181,6 +181,9 @@ pub struct Event {
     pub asn: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_org: Option<String>,
+    /// Name of the `[[bot.service_clients]]` entry the request matched ("internal service" class).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
 }
 
 pub fn now_ms() -> u64 {
