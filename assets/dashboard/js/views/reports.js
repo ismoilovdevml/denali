@@ -1,11 +1,13 @@
 // Reports & export: printable report (browser "Save as PDF"), event export (CSV / JSON) with
 // filters, event explorer and the audit chain head.
-import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, badge, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL, applyCoverage } from '../lib.js';
+import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL, applyCoverage, rangeText, MONITORED_LABEL } from '../lib.js';
 import { downsample } from '../charts.js';
 
 const PERIODS = { '1h': ['Last hour', '10s', 3600e3], '24h': ['Last 24 hours', '1m', 86400e3], '7d': ['Last 7 days', '1h', 7 * 86400e3], '30d': ['Last 30 days', '1d', 30 * 86400e3] };
 const SECTIONS = [['kpis', 'Key figures'], ['traffic', 'Traffic chart'], ['attacks', 'Top attack types'], ['countries', 'Top source countries'], ['bots', 'AI agents'], ['ips', 'Top offending IPs'], ['audit', 'Audit chain head']];
 const sum = (a) => a.reduce((x, y) => x + y, 0);
+/** Filters that can arrive in the URL (search, "Events" buttons, the event drawer). */
+const FILTERS = [['host', 'Host'], ['ip', 'IP'], ['path', 'Path'], ['rule', 'Rule'], ['id', 'Event id'], ['q', 'Text'], ['country', 'Country'], ['category', 'Category'], ['action', 'Outcome']];
 
 export function render(root, ctx, params) {
   ctx.setHeader('Reports & export', 'A summary for a period as XLSX, PDF or print, and the raw events as CSV or JSON.');
@@ -45,12 +47,21 @@ export function render(root, ctx, params) {
     statsNote);
 
   // ---------------------------------------------------------------- export
-  const f = { action: params.action || '', category: params.category || '', ip: params.ip || '', country: params.country || '', q: params.q || '', span: params.ip || params.q || params.country ? 'all' : '24h', format: 'csv', source: 'memory' };
+  const fromUrl = FILTERS.some(([k]) => params[k]);
+  const f = { action: params.action || '', category: params.category || '', ip: params.ip || '', country: params.country || '', q: params.q || '', host: params.host || '', path: params.path || '', rule: params.rule || '', id: params.id || '', span: fromUrl ? 'all' : '24h', format: 'csv', source: 'memory' };
   const ctl = (el, k) => { el.value = f[k]; el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { f[k] = el.value; refresh(); }); return el; };
-  const action = ctl(h('select', { 'aria-label': 'Action' }, [['', 'All actions'], ['!allow', 'Not allowed'], ['block', 'Blocked'], ['challenge', 'Challenged'], ['log', 'Logged'], ['allow', 'Allowed'], ['monitored', 'Would block (monitor)']].map(([v, l]) => h('option', { value: v, text: l }))), 'action');
+  const action = ctl(h('select', { 'aria-label': 'Action' }, [['', 'All actions'], ['!allow', 'Not allowed'], ['block', 'Blocked'], ['challenge', 'Challenged'], ['log', 'Logged'], ['allow', 'Allowed'], ['monitored', MONITORED_LABEL]].map(([v, l]) => h('option', { value: v, text: l }))), 'action');
   const category = ctl(h('select', { 'aria-label': 'Category' }, h('option', { value: '', text: 'All categories' }), Object.keys(CATEGORY).map((c) => h('option', { value: c, text: catLabel(c) }))), 'category');
   const span = ctl(h('select', { 'aria-label': 'Period' }, [['1h', 'Last hour'], ['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days'], ['all', 'Everything']].map(([v, l]) => h('option', { value: v, text: l }))), 'span');
   const ip = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'IP (end with * for a prefix)', 'aria-label': 'Client IP' }), 'ip');
+  const host = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'Host, e.g. *.example.com', 'aria-label': 'Host' }), 'host');
+  const rule = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'Rule id (* for a prefix)', 'aria-label': 'Rule id' }), 'rule');
+  // Path and event id come from the search box; they show as removable chips.
+  const chips = h('div', { class: 'row wrap filter-chips' });
+  const drawChips = () => mount(chips, [['path', 'Path'], ['id', 'Event id']].filter(([k]) => f[k]).map(([k, l]) => h('span', { class: 'fchip' },
+    h('span', { class: 'small muted', text: l }), h('span', { class: 'mono', text: f[k] }),
+    h('button', { class: 'linkbtn', type: 'button', 'aria-label': `Remove the ${l.toLowerCase()} filter`, text: '×', onclick: () => { f[k] = ''; drawChips(); refresh(); } }))));
+  drawChips();
   const country = ctl(h('input', { type: 'text', class: 'mono', placeholder: 'Country, e.g. DE', maxlength: 2, 'aria-label': 'Country code', style: { width: '130px' } }), 'country');
   const q = ctl(h('input', { type: 'search', class: 'grow', placeholder: 'Search path, query, user agent, rule, evidence, event id', 'aria-label': 'Search' }), 'q');
   const fmtSeg = radioGroup([['csv', 'CSV'], ['json', 'JSON']], f.format, (v) => { f.format = v; refresh(); }, { label: 'Format' });
@@ -59,23 +70,28 @@ export function render(root, ctx, params) {
   const previewInfo = h('p', { class: 'small muted', 'aria-live': 'polite' });
   const table = h('div', { class: 'table-wrap', style: { 'max-height': '560px', 'overflow-y': 'auto' } });
   const redactNote = h('p', { class: 'notice', role: 'note', hidden: true });
-  const exportCard = h('section', { class: 'glass card card-in no-print' },
-    h('div', null, h('h2', { text: 'Export events' }), h('p', { class: 'card-sub', text: 'Streams straight from the server. CSV cells that a spreadsheet would run as formulas are neutralised.' })),
+  const what = FILTERS.filter(([k]) => params[k]).map(([k, l]) => `${l.toLowerCase()} ${params[k]}`).join(', ');
+  const exportCard = h('section', { class: 'glass card card-in no-print events-card' },
+    h('div', null, h('h2', { text: fromUrl ? 'Events' : 'Export events' }), h('p', { class: 'card-sub', text: fromUrl ? `Matching ${what}. Change the filters below or download the result.` : 'Streams straight from the server. CSV cells that a spreadsheet would run as formulas are neutralised.' })),
     redactNote,
-    h('div', { class: 'row wrap' }, action, category, span, ip, country, q),
+    h('div', { class: 'row wrap' }, action, category, span, host, ip, rule, country, q),
+    chips,
     h('div', { class: 'row wrap between' }, h('div', { class: 'row wrap' }, fmtSeg, srcSeg), download),
     previewInfo, table);
 
   const auditCard = h('section', { class: 'glass card card-in no-print' });
 
-  mount(root, h('div', { class: 'grid g-2-1' }, builder, h('div', { class: 'wide col gap16' }, paper)), exportCard, auditCard);
+  // Arriving with a filter (search, "Events" buttons) shows the matching events first.
+  const reportGrid = h('div', { class: 'grid g-2-1' }, builder, h('div', { class: 'wide col gap16' }, paper));
+  if (fromUrl) mount(root, exportCard, reportGrid, auditCard); else mount(root, reportGrid, exportCard, auditCard);
 
   function windowMs() {
     const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 }[f.span];
     return span ? Date.now() - span : 0;
   }
+  let autoOpen = !!params.id;
   async function refresh() {
-    const params = { action: f.action, category: f.category, ip: f.ip, country: f.country.toUpperCase(), q: f.q };
+    const params = { action: f.action, category: f.category, ip: f.ip, country: f.country.toUpperCase(), q: f.q, host: f.host, path: f.path, rule: f.rule, id: f.id };
     const from = windowMs();
     download.href = '/api/export?' + qs({ ...params, format: f.format, source: f.source, from_ms: from || '' });
     download.setAttribute('aria-label', `Download ${f.format.toUpperCase()} from ${f.source === 'memory' ? 'recent events in memory' : 'the audit log'}`);
@@ -83,18 +99,20 @@ export function render(root, ctx, params) {
       const r = await api('/api/events?' + qs({ ...params, limit: 200 }));
       const evs = r.events.filter((e) => e.ts_ms >= from);
       previewInfo.textContent = `${fmtInt(evs.length)} matching event${evs.length === 1 ? '' : 's'} among the newest in memory (the table shows the newest 25; the download has them all)${f.source === 'audit' ? '; the download reads the audit log, which holds only non-allowed requests unless log_allowed is on' : ''}.`;
+      if (autoOpen && evs.length === 1) ctx.openEvent(evs[0]);
+      autoOpen = false;
       mount(table, evs.length ? h('table', null,
-        h('thead', null, h('tr', null, ['Time', 'Outcome', 'Client', 'Request', 'Finding', 'Status'].map((t) => h('th', { text: t })))),
+        h('thead', null, h('tr', null, ['Time', 'Outcome', 'Client', 'Request', 'Finding', 'Status'].map((t, i) => h('th', { class: i > 3 || i === 0 ? 'hide-sm' : null, text: t })))),
         h('tbody', null, evs.slice(0, 25).map((e) => h('tr', { class: 'click', tabindex: 0, onclick: () => ctx.openEvent(e), onkeydown: (k) => { if (k.key === 'Enter') ctx.openEvent(e); } },
-          h('td', { class: 'nowrap small', text: fmtTime(e.ts_ms) }), h('td', null, badge(e.action)),
+          h('td', { class: 'nowrap small hide-sm', text: fmtTime(e.ts_ms) }), h('td', null, eventBadge(e)),
           h('td', { class: 'mono small nowrap', text: e.client_ip + (e.country ? ' · ' + e.country : '') }),
-          h('td', { class: 'path' }, h('span', { class: 'mono small', text: `${e.method} ${e.path}${e.query ? '?' + e.query : ''}` })),
-          h('td', { class: 'small', text: eventTitle(e) }), h('td', { class: 'num', text: e.status })))))
-        : h('p', { class: 'empty', text: 'No events in memory match these filters.' }));
+          h('td', { class: 'path' }, midTrunc(`${e.method} ${e.host}${e.path}${e.query ? '?' + e.query : ''}`, { tail: 16, cls: 'mono small' })),
+          h('td', { class: 'small hide-sm', text: eventTitle(e) }), h('td', { class: 'num hide-sm', text: e.status })))))
+        : h('p', { class: 'empty', text: f.id ? `Event ${f.id} is not in memory any more (only the newest events are kept). Choose “Audit log on disk” and Download to search the audit log for it.` : 'No events in memory match these filters.' }));
     } catch (e) { if (e.status !== 401) previewInfo.textContent = e.message; }
   }
   const refreshSoon = debounce(refresh, 300);
-  for (const el of [ip, country, q]) el.addEventListener('input', refreshSoon);
+  for (const el of [ip, host, rule, country, q]) el.addEventListener('input', refreshSoon);
 
   // ---------------------------------------------------------------- report paper
   function drawPaper() {
@@ -115,6 +133,8 @@ export function render(root, ctx, params) {
     const ser = st.series[key];
     const req = sum(ser.requests), blk = sum(ser.blocked), chl = sum(ser.challenged), lg = sum(ser.logged);
     const from = Math.max(st.since_ms, st.now_ms - spanMs);
+    // State the range the figures really cover when the statistics are younger than the period.
+    const covered = rangeText(st, period);
     const sec = [];
     if (on.has('kpis')) {
       sec.push(h('section', null, h('h3', { text: 'Key figures' }), h('div', { class: 'rep-kpis' },
@@ -142,7 +162,7 @@ export function render(root, ctx, params) {
       h('p', { class: 'mono small', style: { 'overflow-wrap': 'anywhere' }, text: audit.chain_seq == null ? 'The audit log is empty.' : `seq ${audit.chain_seq} · ${audit.alg} · ${audit.chain_hash}` }),
       h('p', { class: 'small', style: { color: '#534D66' }, text: 'Anyone holding the audit file can check it with: denali verify-audit <file>. A matching head proves no record up to this point was changed or removed.' })));
     mount(paper,
-      h('div', { class: 'rep-hero' }, h('h2', { text: 'Denali security report' }), h('p', { text: `${label} · ${fmtTime(from, true)} to ${fmtTime(st.now_ms, true)} · ${location.hostname}` })),
+      h('div', { class: 'rep-hero' }, h('h2', { text: 'Denali security report' }), h('p', { text: `${covered === label ? label : `${covered}, ${label.toLowerCase()} requested`} · ${fmtTime(from, true)} to ${fmtTime(st.now_ms, true)} · ${location.hostname}` })),
       h('div', { class: 'rep-body' }, sec.length ? sec : h('p', { text: 'Choose at least one section.' }),
         h('p', { class: 'small', style: { color: '#534D66' }, text: `Generated ${fmtTime(Date.now(), true)} by Denali ${st.version}. ${st.since_ms > st.now_ms - spanMs ? `Counters start ${fmtAgo(st.since_ms)}, when the process started.` : ''}` })));
   }

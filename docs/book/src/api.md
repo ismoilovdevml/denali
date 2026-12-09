@@ -120,6 +120,33 @@ on one node works on every node, and a revocation reaches every node within one 
 revocation is never undone by a merge, even from a node that was partitioned while it happened. Usage
 (`last_used`) is per node. Tokens that expired more than 30 days ago are removed hourly.
 
+## Event filters
+
+`GET /api/events`, `/api/events/stream` and `/api/export` take the same query parameters; every
+condition that is set must match.
+
+| Parameter | Matches |
+|---|---|
+| `action` | `block`, `challenge`, `log`, `allow`, a comma list, `!allow` (everything not allowed) or `monitored` (would have been blocked in monitor mode) |
+| `host` | Host header, case-insensitive; the port is ignored unless given (`app.example.com:8443`); `*.example.com` matches every subdomain |
+| `id` | one event id: the `Reference:` on the block page and the `x-denali-event` response header |
+| `ip` | client IP; end with `*` for a prefix (`203.0.113.*`) |
+| `path` | case-insensitive substring of the path |
+| `rule` | rule id of any finding, case-insensitive; end with `*` for a prefix (`sqli-*`) |
+| `category` | finding category (`sqli`, `xss`, `bot`, ...) |
+| `country` | ISO country code (needs GeoIP) |
+| `q` | free text in the path, query, user agent, host, method, event id, client IP, JA4, rule ids, evidence and messages |
+| `since_ms` | events at or after this Unix time in milliseconds |
+| `limit` | at most this many events, newest first (default 100; `/api/events` only) |
+
+```sh
+curl -H "Authorization: Bearer $DENALI_TOKEN" \
+  'https://denali.example.com:9090/api/events?host=app.example.com&rule=sqli-*&action=!allow'
+```
+
+The console search box uses them: a host, an IP, a path, a rule id or an event id lands on the
+matching events under Reports & export.
+
 ## Role matrix
 
 The minimum role for each endpoint. Higher roles can do everything lower roles can. Endpoints not

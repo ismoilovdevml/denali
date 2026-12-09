@@ -1,14 +1,15 @@
-// Settings: appearance, protection mode, console overrides, configuration, session and audit.
+// Settings: protection mode, console overrides, configuration, session and audit, appearance.
 import { h, mount, icon, api, store, toast, confirmBox, copyText, fmtInt, fmtTime, fmtAgo, fmtDur, THEMES, currentTheme, setTheme, radioGroup, can, cannotText } from '../lib.js';
 
-let tab = 'appearance';
+let tab = 'protection';
 
 export function render(root, ctx) {
-  ctx.setHeader('Settings', 'Look and feel, enforcement mode, changes made in the console, configuration and audit trail.');
+  ctx.setHeader('Settings', 'Enforcement mode, changes made in the console, configuration, audit trail and look and feel.');
   const panel = h('div', { class: 'col gap16', role: 'tabpanel', id: 'settings-panel' });
   const tabs = h('div', { class: 'tabs glass-dark', role: 'tablist', 'aria-label': 'Settings sections' });
-  const TABS = [['appearance', 'Appearance'], ['protection', 'Protection'], ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy'], ...(store.authRequired ? [['tokens', 'API tokens']] : []), ...(store.authRequired && can('manage_auth') ? [['identity', 'Identity']] : [])];
-  if (!TABS.some((t) => t[0] === tab)) tab = 'appearance';
+  // Security first: Protection opens by default, Appearance comes last.
+  const TABS = [['protection', 'Protection'], ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy'], ...(store.authRequired ? [['tokens', 'API tokens']] : []), ...(store.authRequired && can('manage_auth') ? [['identity', 'Identity']] : []), ['appearance', 'Appearance']];
+  if (!TABS.some((t) => t[0] === tab)) tab = 'protection';
   const btns = TABS.map(([k, l], i) => {
     const b = h('button', { class: 'seg-tab', type: 'button', role: 'tab', id: 'tab-' + k, 'aria-controls': 'settings-panel', 'aria-selected': String(k === tab), tabindex: k === tab ? '0' : '-1', text: l, dataset: k === 'config' ? { need: 'read_config' } : undefined });
     b.addEventListener('click', () => select(k));
@@ -107,11 +108,27 @@ export function render(root, ctx) {
           h('dl', { class: 'kv' }, h('dt', { text: 'File' }), h('dd', { class: 'mono', text: info.path || '—' }), h('dt', { text: 'Head' }), h('dd', { class: 'mono', text: info.chain_seq == null ? 'empty' : `#${info.chain_seq} ${info.chain_hash}` }),
             h('dt', { text: 'Written · dropped · errors' }), h('dd', { text: `${fmtInt(info.written)} · ${fmtInt(info.dropped)} · ${fmtInt(info.write_errors)}` })))),
       h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Admin activity' }), h('p', { class: 'card-sub', text: 'Sign-ins and every change made here, newest first. Each one is also a record in the hash-chained audit log.' })),
-        a.admin_actions.length ? h('div', { class: 'table-wrap' }, h('table', null,
+        a.admin_actions.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'admin-log' },
           h('thead', null, h('tr', null, ['Time', 'Who', 'Action', 'Detail'].map((t) => h('th', { text: t })))),
           h('tbody', null, a.admin_actions.map((x) => h('tr', null, h('td', { class: 'nowrap small', text: fmtTime(x.ts_ms, true) }), h('td', { class: 'mono small nowrap', text: x.actor }),
-            h('td', null, h('span', { class: 'tag', text: x.action })), h('td', { class: 'path' }, h('span', { class: 'mono small', text: JSON.stringify(x.detail) })))))))
+            h('td', null, h('span', { class: 'tag', text: x.action })), h('td', null, detailFields(x.detail)))))))
           : h('p', { class: 'empty', text: 'No admin actions since start.' })));
+  }
+
+  /** Admin action detail as labelled fields (provider, role, IP, user agent…) instead of raw JSON. */
+  function detailFields(d) {
+    if (d == null || typeof d !== 'object' || Array.isArray(d)) return h('span', { class: 'mono small', text: d == null ? '—' : JSON.stringify(d) });
+    const LABEL = { provider: 'Provider', provider_kind: 'Kind', username: 'User', subject: 'Subject', role: 'Role', ip: 'IP', user_agent: 'User agent', reason: 'Reason', session_id: 'Session', count: 'Sessions', token_id: 'Token', secs: 'Seconds', from: 'From', to: 'To', id: 'Id', section: 'Section' };
+    const MONO = new Set(['ip', 'subject', 'session_id', 'token_id', 'id', 'user_agent']);
+    const ORDER = ['username', 'role', 'provider', 'provider_kind', 'ip', 'user_agent', 'reason'];
+    const rank = (k) => (ORDER.includes(k) ? ORDER.indexOf(k) : ORDER.length);
+    const rows = Object.entries(d)
+      .filter(([k, v]) => v != null && v !== '' && k !== 'ts_ms' && k !== 'kind' && !(k === 'subject' && v === d.username) && !(k === 'provider_kind' && String(v).replace(/_/g, '-') === d.provider))
+      .sort((a, b) => rank(a[0]) - rank(b[0]));
+    if (!rows.length) return h('span', { class: 'small muted', text: '—' });
+    return h('dl', { class: 'kv detail-kv' }, rows.map(([k, v]) => [
+      h('dt', { text: LABEL[k] || k.replace(/_/g, ' ').replace(/^./, (c) => c.toUpperCase()) }),
+      h('dd', { class: MONO.has(k) || typeof v === 'object' ? 'mono' : null, title: typeof v === 'string' && v.length > 60 ? v : null, text: typeof v === 'object' ? JSON.stringify(v) : String(v) })]));
   }
 
   let sinkTimer = null;
