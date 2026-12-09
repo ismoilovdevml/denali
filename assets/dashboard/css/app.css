@@ -508,7 +508,7 @@ a.is-disabled { text-decoration: none; }
 .scope-list { margin: 0; padding-left: 18px; font-size: 13px; color: var(--ink2); display: flex; flex-direction: column; gap: 2px; }
 .scope-list .mono { overflow-wrap: anywhere; }
 .warn-box { padding: 10px 12px; border-radius: 12px; font-size: 13px; background: color-mix(in srgb, var(--c-block) 12%, transparent); color: var(--ink); }
-.host-modes td .seg { display: inline-flex; }
+.host-modes td .seg { display: inline-flex; flex-wrap: nowrap; }
 /* ---------------------------------------------------------------- host filter, top hosts, routes, internal networks */
 .hostpick { display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 6px 0 14px; border-radius: 14px; color: rgba(255,255,255,0.9); max-width: 300px; }
 .hostpick:focus-within { outline: 3px solid var(--acc2); outline-offset: 2px; }
