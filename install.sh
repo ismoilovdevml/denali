@@ -114,7 +114,12 @@ if [ -n "$CURRENT" ] && [ "$CURRENT" != "v" ]; then say "upgraded $CURRENT -> $V
 # Check the existing config with the new binary: report problems, never fail the upgrade.
 if [ -r "$CONF_DIR/denali.toml" ]; then
   say "denali check $CONF_DIR/denali.toml:"
-  "$BIN" check -c "$CONF_DIR/denali.toml" 2>&1 | grep -E ' [!✗] |fix:|^summary:' || true
+  # Bounded: a check must never hold up an upgrade (older binaries, odd environments).
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 30 "$BIN" check -c "$CONF_DIR/denali.toml" 2>&1 | grep -E ' [!✗] |fix:|^summary:' || true
+  else
+    "$BIN" check -c "$CONF_DIR/denali.toml" 2>&1 | grep -E ' [!✗] |fix:|^summary:' || true
+  fi
 fi
 
 if [ "$NO_SERVICE" = 1 ] || [ "$HAS_SYSTEMD" = 0 ] || [ "$IS_ROOT" = 0 ]; then
