@@ -691,21 +691,25 @@ impl Proxy {
             service: v.service.as_ref().map(|s| s.name.to_string()),
             forensics: None,
         };
-        ev.forensics = Some(Box::new(crate::core::Forensics {
-            http_version: Some(format!("{:?}", parts.version)),
-            sni: tls.as_ref().and_then(|t| t.sni.clone()),
-            alpn: tls.as_ref().and_then(|t| t.alpn.clone()),
-            node: state.cluster.get().map(|c| c.node().to_string()),
-            route: cfg.route_for(&host).map(|i| cfg.routes[i].hosts.join(",")),
-            resp_bytes: None,
-            resp_type: None,
-            intel: geo.intel.iter().map(|s| s.to_string()).collect(),
-            headers: if cfg.audit.capture_headers && (action != Action::Allow || monitored) {
-                capture_headers(&parts.headers)
-            } else {
-                Vec::new()
-            },
-        }));
+        // Request details for the events that are kept (the audit log, monitor mode, log_allowed):
+        // a plain allowed request skips the allocations.
+        if action != Action::Allow || monitored || cfg.audit.log_allowed {
+            ev.forensics = Some(Box::new(crate::core::Forensics {
+                http_version: Some(http_version(parts.version).into()),
+                sni: tls.as_ref().and_then(|t| t.sni.clone()),
+                alpn: tls.as_ref().and_then(|t| t.alpn.clone()),
+                node: state.cluster.get().map(|c| c.node().to_string()),
+                route: cfg.route_for(&host).map(|i| cfg.routes[i].hosts.join(",")),
+                resp_bytes: None,
+                resp_type: None,
+                intel: geo.intel.iter().map(|s| s.to_string()).collect(),
+                headers: if cfg.audit.capture_headers && (action != Action::Allow || monitored) {
+                    capture_headers(&parts.headers)
+                } else {
+                    Vec::new()
+                },
+            }));
+        }
 
         // API callers get JSON they can parse instead of an HTML page.
         let api = matches!(action, Action::Block | Action::Challenge)
@@ -1699,6 +1703,17 @@ impl hyper::body::Body for ChainBody {
 
 /// Scan a text response for leaked data (`[dlp]`): mask, withhold or just record it. A response
 /// larger than `max_bytes` (or with a stacked or unknown encoding) is passed on unscanned.
+fn http_version(v: http::Version) -> &'static str {
+    match v {
+        http::Version::HTTP_09 => "HTTP/0.9",
+        http::Version::HTTP_10 => "HTTP/1.0",
+        http::Version::HTTP_11 => "HTTP/1.1",
+        http::Version::HTTP_2 => "HTTP/2.0",
+        http::Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP",
+    }
+}
+
 /// The answer in place of a response `[dlp]` withheld.
 fn withheld_response(
     event_id: &str,
@@ -1766,6 +1781,8 @@ async fn apply_dlp(
     let (mut parts, mut body) = resp.into_parts();
     let mut buf = bytes::BytesMut::new();
     let idle = std::time::Duration::from_millis(dlp.cfg.stream_idle_ms.max(1));
+    let budget = dlp.cfg.max_inflight_mb.max(1) << 20;
+    let mut held = crate::dlp::Reservation::new();
     loop {
         // A pause between chunks means a stream: send what was read and let the rest flow.
         let next = if buf.is_empty() {
@@ -1786,6 +1803,16 @@ async fn apply_dlp(
             None => break,
             Some(Ok(f)) => {
                 if let Ok(d) = f.into_data() {
+                    // Over the memory budget for buffered responses: pass this one on unscanned.
+                    if !held.take(d.len(), budget) {
+                        let mut prefix = buf;
+                        prefix.extend_from_slice(&d);
+                        let chained = ChainBody {
+                            prefix: Some(prefix.freeze()),
+                            rest: body,
+                        };
+                        return Response::from_parts(parts, chained.boxed());
+                    }
                     buf.extend_from_slice(&d);
                 }
                 if buf.len() > max {

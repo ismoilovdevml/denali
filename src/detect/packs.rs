@@ -446,6 +446,58 @@ pub fn pack_on(enabled: &[String], pack: &str) -> bool {
         .any(|p| p.eq_ignore_ascii_case(pack) || p.eq_ignore_ascii_case("all"))
 }
 
+/// The enabled signatures with one prefilter over every path condition: a request is matched
+/// against all of them in one pass, and only the signatures whose path matched (or that have no
+/// path condition) are evaluated further.
+pub struct Packs {
+    sigs: Vec<Compiled>,
+    /// Path regexes of `sigs` with a path condition, and their index in `sigs`.
+    paths: Option<(regex::RegexSet, Vec<usize>)>,
+}
+
+impl Packs {
+    pub fn new(enabled: &[String], disabled: &[String]) -> Self {
+        let sigs = compile(enabled, disabled);
+        let (pats, idx): (Vec<String>, Vec<usize>) = sigs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.def.path.map(|p| (format!("(?i){p}"), i)))
+            .unzip();
+        let paths = (!pats.is_empty())
+            .then(|| regex::RegexSet::new(&pats).ok().map(|s| (s, idx)))
+            .flatten();
+        Self { sigs, paths }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sigs.is_empty()
+    }
+
+    pub fn ids(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.sigs.iter().map(|c| c.def.id)
+    }
+
+    /// Findings of every signature that matches.
+    pub fn check(&self, req: &ReqView, decoded_path: &str, c: &Collected) -> Vec<Finding> {
+        let mut path_hit = vec![false; self.sigs.len()];
+        if let Some((set, idx)) = &self.paths {
+            for m in set
+                .matches(req.path)
+                .into_iter()
+                .chain(set.matches(decoded_path))
+            {
+                path_hit[idx[m]] = true;
+            }
+        }
+        self.sigs
+            .iter()
+            .enumerate()
+            .filter(|(i, s)| s.path.is_none() || path_hit[*i])
+            .filter_map(|(_, s)| s.check(req, decoded_path, c))
+            .collect()
+    }
+}
+
 /// The signatures of the enabled packs, minus `disabled` ids.
 pub fn compile(enabled: &[String], disabled: &[String]) -> Vec<Compiled> {
     SIGS.iter()

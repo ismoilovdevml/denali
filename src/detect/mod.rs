@@ -714,7 +714,7 @@ impl Ctx<'_> {
 pub struct Engine {
     cfg: DetectConfig,
     /// Signatures of the enabled managed packs.
-    packs: Vec<packs::Compiled>,
+    packs: packs::Packs,
     /// Indexed by `Rule as usize`.
     enabled: Vec<bool>,
     exclusions: Vec<CompiledExclusion>,
@@ -772,7 +772,7 @@ impl Engine {
                 ..cfg.clone()
             },
             enabled,
-            packs: packs::compile(&cfg.packs, &cfg.disabled_rules),
+            packs: packs::Packs::new(&cfg.packs, &cfg.disabled_rules),
             exclusions: cfg.exclusion.iter().map(CompiledExclusion::new).collect(),
             uploads: upload::Uploads::new(&cfg.upload_block_extensions, &cfg.upload_dirs),
             llm_paths: cfg
@@ -922,12 +922,11 @@ impl Engine {
         if !self.packs.is_empty() {
             let raw = normalize::percent_decode(req.path.as_bytes(), false);
             let once = String::from_utf8_lossy(&raw);
-            for p in &self.packs {
-                if let Some(f) = p.check(req, &once, &collected)
-                    && !ctx
-                        .excl
-                        .iter()
-                        .any(|x| x.covers_id(&f.rule_id, &f.location))
+            for f in self.packs.check(req, &once, &collected) {
+                if !ctx
+                    .excl
+                    .iter()
+                    .any(|x| x.covers_id(&f.rule_id, &f.location))
                 {
                     findings.push(f);
                 }
@@ -1279,7 +1278,7 @@ impl Engine {
                 score: s.score,
                 paranoia: 1,
                 description: s.description.to_string(),
-                enabled: self.packs.iter().any(|c| c.def.id == s.id),
+                enabled: self.packs.ids().any(|id| id == s.id),
                 pack: Some(s.pack),
                 cve: (!s.cve.is_empty()).then_some(s.cve),
             }))

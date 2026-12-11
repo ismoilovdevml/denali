@@ -9,21 +9,75 @@ use dashmap::DashMap;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-#[derive(Default)]
+/// One endpoint: its key in text and counters updated without a write lock.
 struct Ep {
-    requests: u64,
-    s4xx: u64,
-    s5xx: u64,
-    flagged: u64,
-    first_ms: u64,
-    last_ms: u64,
-    up_ms_sum: f64,
-    up_n: u64,
+    host: String,
+    method: String,
+    template: String,
+    requests: AtomicU64,
+    s4xx: AtomicU64,
+    s5xx: AtomicU64,
+    flagged: AtomicU64,
+    first_ms: AtomicU64,
+    last_ms: AtomicU64,
+    /// Upstream time, microseconds.
+    up_us_sum: AtomicU64,
+    up_n: AtomicU64,
+}
+
+impl Ep {
+    fn new(host: &str, method: &str, template: &str) -> Self {
+        Self {
+            host: host.to_ascii_lowercase(),
+            method: method.to_string(),
+            template: template.to_string(),
+            requests: AtomicU64::new(0),
+            s4xx: AtomicU64::new(0),
+            s5xx: AtomicU64::new(0),
+            flagged: AtomicU64::new(0),
+            first_ms: AtomicU64::new(0),
+            last_ms: AtomicU64::new(0),
+            up_us_sum: AtomicU64::new(0),
+            up_n: AtomicU64::new(0),
+        }
+    }
+
+    fn is(&self, host: &str, method: &str, template: &str) -> bool {
+        self.host.eq_ignore_ascii_case(host) && self.method == method && self.template == template
+    }
+
+    fn record(&self, ev: &Event) {
+        self.requests.fetch_add(1, Relaxed);
+        match ev.status / 100 {
+            4 => {
+                self.s4xx.fetch_add(1, Relaxed);
+            }
+            5 => {
+                self.s5xx.fetch_add(1, Relaxed);
+            }
+            _ => {}
+        }
+        if ev.action != Action::Allow || ev.monitored {
+            self.flagged.fetch_add(1, Relaxed);
+        }
+        let _ = self
+            .first_ms
+            .compare_exchange(0, ev.ts_ms, Relaxed, Relaxed);
+        self.last_ms.fetch_max(ev.ts_ms, Relaxed);
+        if let Some(u) = ev.upstream_ms {
+            self.up_us_sum.fetch_add((u * 1000.0) as u64, Relaxed);
+            self.up_n.fetch_add(1, Relaxed);
+        }
+    }
 }
 
 /// Bounded catalog; endpoints past the capacity are counted as `other`.
+///
+/// Called for every request: a known endpoint costs one hash and a read lock on one shard (its
+/// counters are atomics), with no allocation unless the path holds ids to template.
 pub struct Catalog {
-    map: DashMap<(String, String, String), Ep>,
+    map: DashMap<u64, Ep>,
+    count: AtomicU64,
     cap: AtomicU64,
     other: AtomicU64,
 }
@@ -32,6 +86,7 @@ impl Default for Catalog {
     fn default() -> Self {
         Self {
             map: DashMap::new(),
+            count: AtomicU64::new(0),
             cap: AtomicU64::new(5000),
             other: AtomicU64::new(0),
         }
@@ -43,6 +98,27 @@ const STATIC: &[&str] = &[
     ".avif", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".webm", ".mp3", ".pdf", ".zip",
 ];
 
+/// Whether the path ends in a static-asset extension (any case), without allocating.
+fn is_static(path: &str) -> bool {
+    let b = path.as_bytes();
+    STATIC
+        .iter()
+        .any(|x| b.len() >= x.len() && b[b.len() - x.len()..].eq_ignore_ascii_case(x.as_bytes()))
+}
+
+fn key(host: &str, method: &str, template: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for b in host.bytes() {
+        h.write_u8(b.to_ascii_lowercase());
+    }
+    h.write_u8(0);
+    h.write(method.as_bytes());
+    h.write_u8(0);
+    h.write(template.as_bytes());
+    h.finish()
+}
+
 impl Catalog {
     pub fn set_capacity(&self, n: usize) {
         self.cap.store(n as u64, Relaxed);
@@ -50,11 +126,7 @@ impl Catalog {
 
     pub fn observe(&self, ev: &Event) {
         let cap = self.cap.load(Relaxed);
-        if cap == 0 {
-            return;
-        }
-        let lower = ev.path.to_ascii_lowercase();
-        if STATIC.iter().any(|x| lower.ends_with(x)) {
+        if cap == 0 || is_static(&ev.path) {
             return;
         }
         let host = ev
@@ -62,34 +134,33 @@ impl Catalog {
             .split(':')
             .next()
             .unwrap_or("")
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        let key = (
-            host,
-            ev.method.clone(),
-            route_template(&ev.path).into_owned(),
-        );
-        if !self.map.contains_key(&key) && self.map.len() as u64 >= cap {
+            .trim_end_matches('.');
+        let template = route_template(&ev.path);
+        let k = key(host, &ev.method, &template);
+        if let Some(e) = self.map.get(&k) {
+            if e.is(host, &ev.method, &template) {
+                e.record(ev);
+            } else {
+                // A hash collision: rare enough to count with the overflow.
+                self.other.fetch_add(1, Relaxed);
+            }
+            return;
+        }
+        if self.count.load(Relaxed) >= cap {
             self.other.fetch_add(1, Relaxed);
             return;
         }
-        let mut e = self.map.entry(key).or_default();
-        e.requests += 1;
-        match ev.status / 100 {
-            4 => e.s4xx += 1,
-            5 => e.s5xx += 1,
-            _ => {}
-        }
-        if ev.action != Action::Allow || ev.monitored {
-            e.flagged += 1;
-        }
-        if e.first_ms == 0 {
-            e.first_ms = ev.ts_ms;
-        }
-        e.last_ms = e.last_ms.max(ev.ts_ms);
-        if let Some(u) = ev.upstream_ms {
-            e.up_ms_sum += u;
-            e.up_n += 1;
+        let e = match self.map.entry(k) {
+            dashmap::Entry::Occupied(o) => o.into_ref().downgrade(),
+            dashmap::Entry::Vacant(v) => {
+                self.count.fetch_add(1, Relaxed);
+                v.insert(Ep::new(host, &ev.method, &template)).downgrade()
+            }
+        };
+        if e.is(host, &ev.method, &template) {
+            e.record(ev);
+        } else {
+            self.other.fetch_add(1, Relaxed);
         }
     }
 
@@ -99,11 +170,11 @@ impl Catalog {
         let mut rows: Vec<Value> = Vec::new();
         let mut seen: std::collections::HashSet<(usize, String, String)> = Default::default();
         for e in self.map.iter() {
-            let (h, m, t) = e.key();
+            let v = e.value();
+            let (h, m, t) = (&v.host, &v.method, &v.template);
             if host.is_some_and(|x| !crate::audit::host_stats::host_matches(x, h)) {
                 continue;
             }
-            let v = e.value();
             // The template's own path stands for the endpoint in the schema check.
             let probe = t.replace("{id}", "1");
             let schema = api.schemas.iter().enumerate().find(|(_, s)| {
@@ -125,11 +196,13 @@ impl Catalog {
                     None => json!("shadow"),
                 },
             };
+            let up_n = v.up_n.load(Relaxed);
             rows.push(json!({
                 "host": h, "method": m, "route": t,
-                "requests": v.requests, "s4xx": v.s4xx, "s5xx": v.s5xx, "flagged": v.flagged,
-                "first_ms": v.first_ms, "last_ms": v.last_ms,
-                "upstream_ms": if v.up_n > 0 { Some(v.up_ms_sum / v.up_n as f64) } else { None },
+                "requests": v.requests.load(Relaxed), "s4xx": v.s4xx.load(Relaxed),
+                "s5xx": v.s5xx.load(Relaxed), "flagged": v.flagged.load(Relaxed),
+                "first_ms": v.first_ms.load(Relaxed), "last_ms": v.last_ms.load(Relaxed),
+                "upstream_ms": (up_n > 0).then(|| v.up_us_sum.load(Relaxed) as f64 / 1000.0 / up_n as f64),
                 "schema": status,
             }));
         }

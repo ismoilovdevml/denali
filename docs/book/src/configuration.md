@@ -727,6 +727,8 @@ is a masked sample, never the data. A withheld response is a 502 with the event 
 | `hosts` | `[]` | Only these hosts; empty = every host. |
 | `paths` | `[]` | Only these path globs; empty = every path. |
 | `max_bytes` | `262144` | Largest response scanned. |
+| `stream_idle_ms` | `1000` | A response that pauses longer than this between chunks is a stream: passed on unscanned from there. Server-sent events and NDJSON are never buffered. |
+| `max_inflight_mb` | `64` | Response bytes buffered for scanning at once, all requests together; past it a response is passed on unscanned (`denali_dlp_over_budget_total`). |
 | `cards` | `"mask"` | Payment card numbers (13-19 digits passing the Luhn check); masking keeps the last 4 digits. |
 | `private_keys` | `"block"` | PEM private keys. |
 | `secrets` | `"mask"` | AWS, GitHub, Slack, Google and Stripe keys, and secret `.env` lines (`*_PASSWORD=`, `*_TOKEN=`, `DATABASE_URL=`…; the value is masked). |

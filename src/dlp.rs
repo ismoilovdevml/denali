@@ -33,6 +33,51 @@ pub struct PatternConfig {
     pub mode: Mode,
 }
 
+/// Response bytes buffered for scanning right now, across all requests.
+static INFLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Responses passed on unscanned because the budget was used up.
+static OVER_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A share of the buffering budget, returned when dropped.
+pub struct Reservation(usize);
+
+impl Reservation {
+    pub fn new() -> Self {
+        Self(0)
+    }
+
+    /// Take `n` more bytes; false (nothing taken) when the budget would be exceeded.
+    pub fn take(&mut self, n: usize, budget_bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let prev = INFLIGHT.fetch_add(n, Relaxed);
+        if prev + n > budget_bytes {
+            INFLIGHT.fetch_sub(n, Relaxed);
+            OVER_BUDGET.fetch_add(1, Relaxed);
+            return false;
+        }
+        self.0 += n;
+        true
+    }
+}
+
+impl Default for Reservation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        INFLIGHT.fetch_sub(self.0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// (bytes buffered now, responses passed on over budget since start).
+pub fn inflight() -> (usize, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    (INFLIGHT.load(Relaxed), OVER_BUDGET.load(Relaxed))
+}
+
 /// Media types that are streams: passed on without buffering.
 const STREAMING: &[&str] = &[
     "text/event-stream",
@@ -59,6 +104,9 @@ pub struct DlpConfig {
     /// A response that pauses longer than this between two chunks is streaming (server-sent
     /// events, long polling, chunked progress): it is passed on unscanned from that point.
     pub stream_idle_ms: u64,
+    /// Response bytes buffered for scanning at once, all requests together (MiB). Past it a
+    /// response is passed on unscanned rather than held in memory.
+    pub max_inflight_mb: usize,
     /// Payment card numbers (13-19 digits passing the Luhn check).
     pub cards: Mode,
     /// PEM private keys.
@@ -79,6 +127,7 @@ impl Default for DlpConfig {
             paths: Vec::new(),
             max_bytes: 256 * 1024,
             stream_idle_ms: 1000,
+            max_inflight_mb: 64,
             cards: Mode::Mask,
             private_keys: Mode::Block,
             secrets: Mode::Mask,
@@ -505,6 +554,22 @@ mod tests {
                 .unwrap()
                 .wants("a", "/", "text/html"),
             "off by default"
+        );
+    }
+
+    #[test]
+    fn the_buffer_budget_is_shared_and_returned() {
+        let (base, _) = inflight();
+        let budget = base + 15;
+        let mut a = Reservation::new();
+        assert!(a.take(10, budget));
+        let mut b = Reservation::new();
+        assert!(!b.take(10, budget), "over the shared budget");
+        assert!(b.take(5, budget));
+        drop(a);
+        assert!(
+            b.take(10, budget),
+            "returned when the first response is done"
         );
     }
 }

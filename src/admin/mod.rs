@@ -1039,6 +1039,11 @@ impl Admin {
             st.started.elapsed().as_secs(),
             env!("CARGO_PKG_VERSION"),
         ));
+        let (dlp_bytes, dlp_over) = crate::dlp::inflight();
+        out.push_str(&format!(
+            "# HELP denali_dlp_buffered_bytes Response bytes held for a [dlp] scan right now.\n# TYPE denali_dlp_buffered_bytes gauge\ndenali_dlp_buffered_bytes {dlp_bytes}\n\
+             # HELP denali_dlp_over_budget_total Responses passed on unscanned because max_inflight_mb was used up.\n# TYPE denali_dlp_over_budget_total counter\ndenali_dlp_over_budget_total {dlp_over}\n"
+        ));
         if let Some(d) = st.bot.dist() {
             let v = d.status();
             let n = |k: &str| v[k].as_u64().unwrap_or(0);

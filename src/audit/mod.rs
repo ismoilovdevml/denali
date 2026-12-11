@@ -146,6 +146,24 @@ impl AuditConfig {
     }
 }
 
+/// A live-event subscription; dropping it ends it.
+pub struct Subscription {
+    rx: broadcast::Receiver<Arc<Event>>,
+    listeners: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Subscription {
+    pub async fn recv(&mut self) -> Result<Arc<Event>, broadcast::error::RecvError> {
+        self.rx.recv().await
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        self.listeners.fetch_sub(1, Relaxed);
+    }
+}
+
 /// Filter for `Auditor::recent` / `Auditor::query`, the export and the live stream.
 ///
 /// Every set field must match (AND). List fields take a comma-separated list (any value matches).
@@ -528,6 +546,8 @@ pub struct Auditor {
     stdout_json: bool,
     queue_size: usize,
     tx: broadcast::Sender<Arc<Event>>,
+    /// Live subscriptions open (see [`Auditor::subscribe`]).
+    listeners: Arc<std::sync::atomic::AtomicUsize>,
     ring: Ring,
     stats: Arc<stats::Stats>,
     queue: Option<SyncSender<Msg>>,
@@ -634,6 +654,7 @@ impl Auditor {
             stdout_json: cfg.stdout_json,
             queue_size: cfg.queue_size,
             tx,
+            listeners: Default::default(),
             ring: Ring::new(cfg.ring_size),
             stats,
             queue,
@@ -673,7 +694,9 @@ impl Auditor {
             a.offer(&ev);
         }
         self.ring.push(ev.clone());
-        let _ = self.tx.send(ev);
+        if self.listeners.load(Relaxed) > 0 {
+            let _ = self.tx.send(ev);
+        }
     }
 
     /// Count an allowed request whose only finding was a low bot-suspicion score. The proxy calls
@@ -868,8 +891,14 @@ impl Auditor {
         self.ring.scan(1, |e| e.id == id).into_iter().next()
     }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<Arc<Event>> {
-        self.tx.subscribe()
+    /// Live events (the console's live stream). While nobody listens, `record` skips the
+    /// broadcast channel (its send takes a lock shared by every request).
+    pub fn subscribe(&self) -> Subscription {
+        self.listeners.fetch_add(1, Relaxed);
+        Subscription {
+            rx: self.tx.subscribe(),
+            listeners: self.listeners.clone(),
+        }
     }
 
     /// Chain head: (number of records written so far, hash of the last one).
