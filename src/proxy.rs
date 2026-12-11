@@ -454,6 +454,7 @@ impl Proxy {
         let pool = d.pool_for(&host);
 
         let mut out_body = OutBody::Empty;
+        let mut login: Option<crate::ato::Login> = None;
         let mut bytes_in = 0u64;
         if !early {
             let grpc = grpc_stream(parts.version, &parts.headers, pool.map(|p| &**p));
@@ -596,26 +597,35 @@ impl Proxy {
                 }
             }
             // GraphQL limits and OpenAPI schemas (`[api]`).
-            if !v.bypass && !grpc {
-                let api = state.apisec.load();
+            let api = state.apisec.load();
+            let ato = state.ato.load();
+            if !v.bypass && !grpc && (!api.is_empty() || !ato.is_empty()) {
+                let ilen = inspected.len().min(inspect_limit);
+                let view = ReqView {
+                    client_ip,
+                    method: &parts.method,
+                    uri: &uri,
+                    path: &path,
+                    query: &query,
+                    headers: &parts.headers,
+                    body: &inspected[..ilen],
+                    body_truncated: truncated,
+                    tls: tls.as_deref(),
+                };
                 if !api.is_empty() {
-                    let ilen = inspected.len().min(inspect_limit);
-                    let view = ReqView {
-                        client_ip,
-                        method: &parts.method,
-                        uri: &uri,
-                        path: &path,
-                        query: &query,
-                        headers: &parts.headers,
-                        body: &inspected[..ilen],
-                        body_truncated: truncated,
-                        tls: tls.as_deref(),
-                    };
                     let (f, a) = api.check(&view, &norm_path);
                     v.findings.extend(f);
                     if let Some(a) = a {
                         v.forced = Some(v.forced.map_or(a, |cur| cur.max(a)));
                     }
+                }
+                // Login endpoints (`[[ato.endpoint]]`): attacked accounts and stuffing JA4s.
+                if let Some(l) = ato.login(&view, &norm_path) {
+                    if let Some((f, a)) = ato.check(&l, &view, now) {
+                        v.findings.push(f);
+                        v.forced = Some(v.forced.map_or(a, |cur| cur.max(a)));
+                    }
+                    login = Some(l);
                 }
             }
         }
@@ -806,6 +816,22 @@ impl Proxy {
             }
         }
         ev.status = resp.status().as_u16();
+        if let Some(l) = &login {
+            let (f, ban) =
+                state
+                    .ato
+                    .load()
+                    .observe(l, client_ip, ev.ja4.as_deref(), ev.status, now);
+            if !f.is_empty() {
+                ev.findings.extend(f);
+                if ev.action == Action::Allow {
+                    ev.action = Action::Log;
+                }
+            }
+            if let Some((secs, reason)) = ban {
+                state.auto_ban(client_ip, secs, reason);
+            }
+        }
         if let Some(fx) = ev.forensics.as_mut() {
             let h = resp.headers();
             fx.resp_bytes = h

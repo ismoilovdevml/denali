@@ -3,6 +3,7 @@
 pub mod admin;
 pub mod alert;
 pub mod apisec;
+pub mod ato;
 pub mod audit;
 pub mod auth;
 pub mod bot;

@@ -45,6 +45,8 @@ pub struct AppState {
     pub apisec: ArcSwap<crate::apisec::ApiSec>,
     /// Response data-loss prevention (`[dlp]`).
     pub dlp: ArcSwap<crate::dlp::Dlp>,
+    /// Account-takeover detection (`[[ato.endpoint]]`).
+    pub ato: ArcSwap<crate::ato::Ato>,
     /// Endpoints seen in the traffic (`[api] discovery`).
     pub apis: crate::apisec::discovery::Catalog,
     /// Every version of the console overrides, oldest first (see [`OverridesVersion`]).
@@ -103,6 +105,7 @@ impl AppState {
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let apisec = crate::apisec::ApiSec::compile(&cfg.api)?;
         let dlp = crate::dlp::Dlp::compile(&cfg.dlp)?;
+        let ato = crate::ato::Ato::compile(&cfg.ato)?;
         let state_dir = crate::persist::state_dir(&cfg);
         let bot = bot::BotGuard::with_state_dir(&cfg.bot, state_dir.as_deref());
         let audit = audit::Auditor::new(&cfg.audit)?;
@@ -159,6 +162,7 @@ impl AppState {
             intel: Arc::new(crate::intel::Intel::default()),
             apisec: ArcSwap::from_pointee(apisec),
             dlp: ArcSwap::from_pointee(dlp),
+            ato: ArcSwap::from_pointee(ato),
             apis: crate::apisec::discovery::Catalog::default(),
             history_lines: AtomicUsize::new(
                 hist_path
@@ -288,6 +292,9 @@ impl AppState {
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let apisec = crate::apisec::ApiSec::compile(&cfg.api)?;
         let dlp = crate::dlp::Dlp::compile(&cfg.dlp)?;
+        let ato = (cfg.ato != self.cfg.load().ato)
+            .then(|| crate::ato::Ato::compile(&cfg.ato))
+            .transpose()?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         // Validate the sign-in providers before anything is swapped.
         let token = cfg.admin.resolve_token()?;
@@ -299,6 +306,10 @@ impl AppState {
         self.rules.store(Arc::new(rules));
         self.apisec.store(Arc::new(apisec));
         self.dlp.store(Arc::new(dlp));
+        // Counts survive a reload that does not change [ato].
+        if let Some(a) = ato {
+            self.ato.store(Arc::new(a));
+        }
         self.apis.set_capacity(if cfg.api.discovery {
             cfg.api.discovery_capacity
         } else {

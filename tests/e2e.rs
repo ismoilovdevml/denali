@@ -50,6 +50,12 @@ async fn spawn_upstream() -> SocketAddr {
                         hv("te"),
                         hv("x-forwarded-proto")
                     );
+                    if req.uri().path() == "/badlogin" {
+                        let mut r =
+                            hyper::Response::new(Full::new(Bytes::from_static(b"wrong password")));
+                        *r.status_mut() = hyper::StatusCode::UNAUTHORIZED;
+                        return Ok(r);
+                    }
                     if let Some(kind) = req.uri().path().strip_prefix("/leak/") {
                         // Responses that leak data, for the DLP tests.
                         let card = r#"{"name":"A","card":"4111-1111-1111-1111"}"#;
@@ -1894,4 +1900,42 @@ async fn dlp_masks_and_withholds_leaked_data() {
     state.set_mode(denali::core::Mode::Monitor);
     let (_, body) = send(addr, &get("/leak/card")).await;
     assert!(body.contains("4111-1111-1111-1111"));
+}
+
+#[tokio::test]
+async fn credential_stuffing_from_one_ip_is_banned() {
+    let (addr, state) = spawn_denali(
+        "[[ato.endpoint]]\npaths = [\"/badlogin\"]\nmax_users_per_ip = 3\nban_ip_secs = 600\n",
+    )
+    .await;
+    let login = |user: &str| {
+        let body = format!("username={user}&password=x");
+        format!(
+            "POST /badlogin HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    for u in ["ann", "ben", "cat"] {
+        assert_eq!(
+            send(addr, &login(u)).await.0,
+            401,
+            "forwarded, upstream says no"
+        );
+    }
+    let evs = state.audit.recent(&denali::audit::EventFilter {
+        rule: Some("ato-ip-stuffing".into()),
+        ..Default::default()
+    });
+    assert_eq!(evs.len(), 1, "reported once");
+    assert_eq!(
+        send(addr, &login("dan")).await.0,
+        403,
+        "the IP is banned now"
+    );
+    assert!(
+        state
+            .bans
+            .check(&"127.0.0.1".parse().unwrap(), denali::core::now_ms())
+            .is_some()
+    );
 }

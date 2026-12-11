@@ -670,6 +670,29 @@ Each mode is `"off"`, `"log"`, `"mask"` or `"block"`. Add your own with `[[dlp.p
 `name` (rule `dlp-<name>`), `regex`, `mode`, e.g. Uzbek passport numbers
 `regex = '\b[A-Z]{2}\d{7}\b'`.
 
+## `[[ato.endpoint]]`
+
+Account-takeover and credential-stuffing detection on login endpoints. Denali reads the account name
+from the request body (JSON or form) and, once the upstream answered, counts failed logins
+(`failure_status`). Account names are kept hashed in memory. Findings: `ato-account-attack`,
+`ato-ip-stuffing`, `ato-ja4-stuffing` (category `bot`), reported once per block.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | `"login"` | Shown in findings. |
+| `paths` | `["/login"]` | Path globs of the login endpoint. |
+| `hosts` | `[]` | Only these hosts; empty = every host. |
+| `methods` | `["POST"]` | |
+| `user_fields` | `["username", "email", "login", "user", "phone"]` | Body fields holding the account name (the first present). |
+| `failure_status` | `[401, 403]` | Response statuses that mean wrong credentials. |
+| `window_secs` | `600` | Counting window. |
+| `max_ips_per_user` | `5` | Failed logins to one account from this many IPs: further attempts on that account get `action` for `block_secs`. 0 = off. |
+| `max_users_per_ip` | `10` | One IP failing on this many accounts: the IP is banned for `ban_ip_secs`. 0 = off. |
+| `max_users_per_ja4` | `30` | One TLS fingerprint failing on this many accounts across IPs (a botnet): further attempts from it get `action`. 0 = off. |
+| `action` | `"challenge"` | `"log"`, `"challenge"` or `"block"`. |
+| `block_secs` | `900` | |
+| `ban_ip_secs` | `3600` | 0 = report only. |
+
 ## `[alert]`
 
 Alerts on this node's traffic and machinery, sent to Telegram, Slack or a webhook. Every node

@@ -30,6 +30,8 @@ pub struct Config {
     pub api: crate::apisec::ApiConfig,
     /// Response data-loss prevention (`[dlp]`).
     pub dlp: crate::dlp::DlpConfig,
+    /// Account-takeover and credential-stuffing detection (`[[ato.endpoint]]`).
+    pub ato: crate::ato::AtoConfig,
     /// Branded block and challenge pages per host (`[[branding]]`).
     #[serde(rename = "branding")]
     pub branding: Vec<crate::branding::BrandingConfig>,
