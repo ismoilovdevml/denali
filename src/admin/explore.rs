@@ -130,6 +130,8 @@ pub async fn events(st: &Arc<AppState>, query: &str) -> Resp {
                 "limit": f.limit,
                 "source": "memory",
                 "ring_capacity": st.audit.ring_capacity(),
+                "ring_oldest_ms": st.audit.ring_coverage().0,
+                "ring_held": st.audit.ring_coverage().1,
             }))
         }
         Source::Index(ix) => {

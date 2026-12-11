@@ -129,6 +129,7 @@ pub const ENDPOINTS: &[EndpointRule] = &[
     ep("GET", "/api/geo", Action::Read),
     ep("GET", "/api/system", Action::Read),
     ep("GET", "/api/bot", Action::Read),
+    ep("GET", "/api/bot/client", Action::Read),
     ep("PUT", "/api/bot/policy", Action::ManagePolicies),
     ep("GET", "/api/rules", Action::Read),
     ep("POST", "/api/rules", Action::ManageRules),

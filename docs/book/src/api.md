@@ -251,6 +251,14 @@ or configured service clients, or when 20 or more clients, none above a fifth of
 it and the application answered most of them normally. A host without such rules is `ready`.
 Settings → "Ready for block mode?" shows it with a Block button for ready hosts.
 
+## Bot state of one client
+
+`GET /api/bot/client?ip=` (viewer) shows what the bot defence remembers about an address now:
+errors and distinct paths towards the scanner threshold in its window, the rate-limit tokens left
+(and those of the static-file bucket), consecutive rate-limit denials, the automation suspicion
+and pending challenges, or the service-client entry it matches. This is why the same request can
+score 0 one minute and 5 the next: the event drawer shows it as "Bot defence now".
+
 ## Console change history
 
 Every change made in the console (or replicated from a cluster peer) is kept as a version: who, what

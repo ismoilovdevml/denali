@@ -573,6 +573,17 @@ impl Admin {
             (&Method::GET, "/api/geo") => json_ok(&st.audit.geo(60)),
             (&Method::GET, "/api/system") => json_ok(&console::system(st)),
             (&Method::GET, "/api/bot") => json_ok(&console::bot(st)),
+            (&Method::GET, "/api/bot/client") => {
+                let ip = parse_query(&query)
+                    .into_iter()
+                    .find(|(k, _)| k == "ip")
+                    .map(|(_, v)| v)
+                    .unwrap_or_default();
+                match ip.trim().parse::<std::net::IpAddr>() {
+                    Ok(ip) => json_ok(&st.bot.client_state(ip, crate::core::now_ms())),
+                    Err(_) => err(StatusCode::BAD_REQUEST, "ip= must be an IP address"),
+                }
+            }
             (&Method::PUT, "/api/bot/policy") => console::bot_policy(st, req, &actor).await,
             (&Method::GET, "/api/rules") => json_ok(&console::rules(st)),
             (&Method::POST, "/api/rules") => console::create_rule(st, req, &actor).await,

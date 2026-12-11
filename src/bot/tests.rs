@@ -1130,3 +1130,25 @@ fn a_new_identity_per_request_still_meets_the_per_address_ceiling() {
     // Another address is not affected.
     assert!(!limited("198.51.100.10", "k-other"));
 }
+
+#[test]
+fn client_state_shows_progress_towards_the_scanner_threshold() {
+    let g = guard(|_| {});
+    let ip: IpAddr = "192.0.2.60".parse().unwrap();
+    let s = g.client_state(ip, T0);
+    assert_eq!(s["seen"], false);
+    g.check(&Req::browser("192.0.2.60", "/").view(), T0);
+    for i in 0..6u64 {
+        g.observe(ip, "", &format!("/missing{i}.php"), 404, T0 + i * 100);
+    }
+    g.observe(ip, "", "/missing0.php", 404, T0 + 700);
+    let s = g.client_state(ip, T0 + 1_000);
+    assert_eq!(s["seen"], true, "{s}");
+    assert_eq!(s["state"]["scanner"]["errors"], 7);
+    assert_eq!(s["state"]["scanner"]["distinct_paths"], 6);
+    assert_eq!(s["state"]["scanner"]["min_errors"], 25);
+    // A minute later the window has moved on.
+    let s = g.client_state(ip, T0 + 120_000);
+    assert_eq!(s["state"]["scanner"]["errors"], 0);
+    assert!(s["state"]["rate"]["tokens"].as_f64().unwrap() > 0.0);
+}

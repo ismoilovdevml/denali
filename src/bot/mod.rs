@@ -938,6 +938,66 @@ impl BotGuard {
     }
 
     /// Runs before the detection engine on every request.
+    /// What the bot defence remembers about one client (`GET /api/bot/client?ip=`): progress
+    /// towards the scanner threshold, the rate-limit buckets and consecutive denials. Explains why
+    /// the same request scores 0 one minute and 5 the next.
+    pub fn client_state(&self, ip: std::net::IpAddr, now_ms: u64) -> serde_json::Value {
+        let c = self.cfg.load();
+        let cfg = &c.cfg;
+        let key = client_key(ip, cfg.ipv6_prefix);
+        let service = if c.services.is_empty() {
+            None
+        } else {
+            service::find(&c.services, ip, "")
+        };
+        let state = self.ips.with_existing(key, |s| {
+            let now_s = (now_ms / 1000) as u32;
+            let horizon = now_s.saturating_sub(cfg.scanner_window_secs.min(u32::MAX as u64) as u32);
+            let (errors, paths) = s.errors.as_ref().map_or((0, 0), |q| {
+                let mut hs: Vec<u32> = q.iter().filter(|(t, _)| *t >= horizon).map(|(_, h)| *h).collect();
+                let n = hs.len();
+                hs.sort_unstable();
+                hs.dedup();
+                (n, hs.len())
+            });
+            let m = cfg.asset_rate_multiplier;
+            serde_json::json!({
+                "last_seen_ms": s.last_seen,
+                "scanner": {
+                    "errors": errors,
+                    "distinct_paths": paths,
+                    "min_errors": cfg.scanner_min_errors,
+                    "min_paths": cfg.scanner_min_paths,
+                    "window_secs": cfg.scanner_window_secs,
+                    "statuses": cfg.scanner_statuses,
+                    "enabled": cfg.enabled && cfg.scanner_enabled,
+                },
+                "rate": {
+                    "tokens": (s.global.peek(now_ms, cfg.rate_rps, cfg.rate_burst) * 10.0).round() / 10.0,
+                    "burst": cfg.rate_burst,
+                    "rps": cfg.rate_rps,
+                    "asset_tokens": (s.assets.peek(now_ms, cfg.rate_rps * m, cfg.rate_burst * m) * 10.0).round() / 10.0,
+                    "denied_in_a_row": s.denied,
+                    "ban_after": cfg.rate_ban_after,
+                    "enabled": cfg.enabled && cfg.rate_limit_enabled,
+                },
+                "suspicion": s.suspicion,
+                "pending_challenges": s.pending_challenges,
+            })
+        });
+        serde_json::json!({
+            "ip": ip.to_string(),
+            "key": key.to_string(),
+            "service": service.map(|m| serde_json::json!({
+                "name": m.name.to_string(),
+                "skips_scanner": m.skip_scanner,
+                "skips_rate_limits": m.skip_rate_limits,
+            })),
+            "seen": state.is_some(),
+            "state": state,
+        })
+    }
+
     pub fn check(&self, req: &ReqView, now_ms: u64) -> BotVerdict {
         let c = self.cfg.load();
         let cfg = &c.cfg;

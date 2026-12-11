@@ -527,6 +527,20 @@ impl Ring {
         let i = self.next.fetch_add(1, Relaxed);
         self.slots[(i % self.slots.len() as u64) as usize].store(Some(Arc::new((i, ev))));
     }
+    /// Time of the oldest event still held (None when empty) and how many are held.
+    fn coverage(&self) -> (Option<u64>, usize) {
+        let n = self.slots.len() as u64;
+        let end = self.next.load(Relaxed);
+        let start = end.saturating_sub(n);
+        for i in start..end {
+            if let Some(s) = self.slots[(i % n) as usize].load_full()
+                && s.0 == i
+            {
+                return (Some(s.1.ts_ms), (end - i) as usize);
+            }
+        }
+        (None, 0)
+    }
     /// Newest first; stops after `limit` matches.
     fn scan(&self, limit: usize, mut keep: impl FnMut(&Event) -> bool) -> Vec<Arc<Event>> {
         let n = self.slots.len() as u64;
@@ -838,6 +852,11 @@ impl Auditor {
 
     pub fn ring_capacity(&self) -> usize {
         self.ring.slots.len()
+    }
+
+    /// (time of the oldest event in memory, events in memory): how far back memory reaches.
+    pub fn ring_coverage(&self) -> (Option<u64>, usize) {
+        self.ring.coverage()
     }
 
     /// Hostile traffic by country / ASN plus 30-minute country buckets for the last 24 h, and the

@@ -36,7 +36,10 @@ export function render(root, ctx, params) {
   }
   const cond = Object.fromEntries(Object.entries(params).filter(([k]) => !SCOPE_KEYS.includes(k) && k !== 'offset' && (FKEYS[k] || FKEYS[k.replace(/^not_/, '')])));
   const ix = indexInfo();
-  const source = params.source === 'audit' ? 'audit' : params.source === 'index' && ix ? 'index' : 'memory';
+  // With the event index on it is the default: memory holds only the newest events (often less
+  // than an hour on a busy edge), the index days of them.
+  const defaultSrc = ix ? 'index' : 'memory';
+  const source = params.source === 'audit' ? 'audit' : params.source === 'index' && ix ? 'index' : params.source === 'memory' ? 'memory' : defaultSrc;
   const disk = source !== 'memory';
   const clusterOn = !!(store.system && store.system.cluster && store.system.cluster.enabled);
   const wide = clusterOn && params.scope === 'cluster';
@@ -55,7 +58,7 @@ export function render(root, ctx, params) {
       : 'The newest events kept in memory. Click any value to pivot; drag on the histogram to zoom.');
 
   const go = (next) => ctx.navigate('events', Object.fromEntries(Object.entries(next).filter(([, v]) => v !== '' && v != null)));
-  const srcParam = source === 'memory' ? '' : source;
+  const srcParam = source === defaultSrc ? '' : source;
   const scope = () => ({ ...(absolute ? { from: absolute.from || '', to: absolute.to || '' } : { range: range === 'all' && source === 'memory' ? '' : range }), source: srcParam, scope: wide ? 'cluster' : '' });
   const window_ = () => {
     if (absolute) return { since_ms: absolute.from || undefined, until_ms: absolute.to || undefined };
@@ -98,7 +101,7 @@ export function render(root, ctx, params) {
   } });
   const custom = h('details', { class: 'small', open: !!absolute }, h('summary', { text: absolute ? `${absolute.from ? fmtTime(absolute.from, true) : 'start'} → ${absolute.to ? fmtTime(absolute.to, true) : 'now'}` : 'Custom…' }),
     h('div', { class: 'row wrap', style: { 'margin-top': '6px' } }, fromIn, '→', toIn, applyAbs));
-  const srcSeg = radioGroup([['memory', 'Memory'], ...(ix ? [['index', 'Index']] : []), ['audit', 'Audit log']], source, (v) => go({ ...cond, ...(absolute ? { from: absolute.from || '', to: absolute.to || '' } : { range: v !== 'memory' && range === 'all' ? '24h' : range }), source: v === 'memory' ? '' : v }), { cls: 'seg', label: 'Source' });
+  const srcSeg = radioGroup([['memory', 'Memory'], ...(ix ? [['index', 'Index']] : []), ['audit', 'Audit log']], source, (v) => go({ ...cond, ...(absolute ? { from: absolute.from || '', to: absolute.to || '' } : { range: v !== 'memory' && range === 'all' ? '24h' : range }), source: v === defaultSrc ? '' : v }), { cls: 'seg', label: 'Source' });
   srcSeg.querySelector('[data-v=memory]').title = 'The newest events kept in memory ([audit] ring_size): instant';
   if (ix) srcSeg.querySelector('[data-v=index]').title = `The event index ([audit.index]): every logged event for ${ix.retention_days ? ix.retention_days + ' days' : 'as long as max_mb allows'}, fast. ${fmtInt(ix.events)} events, ${fmtBytes(ix.stored_bytes)} of ${fmtInt(ix.max_mb)} MiB.`;
   srcSeg.querySelector('[data-v=audit]').title = 'Every logged event in the audit log files on disk: slower, reaches further back';
@@ -142,6 +145,8 @@ export function render(root, ctx, params) {
   const pager = h('div', { class: 'pager' });
   const side = h('aside', { class: 'ex-side', 'aria-label': 'Facets' });
   const info = h('p', { class: 'small muted', 'aria-live': 'polite' });
+  // Memory reaches back only so far: say where it ends when the chosen window starts earlier.
+  const coverage = h('div');
   mount(root,
     h('div', { class: 'col gap12' },
       h('div', { class: 'toolbar' }, h('div', { class: 'tools' }, rangeSeg, custom), h('div', { class: 'tools' }, viewsBox, scopeSeg, srcSeg, liveBtn, exportA)),
@@ -151,7 +156,7 @@ export function render(root, ctx, params) {
     h('div', { class: 'ex' }, side,
       h('div', { class: 'ex-main' },
         h('section', { class: 'glass card' }, strip, histBox, histNote),
-        h('section', { class: 'glass card' }, h('div', { class: 'row wrap between' }, info, colsBtn), bulk, table, pager))));
+        h('section', { class: 'glass card' }, coverage, h('div', { class: 'row wrap between' }, info, colsBtn), bulk, table, pager))));
 
   // ---------------------------------------------------------------- data
   let seq = 0;
@@ -170,6 +175,7 @@ export function render(root, ctx, params) {
       page = ev;
       if (fx.partial) page.partial = true;
       selected.clear();
+      drawCoverage(p);
       drawSide(fx);
       mount(strip, outcomeStrip(fx.by_action, fx.total, (k, v) => go({ ...cond, [k]: v, ...scope() })));
       disposeHist();
@@ -182,6 +188,19 @@ export function render(root, ctx, params) {
       info.textContent = '';
       mount(table, h('p', { class: 'form-err', text: e.message }));
     }
+  }
+  function drawCoverage(p) {
+    const oldest = page.ring_oldest_ms;
+    const full = page.ring_held >= (page.ring_capacity || Infinity);
+    const start = Number(p.since_ms) || 0;
+    if (source !== 'memory' || !oldest || !full || (start && start >= oldest) || (!start && range !== 'all' && !absolute)) { mount(coverage); return; }
+    const span = Date.now() - oldest;
+    mount(coverage, h('div', { class: 'notice', role: 'note' },
+      h('span', null, h('b', { text: `Memory reaches back to ${fmtTime(oldest, true)} only` }), ` (the newest ${fmtInt(page.ring_held)} events, ${fmtSpan(span)}). Earlier events in this window are not searched here.`),
+      h('span', { class: 'row' },
+        ix ? h('button', { class: 'btn sm', type: 'button', text: 'Search the index', onclick: () => go({ ...cond, ...scope(), source: defaultSrc === 'index' ? '' : 'index' }) }) : null,
+        h('button', { class: 'btn sm', type: 'button', text: 'Search the audit log', onclick: () => go({ ...cond, ...scope(), source: 'audit' }) }),
+        !ix ? h('span', { class: 'small muted', text: 'Turn on [audit.index] for fast searches over days.' }) : null)));
   }
   const fmtSpan = (ms) => (ms >= 86400e3 ? `${(ms / 86400e3).toFixed(1)} d` : ms >= 3600e3 ? `${(ms / 3600e3).toFixed(1)} h` : ms >= 60e3 ? `${Math.round(ms / 60e3)} min` : `${Math.max(1, Math.round(ms / 1e3))} s`);
 

@@ -424,6 +424,26 @@ function whyBlock(ev) {
   }));
 }
 
+/**
+ * What the bot defence remembers about an IP right now: progress towards the scanner threshold,
+ * rate-limit tokens, consecutive denials. Filled in when the answer arrives.
+ */
+function botStateNode(ip) {
+  const el = h('span', { class: 'small muted', text: 'loading…' });
+  api('/api/bot/client?' + qs({ ip })).then((r) => {
+    if (r.service) { mount(el, `Internal service ${r.service.name}: ${r.service.skips_scanner ? 'not judged as a scanner' : 'judged as a scanner'}, ${r.service.skips_rate_limits ? 'no rate limits' : 'rate limited'}.`); return; }
+    if (!r.seen || !r.state) { mount(el, 'No recent requests remembered (counters are kept while the address is active).'); return; }
+    const s = r.state.scanner, t = r.state.rate;
+    const near = s.enabled && (s.errors / Math.max(1, s.min_errors) >= 0.6 || s.distinct_paths / Math.max(1, s.min_paths) >= 0.6);
+    mount(el,
+      s.enabled ? h('span', { class: near ? 'warn-t' : null, text: `Scanner: ${fmtInt(s.errors)} of ${fmtInt(s.min_errors)} errors (${s.statuses.join('/')}), ${fmtInt(s.distinct_paths)} of ${fmtInt(s.min_paths)} distinct paths in ${s.window_secs} s` }) : 'Scanner detection off',
+      ' · ',
+      t.enabled ? `Rate: ${fmtNum(t.tokens)} of ${fmtNum(t.burst)} tokens left (${fmtNum(t.rps)}/s)${t.denied_in_a_row ? `, ${fmtInt(t.denied_in_a_row)} limited in a row (ban at ${fmtInt(t.ban_after)})` : ''}` : 'Rate limits off');
+    el.title = 'The same request scores differently as these counters move: a scanner is flagged only once both scanner numbers reach their limit, a rate limit when the tokens run out.';
+  }).catch((e) => { mount(el, e.status === 403 ? '' : 'Bot state not available.'); });
+  return el;
+}
+
 function renderEvent(body, ev) {
   const json = JSON.stringify(ev, null, 2);
   mount(body,
@@ -443,6 +463,7 @@ function renderEvent(body, ev) {
       ['JA4', ev.ja4 ? pivot('ja4', ev.ja4) : h('span', { class: 'muted', title: 'Denali sees the TLS handshake only when it terminates TLS itself; behind a proxy set [server] proxy_tls_headers', text: '— (TLS ends before Denali)' }), true],
       ['User agent', ev.user_agent ? pivot('ua', ev.user_agent) : '—', true],
       ev.service ? ['Client class', `Internal service · ${ev.service}`] : null,
+      ['Bot defence now', botStateNode(ev.client_ip)],
       ev.forensics && (ev.forensics.intel || []).length ? ['Threat feeds', h('span', { class: 'row wrap' }, ev.forensics.intel.map((t) => pivot('intel', t)))] : null,
     ])),
     h('section', null, h('h3', { text: 'Request' }), kv([

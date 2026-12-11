@@ -40,6 +40,16 @@ impl Bucket {
         }
     }
 
+    /// Tokens available at `now_ms` without taking one (a fresh bucket is full).
+    pub fn peek(&self, now_ms: u64, rps: f64, burst: f64) -> f64 {
+        let burst = burst.max(1.0);
+        if !self.init {
+            return burst;
+        }
+        let add = now_ms.saturating_sub(self.last_ms) as f64 * rps.max(0.0) / 1000.0;
+        (self.tokens + add).min(burst)
+    }
+
     /// Seconds until one token is available (at least 1).
     pub fn retry_after_secs(&self, rps: f64) -> u64 {
         if rps <= 0.0 {
