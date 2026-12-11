@@ -94,7 +94,7 @@ impl Default for GraphqlConfig {
 pub struct SchemaConfig {
     /// Hosts the document describes (exact or `*.example.com`); empty = every host.
     pub hosts: Vec<String>,
-    /// OpenAPI 3 document, JSON (convert YAML with `yq -o=json`).
+    /// OpenAPI 3 (or Swagger 2) document, JSON or YAML.
     pub file: String,
     /// Prefix of every path (default: the path of the document's first `servers` URL).
     pub base_path: Option<String>,
@@ -259,6 +259,25 @@ pub fn openapi_routes(doc: &serde_json::Value) -> anyhow::Result<Routes> {
 }
 
 /// The regex of a path template (one capture per `{param}`) and the parameter names.
+/// An OpenAPI document in JSON or YAML (within parsing budgets: no includes, bounded nesting,
+/// aliases and size, so a hostile file cannot exhaust memory at load).
+pub fn parse_document(text: &str) -> Result<serde_json::Value, String> {
+    if text.trim_start().starts_with('{') {
+        return serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"));
+    }
+    let options = serde_saphyr::options! {
+        budget: serde_saphyr::budget! {
+            max_depth: 128,
+            max_documents: 1,
+            max_aliases: 10_000,
+            max_nodes: 1_000_000,
+            max_total_scalar_bytes: 64 << 20,
+        },
+    };
+    serde_saphyr::from_str_with_options::<serde_json::Value>(text, options)
+        .map_err(|e| format!("not valid JSON or YAML: {e}"))
+}
+
 fn template_regex(base: &str, t: &str) -> anyhow::Result<(Regex, Vec<String>)> {
     let mut re = String::from("^");
     re.push_str(&regex::escape(base));
@@ -411,12 +430,8 @@ impl ApiSec {
         for s in &cfg.schemas {
             let text = std::fs::read_to_string(&s.file)
                 .map_err(|e| anyhow::anyhow!("api.schema {}: {e}", s.file))?;
-            let doc: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
-                anyhow::anyhow!(
-                    "api.schema {}: not JSON ({e}); convert YAML with `yq -o=json`",
-                    s.file
-                )
-            })?;
+            let doc =
+                parse_document(&text).map_err(|e| anyhow::anyhow!("api.schema {}: {e}", s.file))?;
             let (routes, server) =
                 openapi_routes(&doc).map_err(|e| anyhow::anyhow!("api.schema {}: {e}", s.file))?;
             let base = s
@@ -1305,8 +1320,56 @@ mod tests {
         .err()
         .unwrap()
         .to_string();
-        assert!(e.contains("yq"), "{e}");
+        assert!(e.contains("paths"), "YAML without paths: {e}");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn openapi_documents_in_yaml() {
+        let yaml = r#"
+openapi: 3.0.3
+servers:
+  - url: /api
+components:
+  schemas:
+    Order:
+      type: object
+      required: [sku, qty]
+      properties:
+        sku: { type: string }
+        qty: { type: integer, minimum: 1 }
+paths:
+  /orders:
+    post:
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Order'
+"#;
+        let doc = parse_document(yaml).unwrap();
+        assert_eq!(
+            doc["paths"]["/orders"]["post"]["requestBody"]["required"],
+            true
+        );
+        assert_eq!(
+            doc["components"]["schemas"]["Order"]["properties"]["qty"]["minimum"],
+            1
+        );
+        // JSON still works, and junk is refused with a reason.
+        assert!(parse_document(r#"{"openapi":"3.0.0","paths":{}}"#).is_ok());
+        assert!(parse_document("{ not json").unwrap_err().contains("JSON"));
+        // An alias bomb ("billion laughs") is stopped by the budget, not expanded.
+        let mut bomb = String::from("a: &a [x, x, x, x, x, x, x, x, x, x]\n");
+        for i in 1..12 {
+            let p = (b'a' + i - 1) as char;
+            let c = (b'a' + i) as char;
+            bomb.push_str(&format!(
+                "{c}: &{c} [*{p}, *{p}, *{p}, *{p}, *{p}, *{p}, *{p}, *{p}, *{p}, *{p}]\n"
+            ));
+        }
+        assert!(parse_document(&bomb).is_err(), "alias bomb accepted");
     }
 
     #[test]

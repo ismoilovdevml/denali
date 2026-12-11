@@ -653,7 +653,9 @@ cannot be undone) is `graphql-unreadable` and gets `action`: its limits could no
 
 ### `[[api.schema]]`
 
-Positive security from an OpenAPI 3 (or Swagger 2) document in JSON (convert YAML with `yq -o=json`).
+Positive security from an OpenAPI 3 (or Swagger 2) document in JSON or YAML. YAML is read within
+limits (one document, no includes, nesting 128, at most 10,000 aliases and 1 million nodes), so an
+alias bomb is refused instead of expanded.
 
 | Key | Default | Meaning |
 |---|---|---|
