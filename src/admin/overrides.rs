@@ -20,6 +20,8 @@ pub const FILE_NAME: &str = "denali-console.json";
 pub struct BotOverrides {
     /// "Under attack" mode: challenge every challengeable request.
     pub challenge_all: Option<bool>,
+    /// Under-attack mode switched on for a limited time ends at this time (Unix ms).
+    pub challenge_all_until_ms: Option<u64>,
     pub ai_default_action: Option<Action>,
     /// Per-agent policy, by name from the built-in table.
     pub ai_crawlers: BTreeMap<String, Action>,
@@ -243,6 +245,10 @@ impl Overrides {
             }
         };
         set(&mut bc.challenge_all, b.challenge_all);
+        bc.challenge_all_until_ms = match b.challenge_all {
+            Some(true) => b.challenge_all_until_ms.unwrap_or(0),
+            _ => 0,
+        };
         set(&mut bc.heuristics_enabled, b.heuristics_enabled);
         set(&mut bc.challenge_enabled, b.challenge_enabled);
         set(&mut bc.trap_enabled, b.trap_enabled);

@@ -28,6 +28,8 @@ mod tests_explore;
 #[cfg(test)]
 mod tests_hosts;
 #[cfg(test)]
+mod tests_ops;
+#[cfg(test)]
 mod tests_tokens;
 #[cfg(test)]
 mod tests_wire;
@@ -842,7 +844,7 @@ impl Admin {
         v["system"] = console::system(st);
         v["bot"] = json!({
             "ai_crawlers": st.bot.stats()["ai_crawlers"],
-            "challenge_all": st.cfg.load().bot.challenge_all,
+            "challenge_all": st.cfg.load().bot.under_attack(),
         });
         json_ok(&v)
     }

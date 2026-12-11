@@ -181,7 +181,8 @@ pub fn system(st: &AppState) -> Value {
         "geoip": geo.enabled(),
         "geoip_source": geo.source,
         "edge": edge,
-        "under_attack": cfg.bot.enabled && cfg.bot.challenge_all && cfg.bot.challenge_enabled,
+        "under_attack": cfg.bot.enabled && cfg.bot.under_attack() && cfg.bot.challenge_enabled,
+        "under_attack_until_ms": (cfg.bot.under_attack() && cfg.bot.challenge_all_until_ms > 0).then_some(cfg.bot.challenge_all_until_ms),
         "bot_enabled": cfg.bot.enabled,
         "challenge_enabled": cfg.bot.challenge_enabled,
         "custom_rules": cfg.rules.len(),
@@ -283,7 +284,8 @@ pub fn bot(st: &AppState) -> Value {
             "top": stats["service_clients"]["top"],
         },
         "ai_default_action": b.ai_default_action,
-        "challenge_all": b.challenge_all,
+        "challenge_all": b.under_attack(),
+        "challenge_all_until_ms": (b.under_attack() && b.challenge_all_until_ms > 0).then_some(b.challenge_all_until_ms),
         "challenge_enabled": b.challenge_enabled,
         "agents": agents,
         "known_agents": crate::bot::agents::AI_AGENTS,
@@ -330,6 +332,8 @@ const LAYER_KEYS: &[&str] = &[
 #[serde(default)]
 pub struct BotPolicy {
     challenge_all: Option<bool>,
+    /// With `challenge_all: true`: switch it off again after this many minutes (0 = stay on).
+    minutes: Option<u64>,
     ai_default_action: Option<Action>,
     /// `{ "name": "GPTBot", "action": "block" }`; action null = back to the default policy.
     agent: Option<AgentPolicy>,
@@ -381,7 +385,17 @@ pub async fn bot_policy(st: &Arc<AppState>, req: Request<Incoming>, actor: &str)
     }
     if let Some(v) = p.challenge_all {
         detail.insert("challenge_all".into(), json!(v));
+        if v && let Some(m) = p.minutes.filter(|m| *m > 0) {
+            if m > 7 * 24 * 60 {
+                return err(StatusCode::BAD_REQUEST, "minutes: at most 7 days");
+            }
+            detail.insert("minutes".into(), json!(m));
+        }
     }
+    let until = match (p.challenge_all, p.minutes) {
+        (Some(true), Some(m)) if m > 0 => Some(crate::core::now_ms() + m * 60_000),
+        _ => None,
+    };
     if let Some(v) = p.ai_default_action {
         detail.insert("ai_default_action".into(), json!(v));
     }
@@ -392,6 +406,7 @@ pub async fn bot_policy(st: &Arc<AppState>, req: Request<Incoming>, actor: &str)
         let b = &mut o.bot;
         if let Some(v) = p.challenge_all {
             b.challenge_all = Some(v);
+            b.challenge_all_until_ms = until;
         }
         if let Some(v) = p.ai_default_action {
             b.ai_default_action = Some(v);
@@ -424,6 +439,7 @@ pub async fn bot_policy(st: &Arc<AppState>, req: Request<Incoming>, actor: &str)
             st.audit
                 .record_admin(actor, "bot_policy", Value::Object(detail))
                 .await;
+            st.schedule_under_attack_end();
             json_ok(&bot(st))
         }
         Err(e) => err(

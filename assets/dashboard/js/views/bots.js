@@ -1,5 +1,6 @@
 // AI Bot Shield: traffic classes, default AI policy, detection layers and per-agent policy.
 import { h, mount, icon, api, toast, confirmBox, fmtInt, fmtNum, fmtPct, switchEl, radioGroup, POLICY_LABEL } from '../lib.js';
+import { setUnderAttack } from '../investigate.js';
 
 const POLICIES = [
   ['allow', 'Allow', 'Let AI crawlers and agents through; they are still counted.'],
@@ -101,10 +102,9 @@ export function render(root, ctx) {
     }));
     policyGroup.append(...cards);
     const uam = switchEl({ checked: b.challenge_all, label: 'Under-attack mode', onchange: async (on) => {
-      const ok = await confirmBox(on ? 'Turn on under-attack mode?' : 'Turn off under-attack mode?', on ? 'Every browser request without a pass gets the proof-of-work page first.' : 'Visitors are only challenged when a rule or a bot signal asks for it.', on ? 'Turn on' : 'Turn off', on);
-      if (!ok) throw new Error('');
-      await put({ challenge_all: on }, on ? 'Under-attack mode is on' : 'Under-attack mode is off');
-      ctx.refreshStats();
+      if (!(await setUnderAttack(on))) throw new Error('');
+      data = await api('/api/bot');
+      draw();
     } });
     const policyCard = h('section', { class: 'glass card card-in' },
       h('div', null, h('h2', { text: 'Default AI policy' }), h('p', { class: 'card-sub', text: 'Applies to every AI agent without its own policy below.' })),
@@ -112,7 +112,7 @@ export function render(root, ctx) {
       policyGroup,
       driftMark('bot.challenge_all', 'under-attack mode'),
       !b.challenge_enabled ? h('p', { class: 'small', style: { color: 'var(--warn-t)', 'font-weight': '700' }, text: 'The proof-of-work challenge is off, so “Challenge” lets agents through.' }) : null,
-      h('div', { class: 'row between divider', style: { 'padding-top': '12px' } }, h('div', null, h('b', { text: 'Under-attack mode' }), h('p', { class: 'small muted', text: 'Challenge every browser without a pass.' })), uam));
+      h('div', { class: 'row between divider', style: { 'padding-top': '12px' } }, h('div', null, h('b', { text: 'Under-attack mode' }), h('p', { class: 'small muted', text: b.challenge_all && b.challenge_all_until_ms ? `On until ${new Date(b.challenge_all_until_ms).toLocaleString()}; then it switches itself off.` : 'Challenge every browser without a pass; optionally for a limited time.' })), uam));
 
     const layers = h('div', { class: 'grid g-layers' }, b.layers.map((l, i) => h('section', { class: 'glass layer card-in', style: { 'animation-delay': (i * 0.04).toFixed(2) + 's' } },
       h('div', { class: 'row between' }, h('b', { text: l.name }),

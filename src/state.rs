@@ -97,6 +97,7 @@ impl AppState {
         });
         let _ = st.me.set(Arc::downgrade(&st));
         st.start_alerts(&st.cfg.load())?;
+        st.schedule_under_attack_end();
         Ok(st)
     }
 
@@ -221,6 +222,51 @@ impl AppState {
 
     /// Change the console overrides: validate the result, persist it atomically, then apply it to
     /// the running rules, bot policy and mode. Nothing changes if validation or saving fails.
+    /// When under-attack mode was switched on for a limited time, switch it off at the end (the
+    /// proxy already treats it as off from then on; this records it and tells the cluster).
+    pub fn schedule_under_attack_end(self: &Arc<Self>) {
+        let (on, until) = {
+            let o = self.overrides.lock();
+            (
+                o.bot.challenge_all == Some(true),
+                o.bot.challenge_all_until_ms,
+            )
+        };
+        let (true, Some(until)) = (on, until) else {
+            return;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let me = Arc::downgrade(self);
+        rt.spawn(async move {
+            let wait = until.saturating_sub(now_ms());
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            let Some(st) = me.upgrade() else { return };
+            // Only if nobody changed it meanwhile.
+            if st.overrides.lock().bot.challenge_all_until_ms != Some(until) {
+                return;
+            }
+            let r = st.update_overrides(|o| {
+                o.bot.challenge_all = Some(false);
+                o.bot.challenge_all_until_ms = None;
+            });
+            match r {
+                Ok(()) => {
+                    tracing::info!("under-attack mode ended (time limit reached)");
+                    st.audit
+                        .record_admin(
+                            "denali",
+                            "under_attack_ended",
+                            serde_json::json!({ "until_ms": until }),
+                        )
+                        .await;
+                }
+                Err(e) => tracing::error!(error = %e, "could not switch under-attack mode off"),
+            }
+        });
+    }
+
     pub fn update_overrides(&self, f: impl FnOnce(&mut Overrides)) -> anyhow::Result<()> {
         let mut guard = self.overrides.lock();
         let mut next = guard.clone();

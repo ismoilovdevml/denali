@@ -277,6 +277,10 @@ pub struct BotConfig {
     pub pass_bind_ja4: bool,
     /// "Under attack" mode: challenge every challengeable request without a pass.
     pub challenge_all: bool,
+    /// When `challenge_all` was switched on from the console for a limited time: it ends at this
+    /// time (Unix ms; 0 = until switched off). Set from the console overrides, not the file.
+    #[serde(skip)]
+    pub challenge_all_until_ms: u64,
     /// Under attack, requests that cannot run the challenge (non-GET, no `text/html` in Accept).
     pub non_browser_under_attack: NoJsPolicy,
     /// AI crawlers whose policy is `challenge`, on requests that cannot run the challenge.
@@ -303,6 +307,15 @@ pub struct BotConfig {
     pub scanner_ban_secs: u64,
     /// Response statuses that count as scanner errors (401 deliberately excluded, see above).
     pub scanner_statuses: Vec<u16>,
+}
+
+impl BotConfig {
+    /// Under-attack mode is on now (switched on, and its time limit, if any, not reached).
+    pub fn under_attack(&self) -> bool {
+        self.challenge_all
+            && (self.challenge_all_until_ms == 0
+                || crate::core::now_ms() < self.challenge_all_until_ms)
+    }
 }
 
 impl Default for BotConfig {
@@ -349,6 +362,7 @@ impl Default for BotConfig {
             pass_ipv6_prefix: 64,
             pass_bind_ja4: false,
             challenge_all: false,
+            challenge_all_until_ms: 0,
             non_browser_under_attack: NoJsPolicy::Block,
             challenge_non_html: NoJsPolicy::Block,
             challenge_paths: Vec::new(),
@@ -915,7 +929,7 @@ impl BotGuard {
         // 4. Who is this?
         let ua = req.user_agent();
         let class = c.ua.classify(ua);
-        let mut why = if cfg.challenge_all {
+        let mut why = if cfg.under_attack() {
             ChallengeWhy::UnderAttack
         } else if !c.challenge_paths.is_empty() && c.challenge_paths.matches(&norm) {
             ChallengeWhy::Paths
@@ -1334,7 +1348,7 @@ impl BotGuard {
             return base;
         }
         let mut d = base;
-        if cfg.challenge_all {
+        if cfg.under_attack() {
             d += 2;
         }
         let high = cfg.challenge_threshold.max(1) + 3;

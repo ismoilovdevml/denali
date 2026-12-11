@@ -173,7 +173,7 @@ export function isPrivateIp(ip) {
 const DURATIONS = [[900, '15 minutes'], [3600, '1 hour'], [86400, '24 hours'], [604800, '7 days'], [2592000, '30 days'], [0, 'Permanent']];
 
 /** Dialog with a form; resolves with `read()` of the form on OK, or null. Focus stays inside. */
-function formDialog(title, body, okLabel, read, danger) {
+export function formDialog(title, body, okLabel, read, danger) {
   return new Promise((resolve) => {
     const prev = document.activeElement;
     const ok = h('button', { class: 'btn ' + (danger ? 'danger' : 'primary'), type: 'submit', text: okLabel });
@@ -243,6 +243,33 @@ export async function banIps(ips, reason) {
   if (failed.length) toast(`Ban failed for ${failed.join('; ')}`, true);
   app.refreshStats();
   return ok > 0;
+}
+
+/**
+ * Switch under-attack mode on (with a time limit) or off after a dialog. Resolves true when it
+ * changed. `on`: the wanted state.
+ */
+export async function setUnderAttack(on) {
+  if (!can('manage_policies')) { toast(cannotText('manage_policies'), true); return false; }
+  let json = { challenge_all: false };
+  if (on) {
+    const dur = h('select', { id: 'uam-dur', 'aria-label': 'For how long' }, [[15, '15 minutes'], [30, '30 minutes'], [60, '1 hour'], [240, '4 hours'], [1440, '24 hours'], [0, 'Until I switch it off']].map(([v, l]) => h('option', { value: v, text: l, selected: v === 60 })));
+    const body = h('div', { class: 'col gap12' },
+      h('p', { text: 'Every browser request without a pass gets the proof-of-work page first. Requests that cannot run it (scripts, API clients) are refused unless [bot] non_browser_under_attack = "allow"; exempt paths are not challenged.' }),
+      h('label', { class: 'field', for: 'uam-dur' }, h('span', { text: 'For how long' }), dur),
+      h('p', { class: 'small muted', text: 'With a time limit it switches itself off and records that in the audit log; in a cluster every node follows.' }));
+    const r = await formDialog('Turn on under-attack mode?', body, 'Turn on', () => Number(dur.value), true);
+    if (r == null) return false;
+    json = { challenge_all: true, ...(r ? { minutes: r } : {}) };
+  } else if (!(await formDialog('Turn off under-attack mode?', h('p', { class: 'muted', text: 'Visitors are only challenged when a rule or a bot signal asks for it.' }), 'Turn off', () => true, false))) {
+    return false;
+  }
+  try {
+    await api('/api/bot/policy', { method: 'PUT', json });
+    toast(on ? `Under-attack mode is on${json.minutes ? ` for ${json.minutes >= 60 ? json.minutes / 60 + ' h' : json.minutes + ' min'}` : ''}` : 'Under-attack mode is off');
+    app.refreshStats();
+    return true;
+  } catch (e) { toast(e.message, true); return false; }
 }
 
 // ------------------------------------------------------------------ drawer with a back stack

@@ -1,6 +1,7 @@
 // Overview: KPIs, traffic, posture, live map, event stream and top lists. Every figure is real.
 import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage, RANGE_OPTIONS, rangeText, defaultRange, coveredSeries } from '../lib.js';
 import { areaChart, sparkline, ring, downsample } from '../charts.js';
+import { setUnderAttack } from '../investigate.js';
 import { centroid, proj, arcPath } from '../geo.js';
 import { topHostsCard, internalNetList, netIpFilter } from '../scopes.js';
 
@@ -50,20 +51,10 @@ export function render(root, ctx) {
     { cls: 'seg glass-dark', label: 'Time range' });
   for (const b of rangeSeg.querySelectorAll('button')) { b.dataset.title = RANGES[b.dataset.v].label; b.title = b.dataset.title; }
   const uam = h('button', { class: 'uam glass-dark', type: 'button', role: 'switch', 'aria-checked': 'false', dataset: { need: 'manage_policies' } }, icon('bolt', 16), 'Under-attack mode', h('span', { class: 'switch', 'aria-hidden': 'true' }));
-  uam.addEventListener('click', async () => {
-    const next = uam.getAttribute('aria-checked') !== 'true';
-    const ok = await confirmBox(next ? 'Turn on under-attack mode?' : 'Turn off under-attack mode?',
-      next ? 'Every browser request without a pass gets a proof-of-work challenge page first. APIs and exempt paths are not challenged. Use it while you are being flooded.'
-        : 'Visitors will only be challenged when the bot rules ask for it.', next ? 'Turn on' : 'Turn off', next);
-    if (!ok) return;
-    try {
-      await api('/api/bot/policy', { method: 'PUT', json: { challenge_all: next } });
-      toast(next ? 'Under-attack mode is on' : 'Under-attack mode is off');
-      ctx.refreshStats();
-    } catch (e) { toast(e.message, true); }
-  });
+  const uamUntil = h('span', { class: 'small muted' });
+  uam.addEventListener('click', () => setUnderAttack(uam.getAttribute('aria-checked') !== 'true'));
   const toolbar = h('div', { class: 'toolbar' }, rangeSeg,
-    h('div', { class: 'tools' }, uam, h('a', { class: 'btn light', href: '#reports' }, icon('download', 16), 'Export snapshot')));
+    h('div', { class: 'tools' }, uamUntil, uam, h('a', { class: 'btn light', href: '#reports' }, icon('download', 16), 'Export snapshot')));
 
   // ---------------------------------------------------------------- KPIs
   const kpi = (label, open) => {
@@ -157,6 +148,7 @@ export function render(root, ctx) {
         `${fmtInt(sys.custom_rules || 0)} custom rule${sys.custom_rules === 1 ? '' : 's'}`, sys.geoip ? 'GeoIP on' : 'GeoIP off',
         `up ${fmtDur(st.uptime_secs)}`, st.audit && st.audit.stats_persistence && st.audit.stats_persistence.loaded_ms ? 'statistics restored after restart' : null].filter(Boolean).join(' · '));
     uam.setAttribute('aria-checked', String(!!sys.under_attack));
+    uamUntil.textContent = sys.under_attack && sys.under_attack_until_ms ? `until ${new Date(sys.under_attack_until_ms).toTimeString().slice(0, 5)}` : '';
     uam.title = sys.challenge_enabled === false ? 'The proof-of-work challenge is switched off in AI Bot Shield, so under-attack mode has no effect.' : '';
 
     const [k1, k2, k3, k4] = parts.k;

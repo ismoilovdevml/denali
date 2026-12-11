@@ -190,6 +190,14 @@ curl -H "Authorization: Bearer $DENALI_TOKEN" \
 The console's Events page, its dossiers (IP, network, country, JA4, host, path, rule) and its search
 box are built on these endpoints.
 
+## Under-attack mode
+
+`PUT /api/bot/policy` with `{"challenge_all": true, "minutes": 60}` (operator) switches under-attack
+mode on for that long, at most 7 days; without `minutes` it stays on until switched off. At the end
+the proxy stops challenging at once, the node switches the console setting off, records
+`under_attack_ended` in the audit log and tells its cluster peers. `GET /api/system` shows
+`under_attack` and `under_attack_until_ms`.
+
 ## Alerts
 
 | Endpoint | Role | Does |
