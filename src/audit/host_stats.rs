@@ -171,12 +171,23 @@ fn is_id(s: &str) -> bool {
         return true;
     }
     // Random tokens (base64url / base62): long, mixed case and digits.
-    b.len() >= 20
+    if b.len() >= 20
         && b.iter()
             .all(|c| c.is_ascii_alphanumeric() || *c == b'-' || *c == b'_')
         && b.iter().any(u8::is_ascii_uppercase)
         && b.iter().any(u8::is_ascii_lowercase)
         && b.iter().any(u8::is_ascii_digit)
+    {
+        return true;
+    }
+    // Single-case tokens without separators: base32 ids (Mattermost's 26 characters), ULIDs,
+    // lower-case base36 keys. Letters and at least two digits, 20 characters or more: words and
+    // slugs (which carry hyphens) are not caught.
+    b.len() >= 20
+        && b.iter().all(u8::is_ascii_alphanumeric)
+        && (b.iter().all(|c| !c.is_ascii_uppercase()) || b.iter().all(|c| !c.is_ascii_lowercase()))
+        && b.iter().filter(|c| c.is_ascii_digit()).count() >= 2
+        && b.iter().any(u8::is_ascii_alphabetic)
 }
 
 /// "Most targeted paths": flagged requests (not allowed, or monitored) per host and route template,
@@ -758,6 +769,30 @@ mod tests {
             assert!(matches!(route_template(p), Cow::Borrowed(_)), "{p} borrows");
         }
         assert_eq!(route_template("/items/7/"), "/items/{id}/");
+        // Single-case ids seen in production: Mattermost (26 lower-case base32), ULIDs.
+        assert_eq!(
+            route_template(
+                "/api/v4/users/odcifypb9ifnpn5kg6jazd3gyw/teams/77dpxcfqtpdhtg9knjccuqewte/channels"
+            ),
+            "/api/v4/users/{id}/teams/{id}/channels"
+        );
+        assert_eq!(
+            route_template("/api/v4/posts/scheduled/team/77dpxcfqtpdhtg9knjccuqewte"),
+            "/api/v4/posts/scheduled/team/{id}"
+        );
+        assert_eq!(
+            route_template("/orders/01HZX3KJ5M8Q2N4P6R7S9T0VWY"),
+            "/orders/{id}"
+        );
+        // Long single-case words without (enough) digits stay.
+        assert_eq!(
+            route_template("/x/abcdefghijklmnopqrstuvwxy1"),
+            "/x/abcdefghijklmnopqrstuvwxy1"
+        );
+        assert_eq!(
+            route_template("/plugins/com.mattermost.calls/config"),
+            "/plugins/com.mattermost.calls/config"
+        );
     }
 
     #[test]
