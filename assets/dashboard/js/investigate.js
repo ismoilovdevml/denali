@@ -6,7 +6,7 @@
 // through h() (textContent / setAttribute), never as HTML.
 import {
   h, mount, icon, api, qs, toast, can, cannotText, copyText, fmtInt, fmtNum, fmtTime, fmtAgo, fmtUs, fmtMs,
-  catLabel, countryName, eventBadge, eventLabel, eventTitle, midTrunc, CATEGORY, ACTION_LABEL,
+  catLabel, countryName, eventBadge, eventLabel, eventTitle, midTrunc, CATEGORY, ACTION_LABEL, store,
 } from './lib.js';
 import { histChart } from './charts.js';
 
@@ -100,6 +100,12 @@ export function valueLabel(k, v, extra) {
   if (k === 'category') return catLabel(v);
   if (k === 'action') return v === 'monitored' ? 'Would block' : v === '!allow' ? 'Not allowed' : ACTION_LABEL[v] || v;
   return String(v);
+}
+
+/** True when the event index is enabled and open (from the statistics). */
+export function indexOn() {
+  const i = store.stats && store.stats.audit && store.stats.audit.index;
+  return !!(i && i.enabled && !i.error && i.events != null);
 }
 
 // ------------------------------------------------------------------ wiring to the app shell
@@ -422,7 +428,8 @@ async function renderDossier(body, kind, value) {
 
   const actions = [
     h('button', { class: 'btn sm primary', type: 'button', onclick: () => explore(f) }, icon('search', 14), 'All events'),
-    h('button', { class: 'btn sm', type: 'button', title: 'Search the audit log on disk (slower, reaches past the events kept in memory)', onclick: () => explore({ ...f, source: 'audit', range: '7d' }) }, 'Search audit log'),
+    indexOn() ? h('button', { class: 'btn sm', type: 'button', title: 'Search the event index (every logged event it keeps, fast)', onclick: () => explore({ ...f, source: 'index', range: '7d' }) }, 'Search the index')
+      : h('button', { class: 'btn sm', type: 'button', title: 'Search the audit log on disk (slower, reaches past the events kept in memory)', onclick: () => explore({ ...f, source: 'audit', range: '7d' }) }, 'Search audit log'),
   ];
   if (kind === 'ip') {
     actions.push(h('button', { class: 'btn sm danger', type: 'button', dataset: { need: 'manage_bans' }, onclick: async () => { if (await banIps([value], 'from the IP dossier')) showEntry(); } }, extra.ban ? 'Ban again…' : 'Ban…'));
@@ -438,7 +445,7 @@ async function renderDossier(body, kind, value) {
     h('div', { class: 'dossier-head' },
       h('div', { class: 'col gap4' }, h('span', { class: 'kind', text: `${FKEYS[kind].label} dossier · events in memory` }), h('span', { class: 'ident', text: kind === 'asn' ? `AS${value}${asOrg ? ' · ' + asOrg : ''}` : label }))),
     h('div', { class: 'row wrap' }, actions),
-    fx.total ? outcomeStrip(fx.by_action, fx.total, (k, v) => explore({ ...f, [k]: v })) : h('p', { class: 'empty-box', text: `No events for this ${FKEYS[kind].label.toLowerCase()} among the ${fmtInt(fx.ring_capacity)} newest kept in memory. Allowed requests are only kept with [audit] log_allowed; older events are in the audit log (Search audit log).` }),
+    fx.total ? outcomeStrip(fx.by_action, fx.total, (k, v) => explore({ ...f, [k]: v })) : h('p', { class: 'empty-box', text: `No events for this ${FKEYS[kind].label.toLowerCase()} among the ${fmtInt(fx.ring_capacity)} newest kept in memory. Allowed requests are only kept with [audit] log_allowed; older events are in the ${indexOn() ? 'event index (Search the index)' : 'audit log (Search audit log)'}.` }),
     facts.length ? kv(facts) : null,
     fx.total ? h('section', null, h('h3', { text: 'Activity · drag to open a time window in the explorer' }), histBox) : null,
     fx.total ? h('div', { class: 'facet-grid' }, Object.keys(fx.facets).filter((k) => DOSSIER_FIELDS[kind].includes(k) && fx.facets[k].values.length).map((k) => facetBox(k, fx.facets[k], { total: fx.total, compact: true }))) : null,

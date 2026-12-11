@@ -6,7 +6,7 @@ import {
 } from './lib.js';
 import { hideTip } from './charts.js';
 import { hostPicker, hostParams } from './scopes.js';
-import { bindApp, openEvent, openDossier, closeDrawer, banIps, explore, addFilter, pivot, parseQuery } from './investigate.js';
+import { bindApp, openEvent, openDossier, closeDrawer, banIps, explore, addFilter, pivot, parseQuery, indexOn } from './investigate.js';
 
 const VIEWS = {
   overview: { nav: 'Overview', icon: 'overview', load: () => import('./views/overview.js') },
@@ -304,6 +304,7 @@ function openPalette() {
   const pages = () => Object.entries(VIEWS).filter(([, v]) => !v.when || v.when()).map(([k, v]) => ({ kind: 'go', tag: 'Page', label: v.nav, run: () => navigate(k) }));
   const actions = () => [
     { kind: 'go', tag: 'Action', label: `Switch to the ${currentTheme() === 'dark' ? 'light (Slate)' : 'dark (Obsidian)'} theme`, run: () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark') },
+    indexOn() ? { kind: 'go', tag: 'Action', label: 'Search the event index (last 7 days)', run: () => navigate('events', { source: 'index', range: '7d' }) } : null,
     { kind: 'go', tag: 'Action', label: 'Search the audit log on disk (last 24 h)', run: () => navigate('events', { source: 'audit', range: '24h' }) },
     { kind: 'go', tag: 'Action', label: 'Blocked events, last hour', run: () => navigate('events', { action: 'block', range: '1h' }) },
     { kind: 'go', tag: 'Action', label: 'Slow inspections (WAF time ≥ 5 ms)', run: () => navigate('events', { min_waf_us: '5000' }) },

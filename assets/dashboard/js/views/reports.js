@@ -1,6 +1,6 @@
 // Reports & export: printable report (browser "Save as PDF"), event export (CSV / JSON) with
 // filters, event explorer and the audit chain head.
-import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL, applyCoverage, rangeText, MONITORED_LABEL } from '../lib.js';
+import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtBytes, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL, applyCoverage, rangeText, MONITORED_LABEL } from '../lib.js';
 import { downsample } from '../charts.js';
 
 const PERIODS = { '1h': ['Last hour', '10s', 3600e3], '24h': ['Last 24 hours', '1m', 86400e3], '7d': ['Last 7 days', '1h', 7 * 86400e3], '30d': ['Last 30 days', '1d', 30 * 86400e3] };
@@ -193,9 +193,23 @@ export function render(root, ctx, params) {
           h('dt', { text: 'Last record' }), h('dd', { class: 'mono', text: a.chain_seq == null ? 'empty' : `#${fmtInt(a.chain_seq)}` }),
           h('dt', { text: 'Head hash' }), h('dd', { class: 'mono', text: a.chain_hash || '—' }),
           h('dt', { text: 'Written · dropped' }), h('dd', { text: `${fmtInt(a.written)} this run · ${fmtInt(a.dropped)} dropped` })),
-        h('p', { class: 'small muted' }, 'Verify offline: ', h('code', { text: `DENALI_AUDIT_KEY_FILE=<key file> denali verify-audit ${a.path || '<file>'}` })));
+        h('p', { class: 'small muted' }, 'Verify offline: ', h('code', { text: `DENALI_AUDIT_KEY_FILE=<key file> denali verify-audit ${a.path || '<file>'}` })),
+        indexCard(a.index));
       drawPaper();
     } catch (e) { if (e.status !== 401) mount(auditCard, h('p', { class: 'form-err', text: e.message })); }
+  }
+
+  /** The event index ([audit.index]): what it holds and whether it keeps up. */
+  function indexCard(ix) {
+    if (!ix || !ix.enabled) return h('p', { class: 'small muted' }, 'Event index: off. Set ', h('code', { text: '[audit.index] enabled = true' }), ' for fast searches over days of events in the events explorer.');
+    if (ix.error) return h('p', { class: 'warn-box', text: `Event index: enabled but not running: ${ix.error}` });
+    return h('div', { class: 'col gap4' }, h('b', { class: 'small', text: 'Event index' }), h('dl', { class: 'kv' },
+      h('dt', { text: 'File' }), h('dd', { class: 'mono', text: ix.path }),
+      h('dt', { text: 'Events' }), h('dd', { text: `${fmtInt(ix.events)}${ix.oldest_ms ? ` · ${fmtTime(ix.oldest_ms, true)} → ${fmtTime(ix.newest_ms, true)}` : ''}${ix.backfilling ? ` · filling from the audit log (${fmtInt(ix.backfill_read)} read)` : ''}` }),
+      h('dt', { text: 'Size' }), h('dd', { text: `${fmtBytes(ix.stored_bytes)} stored of ${fmtInt(ix.max_mb)} MiB · file ${fmtBytes(ix.file_bytes)} · keeps ${ix.retention_days ? ix.retention_days + ' days' : 'until full'}` }),
+      h('dt', { text: 'Written · dropped' }), h('dd', { text: `${fmtInt(ix.written)} this run · ${fmtInt(ix.dropped)} dropped (queue full) · ${fmtInt(ix.deleted)} expired` })),
+    ix.last_error ? h('p', { class: 'warn-box', text: `Last index error: ${ix.last_error}` }) : null,
+    h('button', { class: 'btn sm', type: 'button', text: 'Search the index →', onclick: () => ctx.explore({ source: 'index', range: '24h' }) }));
   }
 
   drawAudit();

@@ -231,3 +231,92 @@ async fn events_and_facets_read_the_audit_log() {
     assert_eq!(get("source=disk").await.status, 400);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn events_and_facets_read_the_index() {
+    let dir = std::env::temp_dir().join(format!(
+        "denali-explore-ix-{}-{}",
+        std::process::id(),
+        crate::core::new_event_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("audit.jsonl").to_string_lossy().to_string();
+    let (state, base, c) = start(Some(TOKEN), |cfg| {
+        cfg.audit.path = Some(log);
+        cfg.audit.ring_size = 10;
+        cfg.audit.index.enabled = true;
+    })
+    .await;
+    for i in 0..30 {
+        state.audit.record(ev(i, Action::Block));
+    }
+    state.audit.flush().await;
+    let (k, v) = bearer();
+    let h = [(k, v.as_str())];
+    let get = |q: &str| {
+        let url = format!("{base}/api/events?{q}");
+        let c = c.clone();
+        async move { call(&c, "GET", &url, &h, None).await }
+    };
+    let r = get("source=index&limit=5&offset=20").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["source"], "index");
+    assert_eq!(j["total"], 30, "memory holds 10, the index all 30");
+    assert_eq!(j["count"], 5);
+    assert_eq!(j["partial"], false);
+    // The same answer as the audit log for the same filter.
+    let ids = |j: &serde_json::Value| -> Vec<serde_json::Value> {
+        j["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].clone())
+            .collect()
+    };
+    for q in [
+        "status=5xx",
+        "asn=AS14061&not_method=POST",
+        "ja4=t13d_1&ua=sqlmap",
+        "min_score=20",
+    ] {
+        let a = get(&format!("source=index&limit=100&{q}")).await.json();
+        let b = get(&format!("source=audit&limit=100&{q}")).await.json();
+        assert_eq!(a["total"], b["total"], "{q}");
+        assert_eq!(ids(&a), ids(&b), "{q}");
+    }
+    let f = call(
+        &c,
+        "GET",
+        &format!("{base}/api/events/facets?source=index&fields=status,asn"),
+        &h,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(f["total"], 30);
+    assert_eq!(f["source"], "index");
+    assert_eq!(f["facets"]["status"]["distinct"], 4);
+    let a = call(&c, "GET", &format!("{base}/api/audit"), &h, None)
+        .await
+        .json();
+    assert_eq!(a["audit"]["index"]["events"], 30, "{}", a["audit"]["index"]);
+    drop(state);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn index_source_says_when_it_is_off() {
+    let (_state, base, c) = start(Some(TOKEN), |_| {}).await;
+    let (k, v) = bearer();
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/events?source=index"),
+        &[(k, v.as_str())],
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 400);
+    assert!(r.body.contains("[audit.index]"), "{}", r.body);
+}

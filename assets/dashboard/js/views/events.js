@@ -1,7 +1,7 @@
 // Events explorer: query bar, time window, facets, outcome histogram (drag to zoom), a paged
 // sortable table with column choice and bulk ban, and a live tail. Everything here pivots: a facet
 // value filters or excludes, a row opens the event, the event opens dossiers.
-import { h, mount, icon, api, qs, toast, fmtInt, fmtTime, fmtAgo, fmtUs, eventBadge, eventTitle, midTrunc, radioGroup, can } from '../lib.js';
+import { h, mount, icon, api, qs, toast, fmtInt, fmtTime, fmtAgo, fmtUs, fmtBytes, eventBadge, eventTitle, midTrunc, radioGroup, can, store } from '../lib.js';
 import { histChart } from '../charts.js';
 import { FKEYS, SCOPE_KEYS, conditions, parseQuery, toQuery, valueLabel, facetBox, outcomeStrip, banIps } from '../investigate.js';
 
@@ -15,6 +15,12 @@ const COL_KEY = 'denali.events.cols';
 const SIZES = [50, 100, 200];
 let pageSize = 100;
 
+/** The event index status from the statistics, when it is enabled and open. */
+export function indexInfo() {
+  const i = store.stats && store.stats.audit && store.stats.audit.index;
+  return i && i.enabled && !i.error && i.events != null ? i : null;
+}
+
 function savedCols() {
   try { const v = JSON.parse(localStorage.getItem(COL_KEY)); if (Array.isArray(v) && v.length) return new Set(v); } catch { /* none */ }
   return new Set(COLS.filter((c) => c[2]).map((c) => c[0]));
@@ -22,9 +28,11 @@ function savedCols() {
 
 export function render(root, ctx, params) {
   const cond = Object.fromEntries(Object.entries(params).filter(([k]) => !SCOPE_KEYS.includes(k) && k !== 'offset' && (FKEYS[k] || FKEYS[k.replace(/^not_/, '')])));
-  const source = params.source === 'audit' ? 'audit' : 'memory';
+  const ix = indexInfo();
+  const source = params.source === 'audit' ? 'audit' : params.source === 'index' && ix ? 'index' : 'memory';
+  const disk = source !== 'memory';
   const absolute = params.from || params.to ? { from: Number(params.from) || 0, to: Number(params.to) || 0 } : null;
-  const range = RANGES.some((r) => r[0] === params.range) ? params.range : source === 'audit' ? '24h' : 'all';
+  const range = RANGES.some((r) => r[0] === params.range) ? params.range : disk ? '24h' : 'all';
   let offset = Math.max(0, Number(params.offset) || 0);
   let cols = savedCols();
   let sort = null; // [col, dir]
@@ -33,16 +41,19 @@ export function render(root, ctx, params) {
   let live = null; // close function of the live tail
   let liveNew = 0;
 
-  ctx.setHeader('Security events', source === 'audit' ? 'Searching the audit log on disk: every non-allowed request, older ones included. Each search reads the log files.' : 'The newest events kept in memory. Click any value to pivot; drag on the histogram to zoom.');
+  ctx.setHeader('Security events', source === 'audit' ? 'Searching the audit log on disk: every logged request, older ones included. Each search reads the log files.'
+    : source === 'index' ? `Searching the event index: ${fmtInt(ix.events)} logged events${ix.oldest_ms ? ' since ' + fmtTime(ix.oldest_ms, true) : ''}. Click any value to pivot; drag on the histogram to zoom.`
+      : 'The newest events kept in memory. Click any value to pivot; drag on the histogram to zoom.');
 
   const go = (next) => ctx.navigate('events', Object.fromEntries(Object.entries(next).filter(([, v]) => v !== '' && v != null)));
-  const scope = () => ({ ...(absolute ? { from: absolute.from || '', to: absolute.to || '' } : { range: range === 'all' && source === 'memory' ? '' : range }), source: source === 'audit' ? 'audit' : '' });
+  const srcParam = source === 'memory' ? '' : source;
+  const scope = () => ({ ...(absolute ? { from: absolute.from || '', to: absolute.to || '' } : { range: range === 'all' && source === 'memory' ? '' : range }), source: srcParam });
   const window_ = () => {
     if (absolute) return { since_ms: absolute.from || undefined, until_ms: absolute.to || undefined };
     const span = RANGES.find((r) => r[0] === range)[2];
     return span ? { since_ms: Date.now() - span } : {};
   };
-  const apiParams = () => ({ ...cond, ...window_(), ...ctx.hostParams(), ...(source === 'audit' ? { source } : {}) });
+  const apiParams = () => ({ ...cond, ...window_(), ...ctx.hostParams(), ...(srcParam ? { source } : {}) });
 
   // ---------------------------------------------------------------- query bar
   const input = h('input', { type: 'text', 'aria-label': 'Query: field:value, -field:value to exclude, score>=N, waf_us>=N, or free text. Enter to search.', placeholder: Object.keys(cond).length ? 'Add: field:value · -field:value · score>=5 · text' : 'ip:203.0.113.7  -asn:14061  status:5xx  rule:sqli-*  score>=5  "union select"', spellcheck: 'false', autocomplete: 'off' });
@@ -66,7 +77,7 @@ export function render(root, ctx, params) {
   });
 
   // ---------------------------------------------------------------- scope controls
-  const rangeSeg = radioGroup(RANGES.map(([k, l]) => [k, l]), absolute ? '' : range, (v) => go({ ...cond, range: v, source: source === 'audit' ? 'audit' : '' }), { cls: 'seg', label: 'Time range' });
+  const rangeSeg = radioGroup(RANGES.map(([k, l]) => [k, l]), absolute ? '' : range, (v) => go({ ...cond, range: v, source: srcParam }), { cls: 'seg', label: 'Time range' });
   const dt = (ms) => { if (!ms) return ''; const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60e3); return d.toISOString().slice(0, 16); };
   const fromIn = h('input', { type: 'datetime-local', 'aria-label': 'From (local time)', value: absolute ? dt(absolute.from) : '' });
   const toIn = h('input', { type: 'datetime-local', 'aria-label': 'To (local time)', value: absolute ? dt(absolute.to) : '' });
@@ -74,12 +85,13 @@ export function render(root, ctx, params) {
     const f = fromIn.value ? new Date(fromIn.value).getTime() : 0, t = toIn.value ? new Date(toIn.value).getTime() : 0;
     if (!f && !t) { toast('Choose a start or an end time', true); return; }
     if (f && t && t <= f) { toast('The end must be after the start', true); return; }
-    go({ ...cond, from: f || '', to: t || '', source: source === 'audit' ? 'audit' : '' });
+    go({ ...cond, from: f || '', to: t || '', source: srcParam });
   } });
   const custom = h('details', { class: 'small', open: !!absolute }, h('summary', { text: absolute ? `${absolute.from ? fmtTime(absolute.from, true) : 'start'} → ${absolute.to ? fmtTime(absolute.to, true) : 'now'}` : 'Custom…' }),
     h('div', { class: 'row wrap', style: { 'margin-top': '6px' } }, fromIn, '→', toIn, applyAbs));
-  const srcSeg = radioGroup([['memory', 'Memory'], ['audit', 'Audit log']], source, (v) => go({ ...cond, ...(absolute ? { from: absolute.from || '', to: absolute.to || '' } : { range: v === 'audit' && range === 'all' ? '24h' : range }), source: v === 'audit' ? 'audit' : '' }), { cls: 'seg', label: 'Source' });
+  const srcSeg = radioGroup([['memory', 'Memory'], ...(ix ? [['index', 'Index']] : []), ['audit', 'Audit log']], source, (v) => go({ ...cond, ...(absolute ? { from: absolute.from || '', to: absolute.to || '' } : { range: v !== 'memory' && range === 'all' ? '24h' : range }), source: v === 'memory' ? '' : v }), { cls: 'seg', label: 'Source' });
   srcSeg.querySelector('[data-v=memory]').title = 'The newest events kept in memory ([audit] ring_size): instant';
+  if (ix) srcSeg.querySelector('[data-v=index]').title = `The event index ([audit.index]): every logged event for ${ix.retention_days ? ix.retention_days + ' days' : 'as long as max_mb allows'}, fast. ${fmtInt(ix.events)} events, ${fmtBytes(ix.stored_bytes)} of ${fmtInt(ix.max_mb)} MiB.`;
   srcSeg.querySelector('[data-v=audit]').title = 'Every logged event in the audit log files on disk: slower, reaches further back';
   const liveBtn = h('button', { class: 'btn sm', type: 'button', 'aria-pressed': 'false', title: 'Stream new matching events into the table as they happen' }, h('span', { class: 'live paused' }, h('span', { class: 'dot' }), 'LIVE'), 'Live tail');
   const exportA = h('a', { class: 'btn sm', dataset: { need: 'export' } }, icon('download', 14), 'Export');
@@ -116,7 +128,7 @@ export function render(root, ctx, params) {
     const my = ++seq;
     const p = apiParams();
     exportA.href = '/api/export?' + qs({ ...p, format: 'csv', from_ms: p.since_ms || '', to_ms: p.until_ms || '' });
-    info.textContent = source === 'audit' ? 'Reading the audit log…' : 'Loading…';
+    info.textContent = source === 'audit' ? 'Reading the audit log…' : source === 'index' ? 'Searching the index…' : 'Loading…';
     try {
       const [ev, fx] = await Promise.all([
         api('/api/events?' + qs({ ...p, limit: pageSize, offset })),
@@ -124,11 +136,12 @@ export function render(root, ctx, params) {
       ]);
       if (my !== seq) return;
       page = ev;
+      if (fx.partial) page.partial = true;
       selected.clear();
       drawSide(fx);
       mount(strip, outcomeStrip(fx.by_action, fx.total, (k, v) => go({ ...cond, [k]: v, ...scope() })));
       disposeHist();
-      disposeHist = histChart(histBox, fx.histogram, { height: 110, onRange: (from, to) => go({ ...cond, from, to, source: source === 'audit' ? 'audit' : '' }) });
+      disposeHist = histChart(histBox, fx.histogram, { height: 110, onRange: (from, to) => go({ ...cond, from, to, source: srcParam }) });
       const hostNote = ctx.host ? ` Host filter ${ctx.host} applies.` : '';
       histNote.textContent = fx.total ? `${fmtTime(fx.histogram.from_ms, true)} → ${fmtTime(fx.histogram.to_ms, true)} · ${fx.histogram.buckets.length} bars of ${fmtSpan(fx.histogram.step_ms)}. Drag or click to zoom.${hostNote}` : hostNote.trim();
       drawTable();
@@ -157,8 +170,9 @@ export function render(root, ctx, params) {
     if (sort) { const f = SORT[sort[0]]; evs.sort((a, b) => (f(a) - f(b)) * sort[1]); }
     const total = page.total;
     const from = total ? offset + 1 : 0, to = offset + page.count;
-    const where = source === 'audit' ? 'in the audit log' : `among the ${fmtInt(page.ring_capacity || 0)} newest kept in memory`;
-    info.textContent = `${fmtInt(from)}–${fmtInt(to)} of ${fmtInt(total)} matching events ${where}${liveNew ? ` · ${liveNew} new (live)` : ''}.`;
+    const where = source === 'audit' ? 'in the audit log' : source === 'index' ? 'in the event index' : `among the ${fmtInt(page.ring_capacity || 0)} newest kept in memory`;
+    const how = source === 'index' && page.ms != null ? ` · ${fmtInt(page.ms)} ms` : '';
+    info.textContent = `${fmtInt(from)}–${fmtInt(to)} of ${fmtInt(total)}${page.partial ? '+' : ''} matching events ${where}${how}${liveNew ? ` · ${liveNew} new (live)` : ''}.${page.partial ? ' The search stopped at its limit (2 million events or 8 s): narrow it for an exact count.' : ''}`;
     const show = COLS.filter((c) => cols.has(c[0]));
     const th = (k, l) => {
       const sortable = !!SORT[k];
@@ -201,8 +215,8 @@ export function render(root, ctx, params) {
         can('manage_bans') ? h('td', { class: 'sel-cell' }, box) : null, show.map(([k]) => cell(k, e)));
       })))
       : h('p', { class: 'empty-box', text: source === 'memory'
-        ? `No events in memory match. Memory keeps the newest ${fmtInt(page.ring_capacity || 0)} events; allowed requests only with [audit] log_allowed. Try the audit log (Source: Audit log) or a wider time range.`
-        : 'No events in the audit log match these conditions in this time window.' }));
+        ? `No events in memory match. Memory keeps the newest ${fmtInt(page.ring_capacity || 0)} events; allowed requests only with [audit] log_allowed. Try ${ix ? 'the index or ' : ''}the audit log (Source) or a wider time range.`
+        : `No events in the ${source === 'index' ? 'event index' : 'audit log'} match these conditions in this time window.` }));
     drawBulk();
     const pages = Math.max(1, Math.ceil(total / pageSize));
     const cur = Math.floor(offset / pageSize) + 1;
@@ -210,7 +224,7 @@ export function render(root, ctx, params) {
     sizeSel.addEventListener('change', () => { pageSize = Number(sizeSel.value); offset = 0; load(); });
     const to_ = (o) => { offset = Math.max(0, o); go({ ...cond, ...scope(), offset: offset || '' }); };
     mount(pager,
-      h('span', { text: `Page ${fmtInt(cur)} of ${fmtInt(pages)}${source === 'audit' && offset + pageSize > 20000 ? ' (pages past 20,000 events: narrow the search)' : ''}` }),
+      h('span', { text: `Page ${fmtInt(cur)} of ${fmtInt(pages)}${offset + pageSize > 20000 ? ' (pages stop at 20,000 events: narrow the search)' : ''}` }),
       h('div', { class: 'row' }, sizeSel,
         h('button', { class: 'btn sm', type: 'button', text: '« First', disabled: offset === 0, onclick: () => to_(0) }),
         h('button', { class: 'btn sm', type: 'button', text: '‹ Newer', disabled: offset === 0, onclick: () => to_(offset - pageSize) }),
@@ -232,7 +246,7 @@ export function render(root, ctx, params) {
     liveBtn.setAttribute('aria-pressed', String(on));
     liveBtn.firstChild.classList.toggle('paused', !on);
     if (!on) { if (live) live(); live = null; return; }
-    if (source === 'audit' || absolute || offset) {
+    if (disk || absolute || offset) {
       liveBtn.setAttribute('aria-pressed', 'false'); liveBtn.firstChild.classList.add('paused');
       toast('Live tail follows new events in memory: choose Memory, a relative range and the first page.', true);
       return;
@@ -251,7 +265,7 @@ export function render(root, ctx, params) {
     }, (state) => { liveBtn.title = `Live tail: ${state}`; });
   }
   liveBtn.addEventListener('click', () => setLive(liveBtn.getAttribute('aria-pressed') !== 'true'));
-  if (source === 'audit' || absolute) liveBtn.title = 'Live tail shows new events from memory: switch to Memory and a relative range first';
+  if (disk || absolute) liveBtn.title = 'Live tail shows new events from memory: switch to Memory and a relative range first';
 
   load();
   return () => { seq++; disposeHist(); if (live) live(); };

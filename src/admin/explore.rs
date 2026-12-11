@@ -44,6 +44,7 @@ fn param<'a>(params: &'a [(String, String)], k: &str) -> &'a str {
 enum Source {
     Memory,
     Audit(std::path::PathBuf, ScanSlot),
+    Index(Arc<crate::audit::index::Index>),
 }
 
 fn source(st: &Arc<AppState>, params: &[(String, String)]) -> Result<Source, Resp> {
@@ -64,9 +65,16 @@ fn source(st: &Arc<AppState>, params: &[(String, String)]) -> Result<Source, Res
             };
             Ok(Source::Audit(p.into(), slot))
         }
+        "index" => match st.audit.index() {
+            Some(i) => Ok(Source::Index(i.clone())),
+            None => Err(err(
+                StatusCode::BAD_REQUEST,
+                "the event index is off ([audit.index] enabled = true, then restart)",
+            )),
+        },
         _ => Err(err(
             StatusCode::BAD_REQUEST,
-            "source must be memory or audit",
+            "source must be memory, index or audit",
         )),
     }
 }
@@ -119,6 +127,36 @@ pub async fn events(st: &Arc<AppState>, query: &str) -> Resp {
                 "limit": f.limit,
                 "source": "memory",
                 "ring_capacity": st.audit.ring_capacity(),
+            }))
+        }
+        Source::Index(ix) => {
+            let limit = f.limit.unwrap_or(100).clamp(1, explore::MAX_LIMIT);
+            let (page, run) = match tokio::task::spawn_blocking(move || {
+                ix.page(&f, offset, limit, crate::audit::index::Budget::default())
+            })
+            .await
+            {
+                Ok(Ok(x)) => x,
+                Ok(Err(e)) => {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("reading the event index: {e}"),
+                    );
+                }
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            };
+            let refs: Vec<&crate::core::Event> = page.events.iter().map(|e| &**e).collect();
+            json_ok(&json!({
+                "events": refs,
+                "count": refs.len(),
+                "total": page.total,
+                "offset": offset,
+                "limit": limit,
+                "source": "index",
+                "plan": run.plan,
+                "scanned": run.scanned,
+                "partial": run.partial,
+                "ms": run.ms,
             }))
         }
         Source::Audit(path, _slot) => {
@@ -188,6 +226,29 @@ pub async fn facets(st: &Arc<AppState>, query: &str) -> Resp {
             let mut v = st.audit.facets(&f, acc).finish(top);
             v["source"] = json!("memory");
             v["ring_capacity"] = json!(st.audit.ring_capacity());
+            json_ok(&v)
+        }
+        Source::Index(ix) => {
+            let (acc, run) = match tokio::task::spawn_blocking(move || {
+                ix.facets(&f, acc, crate::audit::index::Budget::default())
+            })
+            .await
+            {
+                Ok(Ok(x)) => x,
+                Ok(Err(e)) => {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("reading the event index: {e}"),
+                    );
+                }
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            };
+            let mut v = acc.finish(top);
+            v["source"] = json!("index");
+            v["plan"] = json!(run.plan);
+            v["scanned"] = json!(run.scanned);
+            v["partial"] = json!(run.partial);
+            v["ms"] = json!(run.ms);
             json_ok(&v)
         }
         Source::Audit(path, _slot) => {
