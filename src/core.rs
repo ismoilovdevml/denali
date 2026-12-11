@@ -117,6 +117,51 @@ pub struct TlsInfo {
     pub alpn: Option<String>,
 }
 
+/// The request body for the checks after detection (API protection, account takeover):
+/// `Content-Encoding` undone once and parsed as JSON at most once, shared by all of them.
+pub struct DecodedBody<'a> {
+    pub bytes: std::borrow::Cow<'a, [u8]>,
+    /// Cut at the inspection limit (or its decoded form at the decompression limit).
+    pub truncated: bool,
+    /// Encoded in a way that could not be undone (unknown, corrupt or too large to inflate).
+    pub undecodable: bool,
+    json: std::sync::OnceLock<Option<serde_json::Value>>,
+}
+
+impl<'a> DecodedBody<'a> {
+    pub fn new(bytes: std::borrow::Cow<'a, [u8]>, truncated: bool, undecodable: bool) -> Self {
+        Self {
+            bytes,
+            truncated,
+            undecodable,
+            json: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The body as sent (no `Content-Encoding`), e.g. in tests.
+    pub fn plain(bytes: &'a [u8], truncated: bool) -> Self {
+        Self::new(std::borrow::Cow::Borrowed(bytes), truncated, false)
+    }
+
+    /// The body parsed as JSON (once); None when it is not JSON or could not be read whole.
+    pub fn json(&self) -> Option<&serde_json::Value> {
+        self.json
+            .get_or_init(|| {
+                if self.bytes.is_empty() || self.truncated || self.undecodable {
+                    None
+                } else {
+                    serde_json::from_slice(&self.bytes).ok()
+                }
+            })
+            .as_ref()
+    }
+
+    /// Whole and readable.
+    pub fn complete(&self) -> bool {
+        !self.truncated && !self.undecodable
+    }
+}
+
 /// Read-only view of a request handed to every inspector.
 pub struct ReqView<'a> {
     pub client_ip: IpAddr,

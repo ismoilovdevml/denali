@@ -612,15 +612,17 @@ impl Proxy {
                     body_truncated: truncated,
                     tls: tls.as_deref(),
                 };
+                // Compressed bodies are inflated (and JSON parsed) once for both checks.
+                let body = crate::detect::decode_body(&view, &cfg.detect);
                 if !api.is_empty() {
-                    let (f, a) = api.check(&view, &norm_path);
+                    let (f, a) = api.check(&view, &body, &norm_path);
                     v.findings.extend(f);
                     if let Some(a) = a {
                         v.forced = Some(v.forced.map_or(a, |cur| cur.max(a)));
                     }
                 }
                 // Login endpoints (`[[ato.endpoint]]`): attacked accounts and stuffing JA4s.
-                if let Some(l) = ato.login(&view, &norm_path) {
+                if let Some(l) = ato.login(&view, &body, &norm_path) {
                     if let Some((f, a)) = ato.check(&l, &view, now) {
                         v.findings.push(f);
                         v.forced = Some(v.forced.map_or(a, |cur| cur.max(a)));

@@ -646,6 +646,10 @@ Every GraphQL document on these paths (GET `?query=`, a JSON body `{"query": …
 | `action` | `"block"` | `"log"`, `"challenge"` or `"block"` on a violation. |
 | `score` | `0` | Anomaly score added per violation. |
 
+Compressed request bodies are inflated before they are measured. A JSON body on the endpoint that
+cannot be read whole (not JSON, larger than the inspection limit, or a `Content-Encoding` that
+cannot be undone) is `graphql-unreadable` and gets `action`: its limits could not be checked.
+
 ### `[[api.schema]]`
 
 Positive security from an OpenAPI 3 (or Swagger 2) document in JSON (convert YAML with `yq -o=json`).
@@ -670,7 +674,11 @@ Positive security from an OpenAPI 3 (or Swagger 2) document in JSON (convert YAM
 - **The body**: a required body that is missing (`api-missing-body`); a `Content-Type` the
   operation does not take (`api-wrong-content-type`; `type/*` and `*/*` entries match too); a JSON
   or `application/x-www-form-urlencoded` body against the schema of that media type
-  (`api-invalid-body`). A body cut off at the inspection limit or sent compressed is not validated.
+  (`api-invalid-body`). Compressed bodies (`gzip`, `deflate`, `br`, `zstd`) are inflated first,
+  within the same limits as inspection. A body that cannot be read whole (larger than the
+  inspection limit, or a `Content-Encoding` that cannot be undone) is reported as
+  `api-unchecked-body` under the same `invalid_request` action, so padding a request past the limit
+  does not slip it by unnoticed.
 
 The validator covers the JSON Schema that OpenAPI 3.0/3.1 and Swagger 2 use: `type` (with
 `nullable` and 3.1 type lists), `enum`, `const`, `required` (a `readOnly` property is never

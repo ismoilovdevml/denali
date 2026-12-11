@@ -20,7 +20,7 @@
 pub mod discovery;
 pub mod validate;
 
-use crate::core::{Action, Category, Finding, Location, ReqView};
+use crate::core::{Action, Category, DecodedBody, Finding, Location, ReqView};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -484,7 +484,12 @@ impl ApiSec {
     }
 
     /// Findings and the strongest action of the API checks for a request. `path` is normalised.
-    pub fn check(&self, req: &ReqView, path: &str) -> (Vec<Finding>, Option<Action>) {
+    pub fn check(
+        &self,
+        req: &ReqView,
+        body: &DecodedBody,
+        path: &str,
+    ) -> (Vec<Finding>, Option<Action>) {
         let mut f = Vec::new();
         let mut action: Option<Action> = None;
         let mut act = |a: Action| action = Some(action.map_or(a, |c| c.max(a)));
@@ -493,7 +498,7 @@ impl ApiSec {
             if !host_ok(&g.hosts, host) || !g.paths.iter().any(|r| r.is_match(path)) {
                 continue;
             }
-            let found = graphql_findings(req, &g.cfg);
+            let found = graphql_findings(req, body, &g.cfg);
             if !found.is_empty() {
                 act(g.cfg.action);
                 f.extend(found);
@@ -530,7 +535,7 @@ impl ApiSec {
                         ));
                         act(s.cfg.wrong_method);
                     } else if let Some(op) = r.ops.get(m) {
-                        let bad = request_findings(s, r, op, req, path);
+                        let bad = request_findings(s, r, op, req, body, path);
                         if !bad.is_empty() {
                             act(s.cfg.invalid_request);
                             f.extend(bad);
@@ -549,6 +554,7 @@ fn request_findings(
     r: &SchemaRoute,
     op: &Op,
     req: &ReqView,
+    dbody: &DecodedBody,
     path: &str,
 ) -> Vec<Finding> {
     use serde_json::Value;
@@ -629,7 +635,7 @@ fn request_findings(
     let Some((required, types)) = &op.body else {
         return out;
     };
-    if req.body.is_empty() {
+    if dbody.bytes.is_empty() {
         if *required {
             out.push(finding(
                 "api-missing-body",
@@ -662,23 +668,33 @@ fn request_findings(
         ));
         return out;
     };
-    // A truncated or compressed body cannot be checked here.
-    let encoded = req
-        .headers
-        .get(http::header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|e| !e.trim().eq_ignore_ascii_case("identity"));
     let Some(schema) = schema else { return out };
-    if req.body_truncated || encoded {
+    // Larger than the inspection limit, or compressed in a way that cannot be undone: the body
+    // cannot be checked, which is itself worth knowing (padding past the limit to dodge it).
+    if !dbody.complete() {
+        out.push(finding(
+            "api-unchecked-body",
+            &format!("{} bytes", dbody.bytes.len()),
+            what(if dbody.undecodable {
+                "the body's Content-Encoding could not be undone, so it was not checked"
+            } else {
+                "the body is larger than the inspection limit, so it was not checked"
+            }),
+            0,
+        ));
         return out;
     }
     let body = if mt.contains("json") || ct.to_ascii_lowercase().contains("json") {
-        match serde_json::from_slice::<Value>(req.body) {
-            Ok(v) => v,
-            Err(e) => {
+        match dbody.json() {
+            Some(v) => v.clone(),
+            None => {
+                let e = serde_json::from_slice::<Value>(&dbody.bytes)
+                    .err()
+                    .map(|e| e.to_string())
+                    .unwrap_or_default();
                 out.push(finding(
                     "api-invalid-body",
-                    &String::from_utf8_lossy(&req.body[..req.body.len().min(80)]),
+                    &String::from_utf8_lossy(&dbody.bytes[..dbody.bytes.len().min(80)]),
                     what(&format!("the body is not valid JSON ({e})")),
                     0,
                 ));
@@ -689,7 +705,7 @@ fn request_findings(
         // Form fields as an object, typed by the property schemas.
         let sch = s.doc.resolve(schema);
         let mut obj = serde_json::Map::new();
-        for (k, v) in pairs(&String::from_utf8_lossy(req.body)) {
+        for (k, v) in pairs(&String::from_utf8_lossy(&dbody.bytes)) {
             let ps = sch["properties"].get(&k).map(|x| s.doc.resolve(x));
             match ps {
                 Some(ps) if ps["type"] == "array" => {
@@ -734,19 +750,17 @@ fn finding(id: &str, evidence: &str, message: String, score: u32) -> Finding {
 }
 
 /// GraphQL documents of a request: (documents, batch size).
-fn documents(req: &ReqView) -> (Vec<String>, usize) {
+fn documents(req: &ReqView, body: &DecodedBody) -> (Vec<String>, usize) {
     let mut docs = Vec::new();
     if let Some(q) = crate::bot::glob::query_param(req.query, "query") {
         docs.push(q);
     }
     let ct = req.content_type().to_ascii_lowercase();
     if ct.starts_with("application/graphql") {
-        docs.push(String::from_utf8_lossy(req.body).into_owned());
+        docs.push(String::from_utf8_lossy(&body.bytes).into_owned());
         return (docs, 1);
     }
-    if !req.body.is_empty()
-        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(req.body)
-    {
+    if let Some(v) = body.json() {
         match v {
             serde_json::Value::Array(a) => {
                 let n = a.len();
@@ -841,10 +855,27 @@ pub fn measure(doc: &str) -> (u32, u32, bool) {
     (max_depth.max(0) as u32, aliases, introspection)
 }
 
-fn graphql_findings(req: &ReqView, cfg: &GraphqlConfig) -> Vec<Finding> {
-    let (docs, batch) = documents(req);
+fn graphql_findings(req: &ReqView, body: &DecodedBody, cfg: &GraphqlConfig) -> Vec<Finding> {
+    let (docs, batch) = documents(req, body);
     let mut f = Vec::new();
     let mut push = |id: &str, ev: String, msg: String| f.push(finding(id, &ev, msg, cfg.score));
+    // A JSON body the limits cannot see (too large, compressed beyond repair, not JSON): it would
+    // otherwise pass every limit unmeasured.
+    let ct = req.content_type().to_ascii_lowercase();
+    if !body.bytes.is_empty()
+        && (ct.contains("json") || ct.starts_with("application/graphql"))
+        && (!body.complete() || (ct.contains("json") && body.json().is_none()))
+    {
+        push(
+            "graphql-unreadable",
+            format!("{} bytes", body.bytes.len()),
+            if body.complete() {
+                "the GraphQL request body is not valid JSON".into()
+            } else {
+                "the GraphQL request body could not be read whole (too large or undecodable), so its limits were not checked".into()
+            },
+        );
+    }
     if batch as u32 > cfg.max_batch {
         push(
             "graphql-batch",
@@ -907,6 +938,13 @@ pub fn schema_json(s: &Schema) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ApiSec {
+        /// `check` with the body as sent (no Content-Encoding).
+        fn check_plain(&self, req: &ReqView, path: &str) -> (Vec<Finding>, Option<Action>) {
+            self.check(req, &DecodedBody::plain(req.body, req.body_truncated), path)
+        }
+    }
 
     #[test]
     fn measures_graphql_documents() {
@@ -974,7 +1012,7 @@ mod tests {
         let mut h = http::HeaderMap::new();
         h.insert("content-type", "application/json".parse().unwrap());
         let ids = |body: &str| {
-            let (f, a) = api.check(
+            let (f, a) = api.check_plain(
                 &view(&m, &u, "", &h, body.as_bytes(), "/graphql"),
                 "/graphql",
             );
@@ -999,7 +1037,7 @@ mod tests {
         );
         // GET with ?query=; other paths are not GraphQL.
         let g = http::Method::GET;
-        let (f, _) = api.check(
+        let (f, _) = api.check_plain(
             &view(
                 &g,
                 &u,
@@ -1011,7 +1049,7 @@ mod tests {
             "/graphql",
         );
         assert_eq!(f[0].rule_id, "graphql-introspection");
-        let (f, _) = api.check(
+        let (f, _) = api.check_plain(
             &view(
                 &m,
                 &u,
@@ -1052,7 +1090,7 @@ mod tests {
         let run = |m: &str, p: &str| {
             let m = http::Method::from_bytes(m.as_bytes()).unwrap();
             let u: http::Uri = p.parse().unwrap();
-            let (f, a) = api.check(&view(&m, &u, "", &h, b"", p), p);
+            let (f, a) = api.check_plain(&view(&m, &u, "", &h, b"", p), p);
             (f.into_iter().map(|x| x.rule_id).collect::<Vec<_>>(), a)
         };
         assert_eq!(run("GET", "/v1/users"), (vec![], None));
@@ -1090,7 +1128,7 @@ mod tests {
         let g = http::Method::GET;
         let u: http::Uri = "/v1/admin".parse().unwrap();
         assert!(
-            api.check(&view(&g, &u, "", &other, b"", "/v1/admin"), "/v1/admin")
+            api.check_plain(&view(&g, &u, "", &other, b"", "/v1/admin"), "/v1/admin")
                 .0
                 .is_empty(),
             "other host"
@@ -1166,7 +1204,7 @@ mod tests {
             let m = http::Method::from_bytes(m.as_bytes()).unwrap();
             let u: http::Uri = uri.parse().unwrap();
             let path = u.path().to_string();
-            let (f, a) = api.check(
+            let (f, a) = api.check_plain(
                 &view(&m, &u, u.query().unwrap_or(""), &h, body.as_bytes(), &path),
                 &path,
             );
@@ -1286,7 +1324,7 @@ mod tests {
         let u: http::Uri = "/api/orders".parse().unwrap();
         let h = http::HeaderMap::new();
         assert!(
-            api2.check(&view(&g, &u, "", &h, b"", "/api/orders"), "/api/orders")
+            api2.check_plain(&view(&g, &u, "", &h, b"", "/api/orders"), "/api/orders")
                 .0
                 .is_empty()
         );

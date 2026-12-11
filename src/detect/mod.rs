@@ -8,6 +8,21 @@
 mod b64;
 mod body;
 pub use body::decode_bytes;
+
+/// The request body with `Content-Encoding` undone (same limits as inspection), for the checks
+/// that run after detection.
+pub fn decode_body<'a>(
+    req: &crate::core::ReqView<'a>,
+    cfg: &DetectConfig,
+) -> crate::core::DecodedBody<'a> {
+    let b = body::decode(
+        req,
+        cfg.max_decompressed_bytes
+            .unwrap_or(crate::config::DEFAULT_INSPECT_BODY_BYTES),
+        cfg.max_decompress_ratio,
+    );
+    crate::core::DecodedBody::new(b.bytes, b.truncated, b.issue.is_some())
+}
 mod extract;
 mod lfi;
 mod misc;

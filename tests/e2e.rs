@@ -2034,6 +2034,99 @@ async fn dlp_never_stalls_streams_and_passes_upstream_errors_on() {
     );
 }
 
+/// Send raw head bytes plus a binary body; returns the status.
+async fn send_binary(addr: SocketAddr, head: &str, body: &[u8]) -> u16 {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(head.as_bytes()).await.unwrap();
+    s.write_all(body).await.unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).await.unwrap();
+    String::from_utf8_lossy(&buf)
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .unwrap_or(0)
+}
+
+fn gzip(b: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(b).unwrap();
+    e.finish().unwrap()
+}
+
+fn gz_head(path: &str, ctype: &str, len: usize) -> String {
+    format!(
+        "POST {path} HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: */*\r\nContent-Type: {ctype}\r\nContent-Encoding: gzip\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+#[tokio::test]
+async fn compressed_bodies_get_the_api_and_login_checks_too() {
+    let (addr, state) = spawn_denali(
+        "[[api.graphql]]\npaths = [\"/graphql\"]\nmax_depth = 3\naction = \"block\"\n\
+         [[ato.endpoint]]\npaths = [\"/badlogin\"]\nmax_users_per_ip = 3\nban_ip_secs = 600\n",
+    )
+    .await;
+    // A deep GraphQL query, gzip-compressed: measured after inflating, blocked.
+    let deep = gzip(br#"{"query":"{ a { b { c { d { e } } } } }"}"#);
+    let st = send_binary(
+        addr,
+        &gz_head("/graphql", "application/json", deep.len()),
+        &deep,
+    )
+    .await;
+    assert_eq!(st, 403, "compressed deep query");
+    let ok = gzip(br#"{"query":"{ a { b } }"}"#);
+    let st = send_binary(
+        addr,
+        &gz_head("/graphql", "application/json", ok.len()),
+        &ok,
+    )
+    .await;
+    assert_eq!(st, 200, "compressed shallow query");
+    // A body that claims gzip but is not: the limits cannot see it, so it is not let through.
+    let junk = b"not gzip at all, but the document could be anything";
+    let st = send_binary(
+        addr,
+        &gz_head("/graphql", "application/json", junk.len()),
+        junk,
+    )
+    .await;
+    assert_eq!(st, 403, "undecodable GraphQL body");
+    let evs = state.audit.recent(&denali::audit::EventFilter {
+        rule: Some("graphql-*".into()),
+        ..Default::default()
+    });
+    let ids: Vec<&str> = evs
+        .iter()
+        .flat_map(|e| e.findings.iter().map(|f| f.rule_id.as_str()))
+        .collect();
+    assert!(
+        ids.contains(&"graphql-depth") && ids.contains(&"graphql-unreadable"),
+        "{ids:?}"
+    );
+    // Compressed logins count towards credential stuffing.
+    for u in ["ann", "ben", "cat"] {
+        let b = gzip(format!("username={u}&password=x").as_bytes());
+        let st = send_binary(
+            addr,
+            &gz_head("/badlogin", "application/x-www-form-urlencoded", b.len()),
+            &b,
+        )
+        .await;
+        assert_eq!(st, 401, "forwarded, upstream says no");
+    }
+    let b = gzip(b"username=dan&password=x");
+    let st = send_binary(
+        addr,
+        &gz_head("/badlogin", "application/x-www-form-urlencoded", b.len()),
+        &b,
+    )
+    .await;
+    assert_eq!(st, 403, "the IP is banned after compressed stuffing");
+}
+
 #[tokio::test]
 async fn credential_stuffing_from_one_ip_is_banned() {
     let (addr, state) = spawn_denali(

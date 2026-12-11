@@ -166,7 +166,12 @@ impl Ato {
     }
 
     /// A login attempt on a configured endpoint, with the account name from the body.
-    pub fn login(&self, req: &ReqView, path: &str) -> Option<Login> {
+    pub fn login(
+        &self,
+        req: &ReqView,
+        body: &crate::core::DecodedBody,
+        path: &str,
+    ) -> Option<Login> {
         let (i, (e, _)) = self.cfg.iter().enumerate().find(|(_, (e, paths))| {
             (e.methods.is_empty()
                 || e.methods
@@ -178,7 +183,7 @@ impl Ato {
                         .iter()
                         .any(|h| crate::audit::host_stats::host_matches(h, req.host())))
         })?;
-        let user = account(req, &e.user_fields)?;
+        let user = account(req, body, &e.user_fields)?;
         Some(Login {
             endpoint: i,
             user_hash: self.hash(&user),
@@ -335,17 +340,17 @@ fn finding(id: &str, evidence: &str, message: String) -> Finding {
 }
 
 /// The account name from a JSON or form body (lowercased, trimmed, at most 128 characters).
-fn account(req: &ReqView, fields: &[String]) -> Option<String> {
+fn account(req: &ReqView, body: &crate::core::DecodedBody, fields: &[String]) -> Option<String> {
     let ct = req.content_type().to_ascii_lowercase();
     let v = if ct.contains("json") {
-        let j: serde_json::Value = serde_json::from_slice(req.body).ok()?;
+        let j = body.json()?;
         fields.iter().find_map(|f| match &j[f.as_str()] {
             serde_json::Value::String(s) => Some(s.clone()),
             serde_json::Value::Number(n) => Some(n.to_string()),
             _ => None,
         })?
     } else {
-        let body = std::str::from_utf8(req.body).ok()?;
+        let body = std::str::from_utf8(&body.bytes).ok()?;
         fields
             .iter()
             .find_map(|f| crate::bot::glob::query_param(body, f))?
@@ -357,6 +362,12 @@ fn account(req: &ReqView, fields: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Ato {
+        fn login_plain(&self, req: &ReqView, path: &str) -> Option<Login> {
+            self.login(req, &crate::core::DecodedBody::plain(req.body, false), path)
+        }
+    }
 
     fn req<'a>(
         m: &'a http::Method,
@@ -395,7 +406,7 @@ mod tests {
         let t = 1_800_000_000_000;
         let login = |user: &str| {
             let body = format!(r#"{{"email":"{user}","password":"x"}}"#);
-            a.login(&req(&m, &u, &h, body.as_bytes()), "/login")
+            a.login_plain(&req(&m, &u, &h, body.as_bytes()), "/login")
                 .unwrap()
         };
         // One account from 3 IPs: an attack on the account.
@@ -462,11 +473,11 @@ mod tests {
             "application/x-www-form-urlencoded".parse().unwrap(),
         );
         let r = req(&m, &u, &h, b"username=Bob%40x.uz&password=1");
-        assert_eq!(a.login(&r, "/auth/login").unwrap().user, "bob@x.uz");
-        assert!(a.login(&r, "/other").is_none());
+        assert_eq!(a.login_plain(&r, "/auth/login").unwrap().user, "bob@x.uz");
+        assert!(a.login_plain(&r, "/other").is_none());
         let g = http::Method::GET;
         assert!(
-            a.login(&req(&g, &u, &h, b"username=bob"), "/auth/login")
+            a.login_plain(&req(&g, &u, &h, b"username=bob"), "/auth/login")
                 .is_none(),
             "POST only"
         );
