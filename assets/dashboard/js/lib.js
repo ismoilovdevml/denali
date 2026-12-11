@@ -59,6 +59,8 @@ const ICONS = {
   reports: [['path', { d: 'M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z' }], ['path', { d: 'M14 3v6h6M8 13h8M8 17h5' }]],
   settings: [['rect', { x: 5, y: 11, width: 14, height: 10, rx: 2 }], ['path', { d: 'M8 11V8a4 4 0 0 1 8 0v3' }]],
   search: [['circle', { cx: 11, cy: 11, r: 7 }], ['path', { d: 'M20 20l-3.5-3.5' }]],
+  sun: [['circle', { cx: 12, cy: 12, r: 4 }], ['path', { d: 'M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4' }]],
+  moon: [['path', { d: 'M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z' }]],
   bolt: [['path', { d: 'M13 3L5 14h6l-1 7 8-11h-6z' }]],
   download: [['path', { d: 'M12 4v11M7 10l5 5 5-5M5 20h14' }]],
   check: [['path', { d: 'M5 12l5 5 9-10' }]],
@@ -157,6 +159,24 @@ try { regionNames = new Intl.DisplayNames(['en'], { type: 'region' }); } catch {
 export function countryName(cc) {
   if (!cc) return 'Unknown';
   try { return (regionNames && regionNames.of(cc)) || cc; } catch { return cc; }
+}
+
+/** Private, loopback, link-local and CGNAT addresses (your own services and users). */
+export const isInternalIp = (ip) => /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|::1$|f[cd][0-9a-f]{2}:|fe[89ab][0-9a-f]:)/i.test(ip || '');
+
+/** Flag of an ISO 3166 alpha-2 code as an emoji (regional indicators); empty for anything else. */
+export function flagEmoji(cc) {
+  if (!/^[A-Za-z]{2}$/.test(cc || '')) return '';
+  return String.fromCodePoint(...[...cc.toUpperCase()].map((c) => 0x1F1E6 + c.charCodeAt(0) - 65));
+}
+/** A small flag in front of a country name (decorative: the name or code is always next to it). */
+export function flag(cc) {
+  const e = flagEmoji(cc);
+  return h('span', { class: 'flag' + (e ? '' : ' none'), 'aria-hidden': 'true', text: e || '·' });
+}
+/** Flag + country name, for lists and tables. */
+export function countryLabel(cc, { code = false } = {}) {
+  return h('span', { class: 'country-label' }, flag(cc), h('span', { class: 'ell', text: countryName(cc) }), code ? h('span', { class: 'mono muted small', text: cc }) : null);
 }
 
 export const CATEGORY = {
@@ -403,11 +423,11 @@ export function rangeText(st, key) {
 }
 
 // ------------------------------------------------------------------ preferences kept in the browser
-function pref(key, ok, fallback) {
+export function pref(key, ok, fallback) {
   try { const v = localStorage.getItem(key); if (v != null && ok(v)) return v; } catch { /* storage off */ }
   return fallback;
 }
-function setPref(key, v) { try { if (v == null) localStorage.removeItem(key); else localStorage.setItem(key, v); } catch { /* storage off */ } }
+export function setPref(key, v) { try { if (v == null) localStorage.removeItem(key); else localStorage.setItem(key, v); } catch { /* storage off */ } }
 
 /** The time range shared by Overview, Analytics and Reports (null until one is picked). */
 export const sharedRange = () => pref('denali.range', (v) => !!RANGE_MS[v], null);

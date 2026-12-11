@@ -1,4 +1,5 @@
 // AI Bot Shield: traffic classes, default AI policy, detection layers and per-agent policy.
+import { agentBadge, agentInfo, purposeLabel } from '../agents.js';
 import { h, mount, icon, api, toast, confirmBox, fmtInt, fmtNum, fmtPct, switchEl, radioGroup, POLICY_LABEL } from '../lib.js';
 import { setUnderAttack } from '../investigate.js';
 
@@ -139,8 +140,8 @@ export function render(root, ctx) {
     const agentTable = agents.length ? h('div', { class: 'table-wrap' }, h('table', null,
       h('thead', null, h('tr', null, h('th', { text: 'Agent' }), h('th', { class: 'right', text: 'Requests since start' }), h('th', { text: 'Policy' }), h('th', null, h('span', { class: 'sr-only', text: 'Reset' })))),
       h('tbody', null, agents.map((a) => h('tr', null,
-        h('td', null, h('div', { class: 'row' }, h('span', { class: 'bot-ico' }, icon('bot', 15)), h('div', { class: 'col gap4' }, h('button', { class: 'linkbtn', type: 'button', title: `Requests from ${a.name} that were flagged (policy other than allow)`, text: a.name, onclick: () => ctx.explore({ rule: 'bot-ai-crawler', q: a.name }) }),
-          h('span', { class: 'small muted', text: a.explicit ? (a.console ? 'own policy (console)' : 'own policy (denali.toml)') : 'default policy' })))),
+        h('td', null, h('div', { class: 'row' }, agentBadge(a.name, 26), h('div', { class: 'col gap4' }, h('button', { class: 'linkbtn', type: 'button', title: `Requests from ${a.name} that were flagged (policy other than allow)`, text: a.name, onclick: () => ctx.explore({ rule: 'bot-ai-crawler', q: a.name }) }),
+          h('span', { class: 'small muted', text: [agentInfo(a.name).operator, purposeLabel(agentInfo(a.name).purpose), a.explicit ? (a.console ? 'own policy (console)' : 'own policy (denali.toml)') : 'default policy'].filter(Boolean).join(' · ') })))),
         h('td', { class: 'right num', text: fmtInt(a.requests) }),
         h('td', null, radioGroup(Object.entries(POLICY_LABEL).reverse(), a.policy, (v) => put({ agent: { name: a.name, action: v } }, `${a.name}: ${POLICY_LABEL[v]}`),
           { cls: 'seg-policy', label: `Policy for ${a.name}`, itemClass: (v) => v })),

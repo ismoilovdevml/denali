@@ -427,13 +427,23 @@ function buildShell() {
   const refreshSel = h('select', { class: 'refresh-sel', 'aria-label': 'Refresh live figures every', title: 'How often live figures refresh' },
     REFRESH_OPTIONS.map(([ms, l]) => h('option', { value: ms, text: ms ? `⟳ ${l}` : '⟳ Off', selected: ms === currentRefresh() })));
   refreshSel.addEventListener('change', () => { setRefresh(Number(refreshSel.value)); startPolling(); toast(Number(refreshSel.value) ? `Refreshing every ${REFRESH_OPTIONS.find(([m]) => String(m) === refreshSel.value)[1]}` : 'Live refresh paused'); });
+  // Sun / moon: one click between the dark and the light theme.
+  const themeBtn = h('button', { class: 'icon-btn theme-btn no-print', type: 'button' });
+  const paintThemeBtn = () => {
+    const dark = currentTheme() === 'dark';
+    mount(themeBtn, icon(dark ? 'sun' : 'moon', 17));
+    themeBtn.setAttribute('aria-label', dark ? 'Switch to the light theme' : 'Switch to the dark theme');
+    themeBtn.title = dark ? 'Light theme' : 'Dark theme';
+  };
+  themeBtn.addEventListener('click', () => { setTheme(currentTheme() === 'dark' ? 'light' : 'dark'); paintThemeBtn(); });
+  paintThemeBtn();
   const h1 = h('h1', { text: 'Overview' });
   const sub = h('p');
   const view = h('div');
   const main = h('main', { class: 'main', tabindex: '-1', id: 'main' },
     h('header', { class: 'page-head' },
       h('div', null, h('span', { class: 'crumb' }, `Denali · ${location.hostname}`, store.authRequired && store.session ? h('span', { class: 'role-chip', style: { 'margin-left': '8px' }, title: scopedHosts() ? `Your access is limited to ${scopedHosts().join(', ')}` : 'Your role decides which actions are available', text: store.session.role + (scopedHosts() ? ' · ' + scopedHosts().join(', ') : '') } ) : null), h1, sub),
-      h('div', { class: 'head-tools' }, picker.el, refreshSel, searchForm.el, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
+      h('div', { class: 'head-tools' }, picker.el, refreshSel, searchForm.el, themeBtn, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
     view);
   const skip = h('a', { href: '#main', class: 'sr-only', text: 'Skip to content', onclick: (e) => { e.preventDefault(); main.focus(); } });
   Object.assign(shell, { healthAlerts, nav, health, healthDot, healthTitle, healthLine, healthLine2, h1, sub, view, main, picker, search: searchForm });

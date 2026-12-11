@@ -47,6 +47,7 @@ fn ev(i: u64, action: Action) -> Event {
         country: None,
         asn: None,
         as_org: None,
+        loc: None,
         service: None,
         forensics: None,
     }
@@ -776,6 +777,44 @@ fn geo_stats_rollover_folds_into_the_timeline() {
     g2.restore(&snap, t0 + 2 * geo_stats::BUCKET_MS + 10);
     assert_eq!(g2.buckets_json(t0 + 2 * geo_stats::BUCKET_MS + 10), b);
     assert_eq!(g2.countries_json(5), g.countries_json(5));
+}
+
+#[test]
+fn located_events_become_map_points() {
+    let g = geo_stats::GeoStats::default();
+    for (i, (lat, lon, city)) in [
+        (41.31f32, 69.28f32, "Tashkent"),
+        (41.32, 69.27, "Tashkent"),
+        (52.52, 13.40, "Berlin"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut e = ev(i as u64, Action::Block);
+        e.country = Some(if city == "Berlin" { "DE" } else { "UZ" }.into());
+        e.loc = Some(crate::core::GeoLoc {
+            lat,
+            lon,
+            city: Some(city.into()),
+        });
+        g.observe(&e);
+    }
+    // An event without a location only counts in its country.
+    let mut e = ev(9, Action::Block);
+    e.country = Some("FR".into());
+    g.observe(&e);
+    let p = g.points_json(10);
+    let p = p.as_array().unwrap();
+    assert_eq!(p.len(), 2, "{p:?}");
+    assert_eq!(p[0]["cc"], "UZ");
+    assert_eq!(p[0]["city"], "Tashkent");
+    assert_eq!(p[0]["hits"], 2);
+    let (lat, lon) = (p[0]["lat"].as_f64().unwrap(), p[0]["lon"].as_f64().unwrap());
+    assert!(
+        (lat - 41.31).abs() < 0.25 && (lon - 69.28).abs() < 0.25,
+        "{lat},{lon}"
+    );
+    assert_eq!(p[1]["city"], "Berlin");
 }
 
 const JWT: &str =

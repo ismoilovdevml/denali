@@ -449,6 +449,7 @@ mod tests {
             country: None,
             asn: None,
             as_org: None,
+            loc: None,
             service: None,
             forensics: None,
         };

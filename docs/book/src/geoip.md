@@ -13,6 +13,19 @@ asn_db = "/var/lib/denali/geoip/dbip-asn-lite.mmdb"
 Any MaxMind DB format (`.mmdb`) country or ASN database works: the free DB-IP Lite files (CC BY 4.0,
 attribution required), MaxMind GeoLite2 (free account and licence key), or commercial editions.
 
+### Exact points on the map: a City database
+
+With a country database the threat map shades countries and places live requests on the country's
+centre. Set `country_db` to a **City** database instead (`dbip-city-lite-YYYY-MM.mmdb`, about 130 MB,
+or `GeoLite2-City.mmdb`) and every event also carries an approximate location (`loc`: latitude,
+longitude, city). The map then shows each source where it is, as a point sized by its requests,
+and live requests pulse there. A City database is a superset of a country one: rules, the country
+shading and the reports keep working. Locations are city-level at best; the free databases are
+often tens of kilometres off, so treat a point as "this region", not an address.
+
+Located sources are aggregated in cells of a quarter of a degree (about 28 km), at most 5,000 cells;
+`GET /api/geo` returns them as `points` (busiest first).
+
 ## Getting and refreshing the databases
 
 - The installer downloads DB-IP Lite into `/var/lib/denali/geoip/`, adds `[geoip]` to a new config

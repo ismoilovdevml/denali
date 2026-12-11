@@ -60,6 +60,12 @@ const MAX_IPS_PER_COUNTRY: usize = 1000;
 const IP_SLOTS: usize = 2048;
 const MAX_ASNS_PER_COUNTRY: usize = 64;
 const MAX_ASN_NAMES: usize = 10_000;
+/// Located sources kept for the map (cells of [`POINT_GRID`] degrees). New cells beyond this are
+/// counted in their country only.
+const MAX_POINTS: usize = 5_000;
+/// Cells per degree: 4 = a quarter of a degree (about 28 km north to south), finer than what the
+/// free City databases resolve.
+const POINT_GRID: f32 = 4.0;
 pub const BUCKET_MS: u64 = 30 * 60 * 1000;
 pub const BUCKETS: usize = 48;
 const NO_EPOCH: u64 = u64::MAX;
@@ -71,6 +77,23 @@ pub fn stripe_index() -> usize {
         static IDX: usize = NEXT.fetch_add(1, Relaxed) % STRIPES;
     }
     IDX.with(|i| *i)
+}
+
+/// Grid cell of a position (see [`POINT_GRID`]).
+fn point_key(lat: f32, lon: f32) -> u32 {
+    let la = ((lat.clamp(-90.0, 90.0) + 90.0) * POINT_GRID).floor() as u32;
+    let lo = ((lon.clamp(-180.0, 180.0) + 180.0) * POINT_GRID).floor() as u32;
+    (la << 16) | lo
+}
+
+/// Centre of a grid cell, as (lat, lon).
+fn point_centre(key: u32) -> (f32, f32) {
+    let la = (key >> 16) as f32;
+    let lo = (key & 0xffff) as f32;
+    (
+        (la + 0.5) / POINT_GRID - 90.0,
+        (lo + 0.5) / POINT_GRID - 180.0,
+    )
 }
 
 /// Table slot of an ISO 3166 alpha-2 code (`DE`, `de`); None for anything else.
@@ -354,8 +377,19 @@ impl CountryAgg {
     }
 }
 
+/// Hostile requests from one map cell.
+struct Point {
+    cc: [u8; 2],
+    city: OnceLock<String>,
+    hits: AtomicU64,
+    groups: [AtomicU64; 5],
+    last_ms: AtomicU64,
+}
+
 pub struct GeoStats {
     countries: Box<[OnceLock<Box<CountryAgg>>]>,
+    /// Located sources (City databases only), keyed by grid cell.
+    points: DashMap<u32, Point>,
     category_names: [OnceLock<&'static str>; MAX_CATEGORIES],
     asn_names: DashMap<u32, String>,
     /// Events whose country code was not two letters.
@@ -366,6 +400,7 @@ impl Default for GeoStats {
     fn default() -> Self {
         Self {
             countries: (0..CC_SLOTS).map(|_| OnceLock::new()).collect(),
+            points: DashMap::new(),
             category_names: std::array::from_fn(|_| OnceLock::new()),
             asn_names: DashMap::new(),
             dropped: AtomicU64::new(0),
@@ -414,6 +449,76 @@ impl GeoStats {
             self.remember_asn(asn, ev.as_org.as_deref());
         }
         a.timeline_observe(st, ev.ts_ms / BUCKET_MS, group);
+        if let Some(loc) = &ev.loc {
+            self.observe_point(ci, loc, group, ev.ts_ms);
+        }
+    }
+
+    /// Count a located event in its grid cell: a plain read-lock lookup for a known cell, an
+    /// insert (while under [`MAX_POINTS`]) for a new one.
+    fn observe_point(&self, ci: usize, loc: &crate::core::GeoLoc, group: usize, ts_ms: u64) {
+        let key = point_key(loc.lat, loc.lon);
+        let bump = |p: &Point| {
+            p.hits.fetch_add(1, Relaxed);
+            p.groups[group].fetch_add(1, Relaxed);
+            p.last_ms.fetch_max(ts_ms, Relaxed);
+            if let Some(c) = &loc.city {
+                let _ = p.city.get_or_init(|| c.clone());
+            }
+        };
+        if let Some(p) = self.points.get(&key) {
+            bump(&p);
+            return;
+        }
+        if self.points.len() >= MAX_POINTS {
+            return;
+        }
+        let cc = cc_name(ci).into_bytes();
+        let p = self.points.entry(key).or_insert_with(|| Point {
+            cc: [cc[0], cc[1]],
+            city: OnceLock::new(),
+            hits: AtomicU64::new(0),
+            groups: Default::default(),
+            last_ms: AtomicU64::new(0),
+        });
+        bump(&p);
+    }
+
+    /// Located sources, busiest first: `[{lat, lon, cc, city, hits, groups, last_ms}]`. The
+    /// position is the centre of the grid cell.
+    pub fn points_json(&self, limit: usize) -> Value {
+        let mut v: Vec<(u64, Value)> = self
+            .points
+            .iter()
+            .map(|e| {
+                let (lat, lon) = point_centre(*e.key());
+                let p = e.value();
+                let hits = p.hits.load(Relaxed);
+                let groups: serde_json::Map<String, Value> = GROUPS
+                    .iter()
+                    .zip(&p.groups)
+                    .map(|(k, n)| (k.to_string(), json!(n.load(Relaxed))))
+                    .collect();
+                (
+                    hits,
+                    json!({
+                        "lat": (lat * 100.0).round() / 100.0,
+                        "lon": (lon * 100.0).round() / 100.0,
+                        "cc": String::from_utf8_lossy(&p.cc),
+                        "city": p.city.get(),
+                        "hits": hits,
+                        "groups": groups,
+                        "last_ms": p.last_ms.load(Relaxed),
+                    }),
+                )
+            })
+            .collect();
+        v.sort_by_key(|x| std::cmp::Reverse(x.0));
+        Value::Array(v.into_iter().take(limit).map(|x| x.1).collect())
+    }
+
+    pub fn point_count(&self) -> usize {
+        self.points.len()
     }
 
     fn remember_asn(&self, asn: u32, org: Option<&str>) {

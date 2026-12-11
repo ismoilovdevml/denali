@@ -825,6 +825,8 @@ impl Auditor {
             "asn_count": self.stats.asns.len(),
             "ip_count": self.stats.ips.len(),
             "timeline": self.stats.geo.buckets_json(now),
+            "points": self.stats.geo.points_json(2000),
+            "point_count": self.stats.geo.point_count(),
             "internal": self.stats.networks.as_ref().map(|n| n.json(limit)),
         })
     }

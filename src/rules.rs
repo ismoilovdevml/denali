@@ -460,12 +460,14 @@ mod tests {
             country: Some("XX".into()),
             asn: Some(64500),
             as_org: None,
+            loc: None,
             intel: vec![],
         };
         let wrong_asn = GeoInfo {
             country: Some("XX".into()),
             asn: Some(1),
             as_org: None,
+            loc: None,
             intel: vec![],
         };
         assert_eq!(

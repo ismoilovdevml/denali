@@ -43,6 +43,7 @@ fn event(i: u64, action: Action) -> Event {
         country: Some("DE".into()),
         asn: None,
         as_org: None,
+        loc: None,
         service: None,
         forensics: None,
     }

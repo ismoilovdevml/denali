@@ -1,13 +1,14 @@
 // Threat map: hostile traffic by country / network, 24 h replay, block-country and challenge-ASN rules.
-import { h, s, mount, icon, api, toast, confirmBox, fmtInt, fmtNum, fmtPct, fmtHm, countryName, radioGroup, GROUPS, CATEGORY, groupOf } from '../lib.js';
+import { h, mount, icon, api, toast, confirmBox, fmtInt, fmtNum, fmtPct, fmtHm, fmtAgo, countryName, radioGroup, GROUPS, CATEGORY, groupOf, flag, isInternalIp, topFinding, eventBadge, catLabel, midTrunc } from '../lib.js';
+import { worldMap } from '../map.js';
 
 /** Detection categories of an attack-mix group (comma list for the explorer's category filter). */
 const catsOf = (g) => Object.keys(CATEGORY).filter((c) => groupOf(c) === g).join(',');
-import { centroid, proj, arcPath } from '../geo.js';
 import { netName, netIpFilter } from '../scopes.js';
 
-const GROUP_COLOR = { exploit: 'var(--c-exploit)', ai: 'var(--c-ai)', automation: 'var(--c-auto)', scanner: 'var(--c-scanner)', other: 'var(--c-other)' };
-
+/** Attack group of an event (its strongest finding). */
+const evGroup = (ev) => { const f = topFinding(ev); return f ? groupOf(f.category) : 'other'; };
+const isInternal = isInternalIp;
 export function render(root, ctx, params) {
   ctx.setHeader('Global threat map', 'Where hostile requests come from: by country and network with GeoIP, by internal network (RFC 1918, CGNAT, ULA, named networks) without.');
   let geo = null, sys = null;
@@ -15,7 +16,6 @@ export function render(root, ctx, params) {
   let selected = params.cc || null;
   let pos = 48; // 48 = whole 24 h, 0..47 = one 30-minute bucket
   let playing = null;
-  let zoom = 1;
   let selNet = null; // key of the selected internal network (instead of a country)
 
   const stats = h('div', { class: 'dark-stats glass-dark' });
@@ -26,13 +26,70 @@ export function render(root, ctx, params) {
   const detail = h('div', { class: 'col gap12' });
   const listSub = h('p', { class: 'card-sub' });
   const listTitle = h('h2', { text: 'Source countries' });
+  const mapNote = h('div');
+  // Live hostile requests: a pulse on the map and a row in the feed.
+  const liveBox = h('div', { class: 'live-feed', 'aria-live': 'off' });
+  const liveState = h('span', { class: 'live' }, h('span', { class: 'dot' }), 'Connecting');
+  let livePaused = false, hideInternal = true, liveRate = [];
+  const pauseBtn = h('button', { class: 'btn sm', type: 'button', text: 'Pause', onclick: () => { livePaused = !livePaused; pauseBtn.textContent = livePaused ? 'Resume' : 'Pause'; liveState.classList.toggle('paused', livePaused); } });
+  const internalSw = h('label', { class: 'row small', title: 'Private, CGNAT and loopback clients (your own services) have no place on the map' },
+    h('input', { type: 'checkbox', checked: true, onchange: (e) => { hideInternal = e.target.checked; drawLive(); } }), 'Hide internal');
+  const live = [];
+  const rateEl = h('span', { class: 'small muted' });
+  const wmap = worldMap({
+    onCountry: (cc) => select(cc),
+    onPoint: (p) => select(p.cc),
+    countryTip: (cc, d) => countryTip(cc, d),
+    pointTip: (p) => [h('b', null, flag(p.cc), ' ', p.city || countryName(p.cc)), h('span', { text: `${countryName(p.cc)} · ${fmtInt(p.hits)} hostile requests` }), tipGroups(p.groups), h('span', { class: 'muted', text: `last ${fmtAgo(p.last_ms)} · click for the country` })],
+  });
   mount(root,
     stats,
-    h('div', { class: 'toolbar' }, chipBar, h('span', { class: 'small muted', text: 'Filters dim the countries without that kind of attack.' })),
+    h('div', { class: 'toolbar' }, chipBar, h('span', { class: 'small muted', text: 'The filter shades the map by that kind of attack only.' })),
     h('div', { class: 'grid g-2-1' },
-      h('section', { class: 'glass card card-in wide' }, mapBox, replay),
-      h('section', { class: 'glass card card-in' }, h('div', null, listTitle, listSub), list)),
-    h('section', { class: 'glass card card-in' }, detail));
+      h('section', { class: 'glass card card-in wide' }, mapBox, mapNote, replay),
+      h('section', { class: 'glass card card-in live-card' },
+        h('div', { class: 'row between wrap' }, h('div', null, h('h2', { text: 'Live hostile requests' }), rateEl), h('div', { class: 'row' }, liveState, pauseBtn)),
+        internalSw, liveBox)),
+    h('div', { class: 'grid g-2-1' },
+      h('section', { class: 'glass card card-in wide' }, detail),
+      h('section', { class: 'glass card card-in' }, h('div', null, listTitle, listSub), list)));
+
+  function tipGroups(g) {
+    if (!g) return null;
+    const rows = GROUPS.filter(([k]) => (Array.isArray(g) ? g[gIdx(k)] : g[k]) > 0);
+    return rows.map(([k, l]) => h('span', { class: 'wm-tip-row' }, h('span', null, h('i', { class: 'g-' + k }), l), h('b', { class: 'num', text: fmtInt(Array.isArray(g) ? g[gIdx(k)] : g[k]) })));
+  }
+  function countryTip(cc, d) {
+    const c = geo && (geo.countries || []).find((x) => x.cc === cc);
+    return [h('b', null, flag(cc), ' ', countryName(cc)),
+      h('span', { text: d && d.value ? `${fmtInt(d.value)} hostile requests${pos >= 48 ? ' (24 h)' : ' in this slot'}` : 'No hostile requests' }),
+      d ? tipGroups(d.groups) : null,
+      c && c.top_asns[0] ? h('span', { class: 'muted', text: `Top network: AS${c.top_asns[0].asn}${c.top_asns[0].org ? ' ' + c.top_asns[0].org : ''}` }) : null,
+      d && d.value ? h('span', { class: 'muted', text: 'Click for details' }) : null];
+  }
+
+  function drawLive() {
+    const rows = live.filter((e) => !(hideInternal && isInternal(e.client_ip))).slice(0, 40);
+    const now = Date.now();
+    liveRate = liveRate.filter((t) => now - t < 60000);
+    rateEl.textContent = `${fmtInt(liveRate.length)} in the last minute`;
+    mount(liveBox, rows.length ? rows.map((e, i) => {
+      const f = topFinding(e);
+      return h('button', { class: 'lf-row' + (i === 0 && now - (e._seen || 0) < 1500 ? ' new' : ''), type: 'button', onclick: () => ctx.openEvent(e), 'aria-label': `${f ? catLabel(f.category) : 'Request'} from ${e.client_ip}, details` },
+        flag(e.country),
+        h('span', { class: 'lf-main' }, h('span', { class: 'mono ell', text: e.client_ip + (e.loc && e.loc.city ? ' · ' + e.loc.city : '') }), midTrunc(`${e.host}${e.path}`, { tail: 14, cls: 'd mono' })),
+        h('span', { class: 'lf-side' }, eventBadge(e), h('span', { class: 'small muted', text: f ? catLabel(f.category) : fmtAgo(e.ts_ms) })));
+    }) : h('p', { class: 'empty', text: hideInternal && live.length ? 'Only internal clients so far (hidden).' : 'Waiting for blocked, challenged or logged requests.' }));
+  }
+  const closeLive = ctx.liveEvents({ action: '!allow', ...ctx.hostParams() }, (ev) => {
+    if (livePaused) return;
+    ev._seen = Date.now();
+    liveRate.push(ev._seen);
+    live.unshift(ev); live.length = Math.min(live.length, 200);
+    if (!isInternal(ev.client_ip) && (filter === 'all' || evGroup(ev) === filter)) wmap.pulse(ev.loc || { cc: ev.country }, evGroup(ev));
+    drawLive();
+  }, (state) => { liveState.lastChild.textContent = state === 'live' ? 'Live' : state === 'connecting' ? 'Connecting' : 'Offline'; });
+  drawLive();
 
   // ---------------------------------------------------------------- data shaping
   /** {cc: [groups...]} for the current replay position. */
@@ -49,7 +106,6 @@ export function render(root, ctx, params) {
   }
   const gIdx = (g) => GROUPS.findIndex((x) => x[0] === g);
   const totalOf = (arr) => (filter === 'all' ? arr.reduce((a, b) => a + b, 0) : arr[gIdx(filter)]);
-  const dominant = (arr) => GROUPS[arr.indexOf(Math.max(...arr))][0];
 
   // ---------------------------------------------------------------- internal networks
   const internalNets = () => ((geo && geo.internal && geo.internal.networks) || []).filter((n) => n.requests > 0);
@@ -141,37 +197,17 @@ export function render(root, ctx, params) {
     const now = countriesNow();
     const rows = Object.entries(now).map(([cc, g]) => ({ cc, g, n: totalOf(g), all: g.reduce((a, b) => a + b, 0) }))
       .filter((r) => r.all > 0).sort((a, b) => b.all - a.all);
-    const max = Math.max(1, ...rows.map((r) => r.all));
-    const edge = sys.edge;
-    const target = edge ? proj(edge.lon, edge.lat) : null;
-    const svg = s('svg', { viewBox: '0 0 1000 400', role: 'img', 'aria-label': `Attack sources by country${rows.length ? ': ' + rows.slice(0, 8).map((r) => countryName(r.cc)).join(', ') : ''}` });
-    for (const r of rows.slice(0, 40)) {
-      const p = centroid(r.cc);
-      if (!p) continue;
-      const col = GROUP_COLOR[dominant(r.g)];
-      const dim = r.n === 0 ? ' dim' : '';
-      if (target) svg.appendChild(s('path', { class: 'arc flow' + dim, d: arcPath(p, target), 'stroke-width': (1 + (r.all / max) * 3).toFixed(1), style: { stroke: col } }));
-      const c = s('circle', { class: 'bubble' + dim + (r.cc === selected ? ' sel' : ''), cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: (4 + Math.sqrt(r.all / max) * 14).toFixed(1), style: { fill: col, 'fill-opacity': 0.75 } },
-        s('title', null, `${countryName(r.cc)}: ${fmtInt(r.all)} hostile requests`));
-      c.addEventListener('click', () => select(r.cc));
-      svg.appendChild(c);
-    }
-    if (target) {
-      svg.appendChild(s('circle', { class: 'ping edge-ping', cx: target.x, cy: target.y, r: 7 }));
-      svg.appendChild(s('circle', { class: 'edge', cx: target.x, cy: target.y, r: 7 }, s('title', null, edge.name)));
-      svg.appendChild(s('text', { class: 'map-label', x: target.x + 12, y: target.y + 4 }, edge.name));
-    }
-    const inner = h('div', { style: { position: 'absolute', inset: '0', transition: 'transform .3s' } }, h('img', { src: '/assets/img/worldmap.svg', alt: '' }), svg);
-    const sp = selected && centroid(selected);
-    inner.style.transformOrigin = sp ? `${sp.x / 10}% ${sp.y / 4}%` : '50% 50%';
-    inner.style.transform = `scale(${zoom})`;
-    const zIn = h('button', { type: 'button', 'aria-label': 'Zoom in', text: '+', onclick: () => { zoom = Math.min(4, zoom * 1.5); draw(); } });
-    const zOut = h('button', { type: 'button', 'aria-label': 'Zoom out', text: '−', onclick: () => { zoom = Math.max(1, zoom / 1.5); draw(); } });
-    mount(mapBox, h('div', { class: 'map' }, inner,
-      h('div', { class: 'zoom' }, zIn, zOut),
-      h('div', { class: 'map-legend' }, GROUPS.map(([g, l]) => h('span', null, h('i', { class: 'g-' + g }), l)), target ? h('span', null, h('i', { class: 'c-deep' }), 'Your edge') : null)),
-    !target ? h('p', { class: 'small muted', text: 'Set [admin] edge_lat, edge_lon and edge_name in denali.toml to draw arcs to your edge.' }) : null,
-    !rows.length ? h('p', { class: 'empty', text: pos >= 48 ? 'No hostile traffic with a known country in the last 24 hours.' : 'Nothing in this 30-minute slot.' }) : null);
+    wmap.setEdge(sys.edge || null);
+    const countries = {};
+    for (const r of rows) if (r.n > 0) countries[r.cc] = { value: r.n, groups: r.g };
+    const domOf = (g) => { const e = Object.entries(g || {}).sort((a, b) => b[1] - a[1]); return e.length && e[0][1] > 0 ? e[0][0] : 'other'; };
+    const points = pos >= 48 ? (geo.points || []).map((p) => ({ ...p, hits: filter === 'all' ? p.hits : (p.groups[filter] || 0), group: filter === 'all' ? domOf(p.groups) : filter })).filter((p) => p.hits > 0) : [];
+    wmap.setData({ countries, points, selected });
+    if (wmap.el.parentNode !== mapBox) mount(mapBox, wmap.el);
+    mount(mapNote,
+      !sys.edge ? h('p', { class: 'small muted', text: 'Set [admin] edge_lat, edge_lon and edge_name in denali.toml: live requests then draw an arc to your edge.' }) : null,
+      sys.geoip && !geo.point_count ? h('p', { class: 'small muted', text: 'Countries are shaded; exact points need a City database: set [geoip] country_db to dbip-city-lite.mmdb (free) or GeoLite2-City.mmdb.' }) : null,
+      !rows.length ? h('p', { class: 'empty', text: pos >= 48 ? 'No hostile traffic with a known country in the last 24 hours.' : 'Nothing in this 30-minute slot.' }) : null);
 
     // replay
     const buckets = geo.timeline.buckets;
@@ -191,16 +227,16 @@ export function render(root, ctx, params) {
     listSub.textContent = pos >= 48 ? 'Hostile requests, last 24 h' : 'Hostile requests, ' + posLabel();
     const listMax = Math.max(1, ...rows.map((r) => r.n));
     const nmax = Math.max(1, ...nets.map(netCount));
-    mount(list, rows.length ? rows.slice(0, 14).map((r) => {
+    mount(list, rows.length ? rows.slice(0, 12).map((r) => {
       const b = h('button', { class: 'country-btn', type: 'button', 'aria-pressed': String(r.cc === selected) },
-        h('span', { class: 'mono cc', text: r.cc }),
+        flag(r.cc),
         h('span', { class: 'col gap4' }, h('span', { class: 'ell', text: countryName(r.cc) }), h('span', { class: 'track thin' }, h('span', { class: 'fill', style: { display: 'block', width: (r.n / listMax * 100).toFixed(1) + '%' } }))),
         h('span', { class: 'mono small', text: fmtNum(r.n) }));
       b.addEventListener('click', () => select(r.cc));
       return b;
     }) : h('p', { class: 'empty', text: 'No countries yet.' }),
     // Private clients have no geo position: listed under the countries, since start.
-    nets.length ? [h('h3', { class: 'small muted', style: { margin: '12px 0 4px' }, text: 'Internal networks · no location · since start' }), nets.slice(0, 8).map((n) => netButton(n, nmax))] : null);
+    nets.length ? [h('h3', { class: 'small muted', style: { margin: '12px 0 4px' }, text: 'Internal networks · no location · since start' }), nets.slice(0, 5).map((n) => netButton(n, nmax))] : null);
     const net = selNet && nets.find((n) => n.key === selNet);
     if (net) { drawNetDetail(net); return; }
     if (!selected && rows.length) { selected = rows[0].cc; drawDetail(); } else if (!selected && nets.length) { selNet = nets[0].key; drawNetDetail(nets[0]); } else drawDetail();
@@ -235,7 +271,7 @@ export function render(root, ctx, params) {
     const topAsn = c.top_asns[0];
     mount(detail,
       h('div', { class: 'row wrap between' },
-        h('div', null, h('span', { class: 'small muted', text: 'Selected country · since start' }), h('h2', { class: 'row' }, h('span', { class: 'mono cc', text: selected }), name)),
+        h('div', null, h('span', { class: 'small muted', text: 'Selected country · since start' }), h('h2', { class: 'row' }, flag(selected), name, h('span', { class: 'mono muted small', text: selected }))),
         h('div', { class: 'row wrap' }, blockCountry,
           topAsn ? h('button', { class: 'btn', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => challengeAsn(topAsn) }, `Challenge AS${topAsn.asn}`) : null,
           h('button', { class: 'btn', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => ctx.navigate('rules', { country: selected }) }, 'Create rule…'),
@@ -284,5 +320,5 @@ export function render(root, ctx, params) {
   };
   load();
   const timer = setInterval(() => { if (!playing && !document.hidden) load(); }, 15000);
-  return () => { clearInterval(timer); stop(); };
+  return () => { clearInterval(timer); stop(); closeLive(); wmap.destroy(); };
 }

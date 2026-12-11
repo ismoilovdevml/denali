@@ -692,6 +692,7 @@ impl Proxy {
             country: geo.country.clone(),
             asn: geo.asn,
             as_org: geo.as_org.clone(),
+            loc: geo.loc.clone(),
             service: v.service.as_ref().map(|s| s.name.to_string()),
             forensics: None,
         };
@@ -957,6 +958,7 @@ impl Proxy {
             country: geo.country.clone(),
             asn: geo.asn,
             as_org: geo.as_org.clone(),
+            loc: geo.loc.clone(),
             service: None,
             forensics: None,
         };

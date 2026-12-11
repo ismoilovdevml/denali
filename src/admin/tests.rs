@@ -99,6 +99,7 @@ fn sample_event(action: Action) -> Event {
         country: None,
         asn: None,
         as_org: None,
+        loc: None,
         service: None,
         forensics: None,
     }
@@ -662,7 +663,7 @@ async fn embedded_assets_are_served_with_types() {
     for (path, ct) in [
         ("/assets/css/app.css", "text/css"),
         ("/assets/js/views/overview.js", "text/javascript"),
-        ("/assets/img/worldmap.svg", "image/svg+xml"),
+        ("/assets/js/world.js", "text/javascript"),
         ("/assets/fonts/PlusJakartaSans-Variable.woff2", "font/woff2"),
         ("/favicon.svg", "image/svg+xml"),
     ] {

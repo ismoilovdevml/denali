@@ -1,8 +1,9 @@
 // Overview: KPIs, traffic, posture, live map, event stream and top lists. Every figure is real.
-import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage, RANGE_OPTIONS, rangeText, defaultRange, coveredSeries, sharedRange, setSharedRange, store, fmtTime } from '../lib.js';
+import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, flag, topFinding, groupOf, isInternalIp, eventBadge, midTrunc, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage, RANGE_OPTIONS, rangeText, defaultRange, coveredSeries, sharedRange, setSharedRange, store, fmtTime } from '../lib.js';
 import { areaChart, sparkline, ring, downsample } from '../charts.js';
 import { setUnderAttack } from '../investigate.js';
-import { centroid, proj, arcPath } from '../geo.js';
+import { worldMap } from '../map.js';
+import { agentBadge, agentInfo, purposeLabel } from '../agents.js';
 import { topHostsCard, internalNetList, netIpFilter } from '../scopes.js';
 
 const RANGES = { '1h': { label: 'Last hour', key: '10s', points: 360 }, '24h': { label: 'Last 24 hours', key: '1m', points: 1440 }, '7d': { label: 'Last 7 days', key: '1h', points: 168 }, '30d': { label: 'Last 30 days', key: '1d', points: 30 } };
@@ -101,12 +102,16 @@ export function render(root, ctx) {
   parts.eps = h('span', { class: 'mono small muted' });
   let feedKind = '!allow';
   let paused = false;
+  // Internal clients (k8s nodes, pollers) are hidden from the stream and the map by default.
+  let hideInternal = localStorage.getItem('denali.hideInternal') !== '0';
+  const internalSw = h('label', { class: 'row small muted', title: 'Private, CGNAT and loopback clients: your own services and office users' },
+    h('input', { type: 'checkbox', checked: hideInternal, onchange: (e) => { hideInternal = e.target.checked; try { localStorage.setItem('denali.hideInternal', hideInternal ? '1' : '0'); } catch { /* storage off */ } openFeed(); } }), 'Hide internal clients');
   const pauseBtn = h('button', { class: 'btn xs', type: 'button', 'aria-pressed': 'false', text: 'Pause', title: 'Stop the stream from moving while you read it' });
   const liveTag = h('span', { class: 'live' }, h('span', { class: 'dot blink' }), 'LIVE');
   pauseBtn.addEventListener('click', () => { paused = !paused; pauseBtn.textContent = paused ? 'Resume' : 'Pause'; pauseBtn.setAttribute('aria-pressed', String(paused)); liveTag.classList.toggle('paused', paused); if (!paused) drawFeed(false); });
   const feedSeg = radioGroup([['!allow', 'All'], ['block', 'Blocked'], ['challenge', 'Challenged'], ['monitored', 'Would block']], feedKind, (v) => { feedKind = v; if (paused) pauseBtn.click(); openFeed(); }, { cls: 'seg', label: 'Event stream filter' });
   const feedCard = h('section', { class: 'glass card' },
-    h('div', { class: 'row between' }, h('h2', { class: 'row' }, 'Event stream', liveTag), h('div', { class: 'row' }, parts.eps, pauseBtn)), feedSeg, parts.feed,
+    h('div', { class: 'row between' }, h('h2', { class: 'row' }, 'Event stream', liveTag), h('div', { class: 'row' }, parts.eps, pauseBtn)), h('div', { class: 'row between wrap' }, feedSeg, internalSw), parts.feed,
     h('button', { class: 'linkbtn', type: 'button', text: 'Open in the events explorer →', onclick: () => ctx.explore({ action: feedKind }) }));
 
   // ---------------------------------------------------------------- bottom row
@@ -306,8 +311,8 @@ export function render(root, ctx) {
     mount(parts.bots, ai.map(([name, n]) => {
       const pol = policyOf(name);
       return h('button', { class: 'list-row row-h', type: 'button', title: `Requests from ${name}`, onclick: () => ctx.explore({ rule: 'bot-ai-crawler', q: name }) },
-        h('span', { class: 'bot-ico' }, icon('bot', 15)),
-        h('div', { class: 'col gap4 grow' }, h('b', { class: 'ell', text: name }), h('span', { class: 'small muted', text: `${fmtInt(n)} requests since start` })),
+        agentBadge(name, 24),
+        h('div', { class: 'col gap4 grow' }, h('b', { class: 'ell', text: name }), h('span', { class: 'small muted', text: [agentInfo(name).operator, purposeLabel(agentInfo(name).purpose), `${fmtInt(n)} requests`].filter(Boolean).join(' · ') })),
         pol ? badge(pol, POLICY_LABEL[pol]) : null);
     }));
   }
@@ -332,7 +337,7 @@ export function render(root, ctx) {
     const total = rows.reduce((a, r) => a + r.count, 0) || 1;
     const max = rows[0].count || 1;
     mount(parts.geo, rows.map((r) => h('button', { class: 'cc-row country-btn', type: 'button', title: 'Open the dossier', onclick: () => (parts.geoTab === 'countries' ? ctx.openDossier('country', r.key) : ctx.openDossier('asn', String(r.asn))) },
-      h('span', { class: 'cc mono', text: parts.geoTab === 'countries' ? r.key : 'AS' }),
+      parts.geoTab === 'countries' ? flag(r.key) : h('span', { class: 'cc mono', text: 'AS' }),
       h('div', { class: 'col gap4' }, h('span', { class: 'ell', text: parts.geoTab === 'countries' ? countryName(r.key) : `AS${r.asn}${r.org ? ' · ' + r.org : ''}` }),
         h('div', { class: 'track thin' }, h('div', { class: 'fill', style: { width: (r.count / max * 100).toFixed(1) + '%' } }))),
       h('span', { class: 'mono right ink2', text: fmtPct(r.count / total, 0) }))));
@@ -362,32 +367,27 @@ export function render(root, ctx) {
         : h('p', { class: 'empty-box', text: 'Add [geoip] to denali.toml (country_db, asn_db) to see where attacks come from. The DB-IP Lite databases are free.' }));
       return;
     }
-    const countries = (st.top.countries || []).slice(0, 12);
     const edge = sys.edge;
-    parts.mapSub.textContent = edge ? `Hostile sources hitting ${edge.name}` : 'Hostile sources by country · set [admin] edge_lat / edge_lon to draw arcs to your edge';
-    const max = Math.max(1, ...countries.map((c) => c.count));
-    const svg = s('svg', { viewBox: '0 0 1000 400', role: 'img', 'aria-label': `Attack sources: ${countries.map((c) => countryName(c.key)).join(', ') || 'none yet'}` });
-    const target = edge ? proj(edge.lon, edge.lat) : null;
-    countries.forEach((c, i) => {
-      const p = centroid(c.key);
-      if (!p) return;
-      const col = 'var(--acc)';
-      const w = 1 + (c.count / max) * 3;
-      if (target) svg.appendChild(s('path', { class: 'arc flow', d: arcPath(p, target), 'stroke-width': w.toFixed(1), style: { stroke: col } }));
-      svg.appendChild(s('circle', { class: 'ping', cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: 4, style: { fill: col, 'animation-delay': (i * 0.27).toFixed(2) + 's' } }));
-      const dot = s('circle', { class: 'map-dot', tabindex: 0, role: 'button', 'aria-label': `${countryName(c.key)}: ${fmtInt(c.count)} hostile requests, open the dossier`, cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: (3 + (c.count / max) * 4).toFixed(1), style: { fill: col } }, s('title', null, `${countryName(c.key)}: ${fmtInt(c.count)} · click for the dossier`));
-      dot.addEventListener('click', () => ctx.openDossier('country', c.key));
-      dot.addEventListener('keydown', (e) => { if (e.key === 'Enter') ctx.openDossier('country', c.key); });
-      svg.appendChild(dot);
-    });
-    if (target) {
-      svg.appendChild(s('circle', { class: 'ping edge-ping', cx: target.x.toFixed(1), cy: target.y.toFixed(1), r: 7 }));
-      svg.appendChild(s('circle', { class: 'edge', cx: target.x.toFixed(1), cy: target.y.toFixed(1), r: 7 }, s('title', null, edge.name)));
+    parts.mapSub.textContent = edge ? `Hostile sources hitting ${edge.name} · live requests pulse where they come from` : 'Hostile sources · live requests pulse where they come from';
+    if (!wmap) {
+      wmap = worldMap({ compact: true, onCountry: (cc) => ctx.openDossier('country', cc), onPoint: (p) => ctx.openDossier('country', p.cc) });
+      loadGeo();
     }
-    mount(parts.map, h('div', { class: 'map' }, h('img', { src: '/assets/img/worldmap.svg', alt: '' }), svg,
-      h('div', { class: 'map-legend' }, h('span', null, h('i', { class: 'c-acc' }), 'Hostile source (size = requests)'), target ? h('span', null, h('i', { class: 'c-deep' }), 'Your edge') : null),
-      !countries.length ? h('p', { class: 'empty-box', style: { position: 'absolute', top: '12px', left: '12px' }, text: 'No hostile traffic with a known country yet.' }) : null));
+    wmap.setEdge(edge || null);
+    if (wmap.el.parentNode !== parts.map) mount(parts.map, wmap.el);
   }
+  // Country shading and located points for the map (the geo summary is heavier than the stats).
+  let wmap = null, geoTimer = null;
+  function loadGeo() {
+    api('/api/geo').then((g) => {
+      if (!wmap) return;
+      const countries = {};
+      for (const c of g.countries || []) countries[c.cc] = { value: c.hits, groups: c.groups };
+      const dom = (gr) => { const e = Object.entries(gr || {}).sort((a, b) => b[1] - a[1]); return e.length ? e[0][0] : 'other'; };
+      wmap.setData({ countries, points: (g.points || []).map((p) => ({ ...p, group: dom(p.groups) })) });
+    }).catch(() => {});
+  }
+  geoTimer = setInterval(() => { if (wmap && !document.hidden) loadGeo(); }, 30000);
 
   // ---------------------------------------------------------------- event stream
   const feed = [];
@@ -400,7 +400,7 @@ export function render(root, ctx) {
       h('div', { class: 'col gap4 grow' },
         h('span', { class: 'row t-line' }, h('span', { class: 't ell', text: eventTitle(e) }), h('span', { class: 'age mono', text: fmtAgo(e.ts_ms) })),
         midTrunc(`${e.host}${e.path}`, { tail: 14, cls: 'd mono' }),
-        h('span', { class: 'd mono ell', text: `${e.client_ip}${e.country ? ' · ' + e.country : ''} · ${e.method}` }))))
+        h('span', { class: 'd mono ell row' }, flag(e.country), `${e.client_ip}${e.loc && e.loc.city ? ' · ' + e.loc.city : ''} · ${e.method}`))))
       : h('p', { class: 'empty', text: 'No blocked, challenged or logged requests yet. They appear here the moment they happen.' }));
   };
   const FEED_ROWS = 12;
@@ -410,8 +410,14 @@ export function render(root, ctx) {
     feed.length = 0;
     drawFeed(false);
     const kind = feedKind;
-    api('/api/events?' + qs({ action: kind, limit: FEED_ROWS, ...ctx.hostParams() })).then((r) => { if (kind !== feedKind) return; feed.splice(0, feed.length, ...r.events); drawFeed(false); }).catch(() => {});
-    closeFeed = ctx.liveEvents({ action: kind, ...ctx.hostParams() }, (ev) => { feed.unshift(ev); feed.length = Math.min(feed.length, FEED_ROWS); if (!paused) drawFeed(true); });
+    api('/api/events?' + qs({ action: kind, limit: FEED_ROWS * 8, ...ctx.hostParams() })).then((r) => { if (kind !== feedKind) return; feed.splice(0, feed.length, ...r.events.filter((e) => !(hideInternal && isInternalIp(e.client_ip))).slice(0, FEED_ROWS)); drawFeed(false); }).catch(() => {});
+    closeFeed = ctx.liveEvents({ action: kind, ...ctx.hostParams() }, (ev) => {
+      if (hideInternal && isInternalIp(ev.client_ip)) return;
+      if (wmap) {
+        const f = topFinding(ev);
+        wmap.pulse(ev.loc || { cc: ev.country }, f ? groupOf(f.category) : 'other');
+      }
+      feed.unshift(ev); feed.length = Math.min(feed.length, FEED_ROWS); if (!paused) drawFeed(true); });
   }
   openFeed();
   const ageTimer = setInterval(() => drawFeed(false), 15000);
@@ -425,5 +431,5 @@ export function render(root, ctx) {
     update(st);
     if (first) { first = false; setTimeout(() => root.classList.add('settled'), 2600); }
   });
-  return () => { off(); closeFeed(); clearInterval(ageTimer); clearInterval(botTimer); clearInterval(campTimer); disposeChart(); };
+  return () => { off(); closeFeed(); clearInterval(geoTimer); if (wmap) wmap.destroy(); clearInterval(ageTimer); clearInterval(botTimer); clearInterval(campTimer); disposeChart(); };
 }

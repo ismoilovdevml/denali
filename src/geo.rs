@@ -1,5 +1,7 @@
 //! Optional IP geolocation (country + ASN) from MaxMind-format databases.
-//! Works with the free DB-IP Lite files (CC BY 4.0) and with MaxMind GeoLite2.
+//! Works with the free DB-IP Lite files (CC BY 4.0) and with MaxMind GeoLite2. When `country_db` is
+//! a City database (`dbip-city-lite`, `GeoLite2-City`), events also carry an approximate location,
+//! which places the threat-map points where the clients are instead of on country centres.
 //!
 //! ```toml
 //! [geoip]
@@ -53,12 +55,14 @@ impl GeoConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct GeoInfo {
     /// ISO 3166-1 alpha-2, upper case.
     pub country: Option<String>,
     pub asn: Option<u32>,
     pub as_org: Option<String>,
+    /// Approximate location (City databases only).
+    pub loc: Option<crate::core::GeoLoc>,
     /// Threat feeds listing the IP (`[[intel.feed]]` names).
     pub intel: Vec<std::sync::Arc<str>>,
 }
@@ -67,6 +71,8 @@ pub struct GeoInfo {
 pub struct Geo {
     country: Option<Reader<Vec<u8>>>,
     asn: Option<Reader<Vec<u8>>>,
+    /// `country` is a City database: decode the location as well.
+    city: bool,
     pub source: String,
 }
 
@@ -111,9 +117,16 @@ impl Geo {
             .map(|r| r.metadata().database_type.clone())
             .collect::<Vec<_>>()
             .join(", ");
+        let city = country.as_ref().is_some_and(|r| {
+            r.metadata()
+                .database_type
+                .to_ascii_lowercase()
+                .contains("city")
+        });
         Ok(Self {
             country,
             asn,
+            city,
             source,
         })
     }
@@ -127,7 +140,29 @@ impl Geo {
         if !self.enabled() || !is_public(&ip) {
             return out;
         }
-        if let Some(r) = &self.country
+        if self.city
+            && let Some(r) = &self.country
+            && let Ok(res) = r.lookup(ip)
+            && let Ok(Some(c)) = res.decode::<geoip2::City>()
+        {
+            out.country = c
+                .country
+                .iso_code
+                .or(c.registered_country.iso_code)
+                .map(|s| s.to_ascii_uppercase());
+            if let (Some(lat), Some(lon)) = (c.location.latitude, c.location.longitude)
+                && lat.is_finite()
+                && lon.is_finite()
+                && (-90.0..=90.0).contains(&lat)
+                && (-180.0..=180.0).contains(&lon)
+            {
+                out.loc = Some(crate::core::GeoLoc {
+                    lat: lat as f32,
+                    lon: lon as f32,
+                    city: c.city.names.english.map(|n| n.chars().take(64).collect()),
+                });
+            }
+        } else if let Some(r) = &self.country
             && let Ok(res) = r.lookup(ip)
             && let Ok(Some(c)) = res.decode::<geoip2::Country>()
         {

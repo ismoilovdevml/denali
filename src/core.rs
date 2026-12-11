@@ -198,6 +198,16 @@ impl<'a> ReqView<'a> {
     }
 }
 
+/// Approximate position of a client address from a City database (city level at best: the
+/// database's own accuracy radius is often tens of kilometres).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeoLoc {
+    pub lat: f32,
+    pub lon: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+}
+
 /// One audit record per inspected request.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Event {
@@ -229,6 +239,9 @@ pub struct Event {
     pub asn: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_org: Option<String>,
+    /// Approximate client location, when `[geoip] country_db` is a City database.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loc: Option<GeoLoc>,
     /// Name of the `[[bot.service_clients]]` entry the request matched ("internal service" class).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,

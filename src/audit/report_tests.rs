@@ -34,6 +34,7 @@ fn ev(i: u64, action: Action, score: u32) -> Event {
         country: Some("DE".into()),
         asn: None,
         as_org: None,
+        loc: None,
         service: None,
         forensics: None,
     }
