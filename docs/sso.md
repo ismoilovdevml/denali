@@ -28,7 +28,7 @@ at creation (at most that user's role); see `docs/book/src/api.md`.
 
 | Method | Path | Role |
 |---|---|---|
-| GET | `/metrics`, `/api/stats`, `/api/events`, `/api/events/stream`, `/api/events/{id}`, `/api/bans`, `/api/geo`, `/api/system`, `/api/bot`, `/api/rules`, `/api/overrides`, `/api/mode`, `/api/audit`, `/api/sinks`, `/api/cluster` | viewer |
+| GET | `/metrics`, `/api/stats`, `/api/events`, `/api/events/facets`, `/api/events/stream`, `/api/events/{id}`, `/api/bans`, `/api/geo`, `/api/system`, `/api/bot`, `/api/rules`, `/api/overrides`, `/api/mode`, `/api/audit`, `/api/sinks`, `/api/cluster` | viewer |
 | POST / DELETE | `/api/bans`, `/api/bans/{ip}` | operator |
 | PUT | `/api/bot/policy` | operator |
 | POST / PUT / DELETE | `/api/rules`, `/api/rules/{id}` | operator |

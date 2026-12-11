@@ -124,30 +124,71 @@ revocation is never undone by a merge, even from a node that was partitioned whi
 
 ## Event filters
 
-`GET /api/events`, `/api/events/stream` and `/api/export` take the same query parameters; every
-condition that is set must match.
+`GET /api/events`, `/api/events/facets`, `/api/events/stream` and `/api/export` take the same query
+parameters; every condition that is set must match. List parameters take a comma-separated list
+(any value matches).
 
 | Parameter | Matches |
 |---|---|
 | `action` | `block`, `challenge`, `log`, `allow`, a comma list, `!allow` (everything not allowed) or `monitored` (would have been blocked in monitor mode) |
 | `host` | Host header, case-insensitive; the port is ignored unless given (`app.example.com:8443`); `*.example.com` matches every subdomain |
-| `id` | one event id: the `Reference:` on the block page and the `x-denali-event` response header |
-| `ip` | client IP; end with `*` for a prefix (`203.0.113.*`) |
+| `id` | event ids: the `Reference:` on the block page and the `x-denali-event` response header |
+| `ip` | client IPs and CIDRs (`10.0.3.0/24`); end with `*` for a prefix (`203.0.113.*`) |
 | `path` | case-insensitive substring of the path |
-| `rule` | rule id of any finding, case-insensitive; end with `*` for a prefix (`sqli-*`) |
-| `category` | finding category (`sqli`, `xss`, `bot`, ...) |
-| `country` | ISO country code (needs GeoIP) |
+| `rule` | rule ids of any finding, case-insensitive; end with `*` for a prefix (`sqli-*`) |
+| `category` | finding categories (`sqli`, `xss`, `bot`, ...) |
+| `country` | ISO country codes (needs GeoIP) |
+| `asn` | AS numbers, `14061` or `AS14061` (needs GeoIP with `asn_db`) |
+| `ja4` | JA4 fingerprints, case-insensitive; end with `*` for a prefix |
+| `status` | response status codes (`404`) or classes (`4xx`, `5xx`) |
+| `method` | HTTP methods, case-insensitive |
+| `ua` | case-insensitive substring of the user agent |
+| `min_score` | anomaly score at least this |
+| `min_waf_us`, `max_waf_us` | time spent inside the WAF, in microseconds, at least / at most this |
 | `q` | free text in the path, query, user agent, host, method, event id, client IP, JA4, rule ids, evidence and messages |
-| `since_ms` | events at or after this Unix time in milliseconds |
-| `limit` | at most this many events, newest first (default 100; `/api/events` only) |
+| `since_ms`, `until_ms` | events at or after / at or before this Unix time in milliseconds |
+| `not_<parameter>` | excludes events that match the condition, for every parameter above except the time window: `not_asn=14061`, `not_status=4xx`, `not_ip=10.0.0.0/8` |
 
 ```sh
 curl -H "Authorization: Bearer $DENALI_TOKEN" \
-  'https://denali.example.com:9090/api/events?host=app.example.com&rule=sqli-*&action=!allow'
+  'https://denali.example.com:9090/api/events?host=app.example.com&rule=sqli-*&action=!allow&not_country=NL'
 ```
 
-The console search box uses them: a host, an IP, a path, a rule id or an event id lands on the
-matching events under Reports & export.
+### Paging and the audit log
+
+`GET /api/events` returns the newest matching events first, with `total` (every match, not only the
+page), `count`, `offset` and `limit`.
+
+| Parameter | Effect |
+|---|---|
+| `limit` | events per page (default 100; up to the ring size for memory, 500 for the audit log) |
+| `offset` | matches to skip (up to 20,000) |
+| `source` | `memory` (default): the newest events kept in memory (`[audit] ring_size`). `audit`: the audit log on disk, rotated files included; each request reads the files, and at most two such searches run at once (HTTP 503 otherwise) |
+
+### Facets
+
+`GET /api/events/facets` summarises the matching events (same filter and `source`):
+
+| Parameter | Effect |
+|---|---|
+| `fields` | comma list of `action`, `ip`, `country`, `asn`, `ja4`, `host`, `path`, `rule`, `category`, `status`, `method`, `ua` (default: all) |
+| `top` | values per field (default 10, at most 100) |
+| `buckets` | histogram bars (default 60, at most 240) |
+
+The answer has `total`, `by_action` (block, challenge, log, allow, monitored), `first_ms`, `last_ms`,
+`max_score`, `avg_waf_us`, `max_waf_us`, `facets.<field>` (`values` with `value`, `count`, `last_ms`
+and, for networks, `label`; `distinct`; `other` counts values past 5,000 distinct ones) and
+`histogram` (`from_ms`, `to_ms`, `step_ms`, `series`, and per bar the count of each series). With
+`since_ms` and `until_ms` the histogram covers exactly that window; otherwise it spans the matching
+events.
+
+```sh
+curl -H "Authorization: Bearer $DENALI_TOKEN" \
+  'https://denali.example.com:9090/api/events/facets?ip=203.0.113.7&fields=host,path,rule&top=5'
+```
+
+The console's Events page, its dossiers (IP, network, country, JA4, host, path, rule) and its search
+box are built on these endpoints.
 
 ## Role matrix
 
@@ -156,7 +197,7 @@ in the table need `admin`.
 
 | Endpoint | viewer | operator | admin |
 |---|:-:|:-:|:-:|
-| `GET /api/stats`, `/api/hosts`, `/api/events`, `/api/events/stream`, `/api/events/{id}`, `/api/bans`, `/api/geo`, `/api/system`, `/api/bot`, `/api/rules`, `/api/cluster`, `/api/overrides`, `/api/mode`, `/metrics` | yes | yes | yes |
+| `GET /api/stats`, `/api/hosts`, `/api/events`, `/api/events/facets`, `/api/events/stream`, `/api/events/{id}`, `/api/bans`, `/api/geo`, `/api/system`, `/api/bot`, `/api/rules`, `/api/cluster`, `/api/overrides`, `/api/mode`, `/metrics` | yes | yes | yes |
 | `GET /api/audit`, `/api/sinks` | yes | yes | yes |
 | `GET/POST /api/tokens`, `DELETE /api/tokens/{id}` (own tokens; admins all) | yes | yes | yes |
 | `POST /api/bans`, `DELETE /api/bans/{ip}` | | yes | yes |

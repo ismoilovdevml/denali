@@ -5,7 +5,7 @@
 Put it in front of any HTTP app. It stops injection attacks, scanners, credential stuffing and unwanted AI crawlers,
 and shows every decision on a live dashboard. Each decision is also written to a tamper-evident audit log.
 
-![Denali console, Overview in the Denali Sunrise theme](docs/img/console-overview-sunrise.jpg)
+![Denali console, Overview](docs/img/console-overview.jpg)
 
 In a lab benchmark against SafeLine, Coraza + OWASP CRS and ModSecurity + OWASP CRS on the same hardware:
 
@@ -82,16 +82,18 @@ DENALI_AUDIT_KEY=$(sudo cat /etc/denali/audit.key) denali verify-audit /var/lib/
 
 ## The console
 
-Every number on it comes from Denali itself. There is no sample data. Changes you make in the console take effect at
-once and survive restarts: bans, per-crawler AI policy, block-country and challenge-network rules, and under-attack
-mode. Six themes are included.
+Every number on it comes from Denali itself. There is no sample data. Every figure leads to the requests behind
+it: click a chart point, drag a time range, or click a KPI, a heatmap cell, a status code, a latency bucket, a rule or a
+country, and the Events page opens with that filter. Changes you make in the console take effect at once and survive
+restarts: bans, per-crawler AI policy, block-country and challenge-network rules, and under-attack mode. Two themes
+(dark and light); Ctrl/Cmd+K opens a command palette.
 
 | | |
 |---|---|
-| ![Threat map](docs/img/console-threatmap-ocean.jpg) | ![AI Bot Shield](docs/img/console-bots-cyber.jpg) |
-| **Threat map:** where attacks come from, with one click to block a country or challenge a network | **AI Bot Shield:** what each AI agent may do, and what every defence caught |
-| ![Rules](docs/img/console-rules-hawaii.jpg) | ![Analytics](docs/img/console-analytics-cosmos.jpg) |
-| **Rules:** a rule builder with a dry run against recent traffic, and a request tester | **Analytics:** trends, a 7×24 heatmap, status codes, latency and targeted paths |
+| ![Events](docs/img/console-events.jpg) | ![IP dossier](docs/img/console-dossier.jpg) |
+| **Events:** a query bar (`ip:`, `-asn:`, `status:5xx`, `score>=5`), facets, a histogram to zoom, paging, live tail and bulk ban, over memory or the audit log on disk | **Dossiers:** an IP, network, country, JA4, host, path or rule with its activity, related values and newest events; every value pivots further |
+| ![Analytics](docs/img/console-analytics.jpg) | ![AI Bot Shield](docs/img/console-bots.jpg) |
+| **Analytics:** trends, a 7×24 heatmap, status codes, latency and targeted paths | **AI Bot Shield:** what each AI agent may do, and what every defence caught |
 
 ## What it does
 
