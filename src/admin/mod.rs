@@ -1117,6 +1117,12 @@ impl Drop for SseGuard {
     }
 }
 
+/// The event filter of a query string, for tests outside this module.
+#[cfg(test)]
+pub(crate) fn filter_for_tests(q: &str) -> EventFilter {
+    filter_from_query(q)
+}
+
 pub(super) fn filter_from_query(q: &str) -> EventFilter {
     let mut f = EventFilter::default();
     let mut not = EventFilter::default();

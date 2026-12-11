@@ -52,6 +52,7 @@ toml = "1.2.3"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 webpki-roots = "1.0.12"
+redb = "4.1.0"
 
 [dev-dependencies]
 # In-process fake LDAP server and test PKI for the auth tests.

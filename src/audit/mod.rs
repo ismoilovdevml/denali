@@ -11,6 +11,7 @@ pub mod explore;
 pub mod export;
 pub mod geo_stats;
 pub mod host_stats;
+pub mod index;
 pub mod net_stats;
 pub mod pdf;
 pub mod persist;
@@ -75,6 +76,8 @@ pub struct AuditConfig {
     /// SIEM streaming sinks (`[[audit.sink]]`).
     #[serde(rename = "sink")]
     pub sinks: Vec<sink::SinkConfig>,
+    /// Indexed event store for fast console searches (`[audit.index]`, off by default).
+    pub index: index::IndexConfig,
 }
 
 impl Default for AuditConfig {
@@ -98,6 +101,7 @@ impl Default for AuditConfig {
             stats_path: None,
             stats_snapshot_secs: 60,
             sinks: Vec::new(),
+            index: index::IndexConfig::default(),
         }
     }
 }
@@ -505,6 +509,10 @@ pub struct Auditor {
     sinks: Vec<sink::SinkHandle>,
     persist: Arc<persist::PersistState>,
     persist_ctl: Option<SyncSender<persist::Ctl>>,
+    /// The event index, when `[audit.index] enabled` and it opened.
+    index: Option<Arc<index::Index>>,
+    /// Why the index is not running although it is enabled.
+    index_error: Option<String>,
 }
 
 impl Auditor {
@@ -575,6 +583,19 @@ impl Auditor {
             persist.load(&stats);
             persist_ctl = Some(persist::spawn(persist.clone(), Arc::downgrade(&stats))?);
         }
+        let redactor = redact::Redactor::new(cfg.redact, &cfg.redact_params);
+        let (index, index_error) = if cfg.index.enabled {
+            match index::Index::open(&cfg.index, cfg.path.as_deref(), Some(redactor.clone())) {
+                Ok(i) => (Some(i), None),
+                Err(e) => {
+                    // The WAF runs on without it; the console says why.
+                    tracing::error!(error = %e, "event index disabled");
+                    (None, Some(e.to_string()))
+                }
+            }
+        } else {
+            (None, None)
+        };
         Ok(Self {
             log_allowed: cfg.log_allowed,
             path: cfg.path.clone(),
@@ -586,11 +607,13 @@ impl Auditor {
             queue,
             shared,
             admin_log: Mutex::new(VecDeque::with_capacity(200)),
-            redactor: redact::Redactor::new(cfg.redact, &cfg.redact_params),
+            redactor,
             redacted: AtomicU64::new(0),
             sinks,
             persist,
             persist_ctl,
+            index,
+            index_error,
         })
     }
 
@@ -607,6 +630,10 @@ impl Auditor {
         }
         for s in &self.sinks {
             s.offer_event(&ev, logged);
+        }
+        // The index holds what the audit log holds, so it can be rebuilt from it.
+        if logged && let Some(i) = &self.index {
+            i.offer(&ev);
         }
         self.ring.push(ev.clone());
         let _ = self.tx.send(ev);
@@ -850,7 +877,22 @@ impl Auditor {
             },
             "sinks": self.sinks_json(),
             "stats_persistence": self.persist.json(),
+            "index": self.index_json(),
         })
+    }
+
+    /// The event index, if enabled and open.
+    pub fn index(&self) -> Option<&Arc<index::Index>> {
+        self.index.as_ref()
+    }
+
+    /// Index status: `{enabled: false}`, the error that kept it closed, or its counters.
+    pub fn index_json(&self) -> serde_json::Value {
+        match (&self.index, &self.index_error) {
+            (Some(i), _) => i.status(),
+            (None, Some(e)) => serde_json::json!({ "enabled": true, "error": e }),
+            (None, None) => serde_json::json!({ "enabled": false }),
+        }
     }
 
     /// Aggregates for the dashboard (totals, per-action, per-category, top IPs/paths, latency, time series).
@@ -904,14 +946,23 @@ impl Auditor {
         let q = self.queue.clone();
         let sinks: Vec<sink::Flusher> = self.sinks.iter().map(|s| s.flusher()).collect();
         let ctl = self.persist_ctl.clone();
-        let _ =
-            tokio::task::spawn_blocking(move || flush_all(q.as_ref(), &sinks, ctl.as_ref())).await;
+        let index = self.index.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            flush_all(q.as_ref(), &sinks, ctl.as_ref());
+            if let Some(i) = index {
+                i.flush_blocking();
+            }
+        })
+        .await;
     }
 
     /// Blocking variant of [`flush`](Self::flush) for non-async callers and tests.
     pub fn flush_blocking(&self) {
         let sinks: Vec<sink::Flusher> = self.sinks.iter().map(|s| s.flusher()).collect();
         flush_all(self.queue.as_ref(), &sinks, self.persist_ctl.as_ref());
+        if let Some(i) = &self.index {
+            i.flush_blocking();
+        }
     }
 }
 
