@@ -26,6 +26,8 @@ pub struct Config {
     pub alert: crate::alert::AlertConfig,
     /// Threat-intelligence IP feeds (`[[intel.feed]]`).
     pub intel: crate::intel::IntelConfig,
+    /// API protection: GraphQL limits, OpenAPI schemas, discovery (`[api]`).
+    pub api: crate::apisec::ApiConfig,
     #[serde(rename = "route")]
     pub routes: Vec<RouteConfig>,
     #[serde(rename = "rule")]

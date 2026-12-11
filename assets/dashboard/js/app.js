@@ -16,6 +16,7 @@ const VIEWS = {
   threatmap: { nav: 'Threat Map', icon: 'map', load: () => import('./views/threatmap.js') },
   bots: { nav: 'AI Bot Shield', icon: 'bot', load: () => import('./views/bots.js') },
   analytics: { nav: 'Analytics', icon: 'analytics', load: () => import('./views/analytics.js') },
+  apis: { nav: 'APIs', icon: 'api', load: () => import('./views/apis.js') },
   rules: { nav: 'Rules & Policies', icon: 'rules', load: () => import('./views/rules.js') },
   reports: { nav: 'Reports & Export', icon: 'reports', load: () => import('./views/reports.js') },
   nodes: { nav: 'Nodes', icon: 'nodes', load: () => import('./views/nodes.js'), manage: true, when: () => !!(store.system && store.system.cluster && store.system.cluster.enabled) },

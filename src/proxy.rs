@@ -595,6 +595,29 @@ impl Proxy {
                     v.findings.extend(state.detect.load().inspect(&view));
                 }
             }
+            // GraphQL limits and OpenAPI schemas (`[api]`).
+            if !v.bypass && !grpc {
+                let api = state.apisec.load();
+                if !api.is_empty() {
+                    let ilen = inspected.len().min(inspect_limit);
+                    let view = ReqView {
+                        client_ip,
+                        method: &parts.method,
+                        uri: &uri,
+                        path: &path,
+                        query: &query,
+                        headers: &parts.headers,
+                        body: &inspected[..ilen],
+                        body_truncated: truncated,
+                        tls: tls.as_deref(),
+                    };
+                    let (f, a) = api.check(&view, &norm_path);
+                    v.findings.extend(f);
+                    if let Some(a) = a {
+                        v.forced = Some(v.forced.map_or(a, |cur| cur.max(a)));
+                    }
+                }
+            }
         }
         if let Some(n) = declared_len {
             bytes_in = bytes_in.max(n);
@@ -772,6 +795,7 @@ impl Proxy {
         {
             state.audit.count_low_signal();
         }
+        state.apis.observe(&ev);
         state.audit.record(ev);
         resp
     }

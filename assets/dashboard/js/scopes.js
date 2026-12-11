@@ -6,7 +6,7 @@ import { h, api, store, icon, mount, fmtNum, fmtInt, fmtAgo } from './lib.js';
 
 const KEY = 'denali.host';
 /** Views whose data follows the host filter. */
-export const SCOPED_VIEWS = new Set(['overview', 'analytics', 'reports']);
+export const SCOPED_VIEWS = new Set(['overview', 'analytics', 'reports', 'apis', 'events']);
 
 export function savedHost() {
   try { return localStorage.getItem(KEY) || ''; } catch { return ''; }

@@ -430,6 +430,15 @@ impl Admin {
                 }
             }
             (&Method::GET, "/api/intel") => json_ok(&st.intel.status()),
+            (&Method::GET, "/api/discovery") => {
+                let params = parse_query(&query);
+                let host = params
+                    .iter()
+                    .find(|(k, _)| k == "host")
+                    .map(|(_, v)| v.as_str())
+                    .filter(|s| !s.is_empty());
+                json_ok(&st.apis.json(host, &st.apisec.load(), 1000))
+            }
             (&Method::POST, "/api/intel/refresh") => {
                 #[derive(Deserialize, Default)]
                 struct B {

@@ -1687,3 +1687,86 @@ feeds = ["cloud"]
     assert!(s["hits"].as_u64().unwrap() >= 2);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn api_protection_and_discovery() {
+    let dir = std::env::temp_dir().join(format!("denali-e2e-api-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let oas = dir.join("openapi.json");
+    std::fs::write(&oas, r#"{"openapi":"3.0.0","paths":{"/api/users/{id}":{"get":{}},"/api/orders":{"get":{},"post":{}}}}"#).unwrap();
+    let conf = format!(
+        r#"
+[[api.graphql]]
+paths = ["/graphql"]
+max_depth = 3
+introspection = false
+[[api.schema]]
+file = "{}"
+paths = ["/api/*"]
+unknown_endpoint = "block"
+"#,
+        oas.display()
+    );
+    let (addr, state) = spawn_denali(&conf).await;
+    let post = |path: &str, body: &str| {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let (st, _) = send(addr, &post("/graphql", r#"{"query":"{ a { b } }"}"#)).await;
+    assert_eq!(st, 200);
+    let (st, _) = send(
+        addr,
+        &post("/graphql", r#"{"query":"{ a { b { c { d } } } }"}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "too deep");
+    let (st, _) = send(
+        addr,
+        &post("/graphql", r#"{"query":"{ __schema { types { name } } }"}"#),
+    )
+    .await;
+    assert_eq!(st, 403, "introspection off");
+    assert_eq!(send(addr, &get("/api/users/7")).await.0, 200);
+    assert_eq!(send(addr, &get("/api/users/8")).await.0, 200);
+    assert_eq!(
+        send(addr, &get("/api/admin/dump")).await.0,
+        403,
+        "not in the schema"
+    );
+    let rules: Vec<String> = state
+        .audit
+        .recent(&denali::audit::EventFilter::default())
+        .iter()
+        .flat_map(|e| e.findings.iter().map(|f| f.rule_id.clone()))
+        .collect();
+    assert!(
+        rules.contains(&"graphql-depth".to_string())
+            && rules.contains(&"graphql-introspection".to_string())
+            && rules.contains(&"api-unknown-endpoint".to_string()),
+        "{rules:?}"
+    );
+    let d = state.apis.json(None, &state.apisec.load(), 100);
+    let find = |route: &str| {
+        d["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["route"] == route)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(find("/api/users/{id}")["requests"], 2);
+    assert_eq!(find("/api/users/{id}")["schema"], "documented");
+    assert_eq!(find("/api/admin/dump")["schema"], "shadow");
+    assert_eq!(find("/graphql")["flagged"], 2);
+    assert!(
+        d["zombies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|z| z["route"] == "/api/orders" && z["method"] == "POST")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

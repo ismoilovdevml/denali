@@ -198,6 +198,13 @@ box are built on these endpoints.
 from listed IPs since start). `POST /api/intel/refresh` `{"name": "tor"}` (operator; without `name`:
 every feed) refreshes now.
 
+## API catalog
+
+`GET /api/discovery?host=` (viewer): `endpoints` (busiest first: `host`, `method`, `route`,
+`requests`, `s4xx`, `s5xx`, `flagged`, `first_ms`, `last_ms`, `upstream_ms`, `schema` =
+`documented` | `shadow` | `wrong method` | null without a schema), `total`, `other`, `capacity`,
+`zombies` (schema operations never called) and `schemas`.
+
 ## Attack campaigns
 
 `GET /api/campaigns` (viewer) groups hostile events (not allowed, or would-block in monitor mode)

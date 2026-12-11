@@ -587,6 +587,49 @@ FireHOL `.netset`, the Tor bulk exit list, plain lists).
 Check each list's terms of use (Spamhaus DROP and the Tor exit list are free to use; AbuseIPDB and
 most commercial feeds need an API key in the URL, which the console does not show).
 
+## `[api]`
+
+API protection and discovery. A reload applies changes (schema files are re-read then).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `discovery` | `true` | Build the API catalog (console: APIs) from the traffic: method + route template (`/api/v1/users/{id}`) per host with requests, 4xx/5xx, attacks, upstream time. Static files are left out. |
+| `discovery_capacity` | `5000` | Endpoints tracked at most; further requests are counted as `other`. |
+
+### `[[api.graphql]]`
+
+Every GraphQL document on these paths (GET `?query=`, a JSON body `{"query": …}` or a batch
+`[{…}, …]`, or `application/graphql`) is measured; strings and comments do not count.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `paths` | `["/graphql"]` | Path globs of the endpoint. |
+| `hosts` | `[]` | Only on these hosts (exact or `*.example.com`); empty = every host. |
+| `max_depth` | `10` | Selection-set nesting (`graphql-depth`). |
+| `max_aliases` | `30` | Aliases in one document (`graphql-aliases`), the usual amplification trick. |
+| `max_batch` | `10` | Operations in one batched request (`graphql-batch`). |
+| `max_query_bytes` | `16384` | Largest document (`graphql-size`). |
+| `introspection` | `true` | Allow `__schema` / `__type` (`graphql-introspection`); turn off in production. |
+| `action` | `"block"` | `"log"`, `"challenge"` or `"block"` on a violation. |
+| `score` | `0` | Anomaly score added per violation. |
+
+### `[[api.schema]]`
+
+Positive security from an OpenAPI 3 (or Swagger 2) document in JSON (convert YAML with `yq -o=json`).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `file` | required | The document. |
+| `hosts` | `[]` | Hosts it describes; empty = every host. |
+| `base_path` | unset | Prefix of every path. Default: the path of the first `servers` URL (`basePath` in Swagger 2). |
+| `paths` | `[]` | Only paths under these globs are checked (default: everything under `base_path`). |
+| `exempt` | `[]` | Path globs never checked (health checks, docs). |
+| `unknown_endpoint` | `"log"` | A path the document does not describe (`api-unknown-endpoint`). Start with `log`, switch to `block` once the log is clean. |
+| `wrong_method` | `"log"` | A described path with a method the document does not list (`api-wrong-method`). `OPTIONS` and `HEAD` on a `GET` path always pass. |
+
+With a schema, the API catalog marks endpoints **documented** or **shadow** (served but not in the
+schema) and lists schema operations never called as **zombie** candidates.
+
 ## `[alert]`
 
 Alerts on this node's traffic and machinery, sent to Telegram, Slack or a webhook. Every node

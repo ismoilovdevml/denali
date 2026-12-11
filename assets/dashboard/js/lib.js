@@ -74,6 +74,7 @@ const ICONS = {
   nodes: [['rect', { x: 3, y: 3, width: 7, height: 7, rx: 1.5 }], ['rect', { x: 14, y: 3, width: 7, height: 7, rx: 1.5 }], ['rect', { x: 8.5, y: 14, width: 7, height: 7, rx: 1.5 }], ['path', { d: 'M6.5 10v2h11v-2M12 12v2' }]],
   key: [['circle', { cx: 8, cy: 15, r: 4 }], ['path', { d: 'M11 12l9-9M17 6l3 3M15 8l2 2' }]],
   events: [['path', { d: 'M4 6h16M4 12h16M4 18h10' }], ['circle', { cx: 19, cy: 18, r: 2 }]],
+  api: [['path', { d: 'M8 6l-5 6 5 6M16 6l5 6-5 6M14 4l-4 16' }]],
   bell: [['path', { d: 'M6 16V11a6 6 0 0 1 12 0v5l2 2H4z' }], ['path', { d: 'M10 20a2 2 0 0 0 4 0' }]],
   command: [['path', { d: 'M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3z' }]],
 };

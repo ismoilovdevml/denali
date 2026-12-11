@@ -41,6 +41,10 @@ pub struct AppState {
     me: std::sync::OnceLock<std::sync::Weak<AppState>>,
     /// Threat-intelligence feeds (`[[intel.feed]]`).
     pub intel: Arc<crate::intel::Intel>,
+    /// GraphQL limits and OpenAPI schemas (`[api]`).
+    pub apisec: ArcSwap<crate::apisec::ApiSec>,
+    /// Endpoints seen in the traffic (`[api] discovery`).
+    pub apis: crate::apisec::discovery::Catalog,
     /// Every version of the console overrides, oldest first (see [`OverridesVersion`]).
     pub history: parking_lot::Mutex<std::collections::VecDeque<OverridesVersion>>,
     history_path: Option<PathBuf>,
@@ -95,6 +99,7 @@ impl AppState {
         overrides.apply(&mut cfg);
         let detect = detect::Engine::new(&cfg.detect);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
+        let apisec = crate::apisec::ApiSec::compile(&cfg.api)?;
         let state_dir = crate::persist::state_dir(&cfg);
         let bot = bot::BotGuard::with_state_dir(&cfg.bot, state_dir.as_deref());
         let audit = audit::Auditor::new(&cfg.audit)?;
@@ -149,6 +154,8 @@ impl AppState {
             upstream_tls_ms: AtomicU64::new(0),
             me: std::sync::OnceLock::new(),
             intel: Arc::new(crate::intel::Intel::default()),
+            apisec: ArcSwap::from_pointee(apisec),
+            apis: crate::apisec::discovery::Catalog::default(),
             history_lines: AtomicUsize::new(
                 hist_path
                     .as_deref()
@@ -161,6 +168,11 @@ impl AppState {
         let _ = st.me.set(Arc::downgrade(&st));
         st.start_alerts(&st.cfg.load())?;
         st.schedule_under_attack_end();
+        st.apis.set_capacity(if st.cfg.load().api.discovery {
+            st.cfg.load().api.discovery_capacity
+        } else {
+            0
+        });
         {
             let cfg = st.cfg.load();
             st.intel
@@ -270,6 +282,7 @@ impl AppState {
         let mut cfg = base.clone();
         self.overrides.lock().apply(&mut cfg);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
+        let apisec = crate::apisec::ApiSec::compile(&cfg.api)?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         // Validate the sign-in providers before anything is swapped.
         let token = cfg.admin.resolve_token()?;
@@ -279,6 +292,12 @@ impl AppState {
         self.detect
             .store(Arc::new(detect::Engine::new(&cfg.detect)));
         self.rules.store(Arc::new(rules));
+        self.apisec.store(Arc::new(apisec));
+        self.apis.set_capacity(if cfg.api.discovery {
+            cfg.api.discovery_capacity
+        } else {
+            0
+        });
         self.bot.reconfigure(&self.effective_bot(&cfg.bot));
         self.bans.configure(&cfg.bot);
         self.set_mode(cfg.waf.mode);
