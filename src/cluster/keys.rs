@@ -29,6 +29,8 @@ pub const HOSTMODE: &str = "hostmode/";
 pub const EXCL: &str = "excl/";
 /// `tok/<id>`: an API token record without the per-node usage fields (`crate::auth::tokens`).
 pub const TOK: &str = "tok/";
+/// `usr/<name>`: a local console user (`crate::auth::local`), password hash included.
+pub const USR: &str = "usr/";
 
 const OV_SKIP: &[&str] = &[
     "version",
@@ -360,6 +362,9 @@ pub fn validate(c: &Change) -> Result<(), String> {
     }
     if let Some(id) = c.key.strip_prefix(TOK) {
         return crate::auth::tokens::validate_replicated(id, &c.value);
+    }
+    if let Some(name) = c.key.strip_prefix(USR) {
+        return crate::auth::local::validate_replicated(name, &c.value);
     }
     Err(format!("{}: unknown key space", c.key))
 }

@@ -8,7 +8,7 @@ export function render(root, ctx) {
   const panel = h('div', { class: 'col gap16', role: 'tabpanel', id: 'settings-panel' });
   const tabs = h('div', { class: 'tabs glass-dark', role: 'tablist', 'aria-label': 'Settings sections' });
   // Security first: Protection opens by default, Appearance comes last.
-  const TABS = [['protection', 'Protection'], ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy'], ...(store.authRequired ? [['tokens', 'API tokens']] : []), ...(store.authRequired && can('manage_auth') ? [['identity', 'Identity']] : []), ['appearance', 'Appearance']];
+  const TABS = [['protection', 'Protection'], ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy'], ...(store.authRequired ? [['tokens', 'API tokens']] : []), ...(can('manage_auth') ? [['identity', 'Identity']] : []), ['appearance', 'Appearance']];
   if (!TABS.some((t) => t[0] === tab)) tab = 'protection';
   const btns = TABS.map(([k, l], i) => {
     const b = h('button', { class: 'seg-tab', type: 'button', role: 'tab', id: 'tab-' + k, 'aria-controls': 'settings-panel', 'aria-selected': String(k === tab), tabindex: k === tab ? '0' : '-1', text: l, dataset: k === 'config' ? { need: 'read_config' } : undefined });
@@ -314,6 +314,108 @@ export function render(root, ctx) {
   }
 
   // ---------------------------------------------------------------- personal API tokens
+  /** A local console user changes their own password. */
+  function passwordCard() {
+    const u = store.session && store.session.user;
+    if (!u || u.provider !== 'local') return null;
+    const cur = h('input', { type: 'password', autocomplete: 'current-password', required: true, 'aria-label': 'Current password' });
+    const nw = h('input', { type: 'password', autocomplete: 'new-password', required: true, minlength: 12, 'aria-label': 'New password' });
+    const again = h('input', { type: 'password', autocomplete: 'new-password', required: true, 'aria-label': 'New password again' });
+    const ferr = h('p', { class: 'form-err', role: 'alert' });
+    const btn = h('button', { class: 'btn primary', type: 'submit', text: 'Change password' });
+    const form = h('form', { class: 'row wrap gap12' },
+      h('label', { class: 'field' }, h('span', { text: 'Current' }), cur),
+      h('label', { class: 'field' }, h('span', { text: 'New (12+ characters)' }), nw),
+      h('label', { class: 'field' }, h('span', { text: 'New, again' }), again), btn);
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      ferr.textContent = '';
+      if (nw.value !== again.value) { ferr.textContent = 'The two new passwords differ.'; return; }
+      btn.disabled = true;
+      try {
+        await api('/api/session/password', { method: 'POST', json: { current: cur.value, new: nw.value } });
+        for (const i of [cur, nw, again]) i.value = '';
+        toast('Password changed; your other sessions were signed out');
+      } catch (er) { ferr.textContent = er.message; } finally { btn.disabled = false; }
+    });
+    return h('section', { class: 'glass card card-in' },
+      h('div', null, h('h2', { text: 'Your password' }), h('p', { class: 'card-sub', text: `Console account ${u.username}. Changing it signs out your other sessions.` })), form, ferr);
+  }
+
+  /** Local console users (admins): create, change role or hosts, reset the password, disable, delete. */
+  function usersCard() {
+    const box = h('section', { class: 'glass card card-in' }, h('p', { class: 'muted', text: 'Loading…' }));
+    const ROLES = ['viewer', 'operator', 'admin'];
+    const hostsText = (x) => (x.hosts && x.hosts.length ? x.hosts.join(', ') : 'every host');
+    const parseHosts = (v) => v.split(',').map((x) => x.trim()).filter(Boolean);
+    const save = async (name, body, msg) => {
+      try { await api('/api/identity/users/' + encodeURIComponent(name), { method: 'PUT', json: body }); toast(msg); draw(); } catch (e) { toast(e.message, true); }
+    };
+    async function draw() {
+      let r;
+      try { r = await api('/api/identity/users'); } catch (e) { mount(box, h('p', { class: 'form-err', text: e.message })); return; }
+      const uname = h('input', { type: 'text', required: true, maxlength: 64, placeholder: 'ali.valiyev', autocomplete: 'off', 'aria-label': 'Username' });
+      const dname = h('input', { type: 'text', maxlength: 120, placeholder: 'Ali Valiyev', 'aria-label': 'Display name' });
+      const role = h('select', { 'aria-label': 'Role' }, ROLES.map((x) => h('option', { value: x, text: x, selected: x === 'viewer' })));
+      const hosts = h('input', { type: 'text', class: 'mono', placeholder: 'every host, or pay.example.com, *.shop.example.com', 'aria-label': 'Hosts' });
+      const pw = h('input', { type: 'password', required: true, minlength: r.min_password, autocomplete: 'new-password', 'aria-label': 'Password' });
+      const ferr = h('p', { class: 'form-err', role: 'alert' });
+      const btn = h('button', { class: 'btn primary', type: 'submit' }, icon('plus', 15), 'Create user');
+      const form = h('form', { class: 'row wrap gap12' },
+        h('label', { class: 'field' }, h('span', { text: 'Username' }), uname),
+        h('label', { class: 'field' }, h('span', { text: 'Name' }), dname),
+        h('label', { class: 'field' }, h('span', { text: 'Role' }), role),
+        h('label', { class: 'field grow' }, h('span', { text: 'Hosts (empty = every host)' }), hosts),
+        h('label', { class: 'field' }, h('span', { text: `Password (${r.min_password}+ characters)` }), pw), btn);
+      form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        ferr.textContent = '';
+        btn.disabled = true;
+        try {
+          await api('/api/identity/users', { method: 'POST', json: { username: uname.value, display_name: dname.value, role: role.value, hosts: parseHosts(hosts.value), password: pw.value } });
+          toast(`User ${uname.value.trim().toLowerCase()} can sign in now`);
+          draw();
+        } catch (er) { ferr.textContent = er.message; } finally { btn.disabled = false; }
+      });
+      const rows = r.users.map((x) => h('tr', null,
+        h('td', null, h('b', { text: x.username }), x.display_name ? h('div', { class: 'small muted', text: x.display_name }) : null),
+        h('td', null, h('span', { class: 'role-chip', text: x.role })),
+        h('td', { class: 'small mono', text: hostsText(x) }),
+        h('td', { class: 'small', text: x.disabled ? 'disabled' : 'active' }),
+        h('td', { class: 'small nowrap', text: x.password_changed_ms ? fmtAgo(x.password_changed_ms) : '—' }),
+        h('td', { class: 'right nowrap' },
+          h('button', { class: 'btn xs', type: 'button', text: 'Edit', onclick: async () => {
+            const rr = h('select', { id: 'u-role' }, ROLES.map((v) => h('option', { value: v, text: v, selected: v === x.role })));
+            const hh = h('input', { type: 'text', id: 'u-hosts', class: 'mono', value: (x.hosts || []).join(', ') });
+            const got = await ctx.formDialog(`Edit ${x.username}`, h('div', { class: 'col gap12' },
+              h('p', { class: 'muted', text: 'Their open sessions and API tokens end, since those carry the old role and hosts.' }),
+              h('label', { class: 'field', for: 'u-role' }, h('span', { text: 'Role' }), rr),
+              h('label', { class: 'field', for: 'u-hosts' }, h('span', { text: 'Hosts (empty = every host)' }), hh)), 'Save', () => ({ role: rr.value, hosts: parseHosts(hh.value) }));
+            if (!got) return;
+            save(x.username, got.hosts.length ? { role: got.role, hosts: got.hosts } : { role: got.role, all_hosts: true }, `${x.username} updated`);
+          } }), ' ',
+          h('button', { class: 'btn xs', type: 'button', text: 'Reset password', onclick: async () => {
+            const np = h('input', { type: 'password', id: 'u-pw', minlength: r.min_password, autocomplete: 'new-password', required: true });
+            const got = await ctx.formDialog(`New password for ${x.username}`, h('div', { class: 'col gap12' },
+              h('p', { class: 'muted', text: 'Their sessions and API tokens end. Tell them the new password over a safe channel.' }),
+              h('label', { class: 'field', for: 'u-pw' }, h('span', { text: `New password (${r.min_password}+ characters)` }), np)), 'Set password', () => np.value);
+            if (got) save(x.username, { password: got }, `New password set for ${x.username}`);
+          } }), ' ',
+          h('button', { class: 'btn xs', type: 'button', text: x.disabled ? 'Enable' : 'Disable', onclick: () => save(x.username, { disabled: !x.disabled }, `${x.username} ${x.disabled ? 'enabled' : 'disabled'}`) }), ' ',
+          h('button', { class: 'btn xs danger', type: 'button', text: 'Delete', onclick: async () => {
+            if (!(await confirmBox(`Delete ${x.username}?`, 'They are signed out and their API tokens are revoked.', 'Delete', true))) return;
+            try { await api('/api/identity/users/' + encodeURIComponent(x.username), { method: 'DELETE' }); toast(`${x.username} deleted`); draw(); } catch (e) { toast(e.message, true); }
+          } }))));
+      mount(box,
+        h('div', null, h('h2', { text: `Console users (${r.users.length})` }), h('p', { class: 'card-sub', text: 'Sign in with a username and password, next to single sign-on and the break-glass token. Each has a role and, if you want, a list of hosts they may see and change. Passwords are stored as PBKDF2-SHA256 hashes; changes replicate to every node.' })),
+        rows.length ? h('div', { class: 'table-wrap' }, h('table', null, h('thead', null, h('tr', null, ['User', 'Role', 'Hosts', 'Status', 'Password set', ''].map((x) => h('th', { text: x })))), h('tbody', null, rows))) : null,
+        form, ferr,
+        r.persisted ? null : h('p', { class: 'warn-box', text: 'No state directory: users live in memory and are gone after a restart. Set admin.state_file or audit.path.' }));
+    }
+    draw();
+    return box;
+  }
+
   async function tokens(fresh) {
     clearInterval(sinkTimer);
     let t;
@@ -360,6 +462,7 @@ export function render(root, ctx) {
       } }))));
     const heads = ['Name', ...(t.all ? ['Owner'] : []), 'Role', 'Status', 'Created', 'Expires', 'Last used'];
     mount(panel,
+      passwordCard(),
       shown,
       h('section', { class: 'glass card card-in' },
         h('div', null, h('h2', { text: 'Create an API token' }), h('p', { class: 'card-sub', text: `For scripts and denali ctl. A token acts as you, with the role you pick (at most your own, ${t.your_role}). Lifetime up to ${set.max_expiry_days} days${set.allow_non_expiring ? '; 0 = never expires' : ''}. Every change made with it is written to the audit trail with your name and the token id.` })),
@@ -380,7 +483,7 @@ export function render(root, ctx) {
     if (tab !== 'identity') return;
     const ago = (secs) => (secs == null ? 'not yet' : `${fmtDur(secs)} ago`);
     const provCard = (x) => {
-      const rows = [['Kind', x.kind === 'oidc' ? 'OpenID Connect' : x.kind === 'ldap' ? 'LDAP directory' : 'Break-glass token']];
+      const rows = [['Kind', x.kind === 'oidc' ? 'OpenID Connect' : x.kind === 'ldap' ? 'LDAP directory' : x.kind === 'local' ? 'Console accounts (below)' : 'Break-glass token']];
       if (x.oidc) {
         rows.push(['Issuer', x.oidc.issuer, true], ['Client id', x.oidc.client_id, true], ['Redirect URI', x.oidc.redirect_uri, true],
           ['Client secret', x.oidc.client_secret_set ? 'set (write-only)' : 'none (public client)'],
@@ -419,6 +522,7 @@ export function render(root, ctx) {
         try { await api('/api/identity/sessions/' + encodeURIComponent(x.id), { method: 'DELETE' }); toast('Session revoked'); if (x.current) location.reload(); else identity(); } catch (e) { toast(e.message, true); }
       } }))));
     mount(panel,
+      usersCard(),
       h('div', { class: 'grid g-3' }, p.providers.map(provCard)),
       h('section', { class: 'glass card card-in' },
         h('div', null, h('h2', { text: 'Role mapping' }), h('p', { class: 'card-sub', text: 'Groups (or emails) from the identity provider decide the role at each sign-in; the highest match wins. Change it in [[auth.*.role_map]] in denali.toml.' })),

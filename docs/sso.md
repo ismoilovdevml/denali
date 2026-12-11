@@ -80,6 +80,34 @@ role = "operator"
   or `session_idle_secs`, default 1 h). To take access away at once, remove the user from the group and revoke
   their sessions in the console.
 
+## Console accounts (username and password)
+
+Next to single sign-on, LDAP and the break-glass token, an admin can give people a plain username
+and password: **Settings → Identity → Console users** (or `POST /api/identity/users`). Each account
+has a role and, optionally, the hosts it may see and change (as with `role_map.hosts`). The sign-in
+screen shows a username and password form as soon as one account is enabled.
+
+- **Passwords** need 12 characters or more (not one repeated character, not containing the
+  username). They are stored as PBKDF2-HMAC-SHA256 with a random salt and 600,000 iterations in
+  `denali-users.json` next to the console state file, written 0600; no API ever returns them.
+- **Changing an account** (role, hosts, a new password set by an admin) or disabling or deleting it
+  ends its sessions and revokes its API tokens, since both carry the old values. A user changes their
+  own password under **Settings → API tokens → Your password** (`POST /api/session/password` with the
+  current one); their other sessions end.
+- **Sign-in** goes through the same lockout as LDAP (`max_failures_per_ip`, `max_failures_per_user`,
+  `lockout_secs`) and the same minimum answer time for failures; an unknown username costs as much
+  as a wrong password, so timing does not tell which names exist.
+- **First account without SSO:** with no sign-in method configured the console is open on loopback;
+  creating the first account there turns sign-in on.
+- **Clusters:** accounts replicate to every node (`usr/<name>`), and a change on one node ends the
+  account's sessions on the others.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"username":"ali","password":"a long enough secret","role":"operator","hosts":["pay.example.com"]}' \
+  https://waf-admin.example.com/api/identity/users
+```
+
 ## Per-host access
 
 A `role_map` entry can limit its users to some hosts, so a team sees and manages only its own sites:

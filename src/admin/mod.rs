@@ -37,8 +37,11 @@ mod tests_scope;
 #[cfg(test)]
 mod tests_tokens;
 #[cfg(test)]
+mod tests_users;
+#[cfg(test)]
 mod tests_wire;
 mod tokens;
+mod users;
 
 use crate::audit::{EventFilter, chain::ct_eq};
 use crate::auth;
@@ -401,6 +404,19 @@ impl Admin {
                     "missing or invalid X-Denali-CSRF header",
                 );
             }
+        }
+        // A local user changes their own password (any role).
+        if method == Method::POST && path == "/api/session/password" {
+            return match &auth {
+                Auth::Session(s) => {
+                    let actor = auth.actor(&peer);
+                    users::change_own(&self.state, req, s, &actor).await
+                }
+                _ => err(
+                    StatusCode::BAD_REQUEST,
+                    "only a signed-in local user has a password to change",
+                ),
+            };
         }
         // Any signed-in user may end all of their own sessions.
         if method == Method::POST && path == "/api/session/logout-everywhere" {

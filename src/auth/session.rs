@@ -19,6 +19,8 @@ pub enum ProviderKind {
     Oidc,
     Ldap,
     BreakGlass,
+    /// A local user (`auth::local`).
+    Local,
 }
 
 impl ProviderKind {
@@ -27,6 +29,7 @@ impl ProviderKind {
             ProviderKind::Oidc => "oidc",
             ProviderKind::Ldap => "ldap",
             ProviderKind::BreakGlass => "break_glass",
+            ProviderKind::Local => "local",
         }
     }
 }
@@ -197,6 +200,14 @@ impl SessionStore {
         let mut m = self.inner.lock();
         let before = m.len();
         m.retain(|_, s| s.identity.subject != subject);
+        before - m.len()
+    }
+
+    /// Remove every session of one subject but `keep_id` (the caller's). Returns how many.
+    pub fn remove_subject_except(&self, subject: &str, keep_id: &str) -> usize {
+        let mut m = self.inner.lock();
+        let before = m.len();
+        m.retain(|_, s| s.identity.subject != subject || s.id == keep_id);
         before - m.len()
     }
 

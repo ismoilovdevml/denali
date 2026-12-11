@@ -490,7 +490,9 @@ async function showLogin(message) {
   let providers = [];
   try { providers = (await (await fetch('/auth/providers', { credentials: 'same-origin', cache: 'no-store' })).json()).providers || []; } catch { /* offline: token form only */ }
   const sso = providers.filter((p) => p.kind === 'oidc');
-  const dirs = providers.filter((p) => p.kind === 'ldap');
+  // Username and password: LDAP directories and local console accounts.
+  const dirs = providers.filter((p) => p.kind === 'ldap' || p.kind === 'local');
+  const dirName = (p) => (p.kind === 'local' ? 'Console account' : p.name);
   const breakGlass = providers.some((p) => p.kind === 'break_glass') || !providers.length;
   const errEl = h('p', { class: 'form-err', role: 'alert', text: message || (code ? LOGIN_ERRORS[code] || `Sign-in failed (${code}).` : '') });
   const parts = [];
@@ -512,12 +514,12 @@ async function showLogin(message) {
     } catch { errEl.textContent = 'The admin API is unreachable.'; } finally { btn.disabled = false; }
   };
   if (dirs.length) {
-    const sel = h('select', { id: 'dir-provider', 'aria-label': 'Directory', hidden: dirs.length < 2 }, dirs.map((p) => h('option', { value: p.id, text: p.name })));
+    const sel = h('select', { id: 'dir-provider', 'aria-label': 'Account type', hidden: dirs.length < 2 }, dirs.map((p) => h('option', { value: p.id, text: dirName(p) })));
     const user = h('input', { type: 'text', id: 'dir-user', name: 'username', required: true, autocomplete: 'username', spellcheck: 'false' });
     const pass = h('input', { type: 'password', id: 'dir-pass', name: 'password', required: true, autocomplete: 'current-password' });
     const btn = h('button', { class: 'btn primary', type: 'submit', text: 'Sign in' });
-    const form = h('form', { class: 'col gap12', 'aria-label': 'Directory sign-in' },
-      dirs.length > 1 ? h('label', { class: 'field', for: 'dir-provider' }, h('span', { text: 'Directory' })) : h('span', { class: 'small muted', text: `Directory: ${dirs[0].name}` }), sel,
+    const form = h('form', { class: 'col gap12', 'aria-label': 'Username and password sign-in' },
+      dirs.length > 1 ? h('label', { class: 'field', for: 'dir-provider' }, h('span', { text: 'Account' })) : h('span', { class: 'small muted', text: dirs[0].kind === 'local' ? 'Console account' : `Directory: ${dirs[0].name}` }), sel,
       h('label', { class: 'field', for: 'dir-user' }, h('span', { text: 'Username' })), user,
       h('label', { class: 'field', for: 'dir-pass' }, h('span', { text: 'Password' })), pass, btn);
     form.addEventListener('submit', (e) => { e.preventDefault(); submitLogin(form, { provider: sel.value, username: user.value.trim(), password: pass.value }, btn); });

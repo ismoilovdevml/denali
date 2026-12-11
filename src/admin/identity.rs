@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 pub(super) async fn route(
     st: &Arc<AppState>,
-    _req: Request<Incoming>,
+    req: Request<Incoming>,
     method: &Method,
     path: &str,
     who: &Auth,
@@ -21,6 +21,9 @@ pub(super) async fn route(
 ) -> Resp {
     let svc = &st.auth;
     let rest = &path["/api/identity/".len()..];
+    if rest == "users" || rest.starts_with("users/") {
+        return super::users::route(st, req, method, rest, actor).await;
+    }
     match (method, rest) {
         (&Method::GET, "providers") => {
             let cfg = st.cfg.load();

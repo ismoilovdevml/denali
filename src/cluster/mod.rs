@@ -750,6 +750,17 @@ impl Cluster {
         self.emit(vec![c]);
     }
 
+    /// A local console user was created or changed (`value` = record) or deleted (`Value::Null`).
+    pub fn record_user(&self, name: &str, value: Value) {
+        let c = Change {
+            key: format!("{}{name}", keys::USR),
+            value,
+            hlc: self.clock.tick(now_ms()),
+        };
+        self.store.lock().merge(c.clone());
+        self.emit(vec![c]);
+    }
+
     pub fn record_overrides(&self, prev: &Overrides, next: &Overrides) {
         let mut s = self.store.lock();
         let changes = keys::diff_edit(prev, next, &s, || self.clock.tick(now_ms()));
@@ -786,6 +797,18 @@ impl Cluster {
             }
         }
         self.apply_tokens_from_store(None);
+        // Local users: the same, keyed by name.
+        {
+            let mut s = self.store.lock();
+            for u in self.state.auth.users.list() {
+                s.merge(Change {
+                    key: format!("{}{}", keys::USR, u.username),
+                    value: serde_json::to_value(&u).unwrap_or(Value::Null),
+                    hlc: Hlc::new(u.updated_ms, 0, &self.node),
+                });
+            }
+        }
+        self.apply_users_from_store(None);
         // The ban table was filled from the overrides file by AppState::new; the store decides.
         let now = now_ms();
         let bans: Vec<(IpAddr, Option<crate::admin::overrides::SavedBan>)> = self
@@ -809,6 +832,36 @@ impl Cluster {
             }
         }
         Ok(())
+    }
+
+    /// Apply `usr/` entries of the store to the local users (`only` = these keys, else all).
+    fn apply_users_from_store(&self, only: Option<&[String]>) {
+        let entries: Vec<(String, Value)> = {
+            let s = self.store.lock();
+            match only {
+                Some(keys) => keys
+                    .iter()
+                    .filter_map(|k| s.get(k).map(|e| (k.clone(), e.value.clone())))
+                    .collect(),
+                None => s
+                    .iter()
+                    .filter(|(k, _)| k.starts_with(keys::USR))
+                    .map(|(k, e)| (k.clone(), e.value.clone()))
+                    .collect(),
+            }
+        };
+        for (k, v) in entries {
+            if let Some(name) = k.strip_prefix(keys::USR)
+                && self.state.auth.users.apply_replicated(name, &v)
+            {
+                // Changed on another node (role, hosts, password, disabled, deleted): sessions
+                // here carry the old values, so they end.
+                self.state
+                    .auth
+                    .sessions
+                    .remove_subject(&format!("{}:{name}", crate::auth::local::LOCAL_ID));
+            }
+        }
     }
 
     /// Apply `tok/` entries of the store to the local token list (`only` = these keys, else all).
@@ -881,6 +934,7 @@ impl Cluster {
         let mut ov_keys = Vec::new();
         let mut ban_ips = BTreeSet::new();
         let mut tok_keys = Vec::new();
+        let mut usr_keys = Vec::new();
         self.stats
             .received
             .fetch_add(changes.len() as u64, Ordering::Relaxed);
@@ -920,6 +974,9 @@ impl Cluster {
                     if key.starts_with(keys::TOK) {
                         tok_keys.push(key.clone());
                     }
+                    if key.starts_with(keys::USR) {
+                        usr_keys.push(key.clone());
+                    }
                     if let Some(ip) = key.strip_prefix(keys::BAN).and_then(|s| s.parse().ok()) {
                         ban_ips.insert(ip);
                     }
@@ -954,6 +1011,9 @@ impl Cluster {
         }
         if !tok_keys.is_empty() {
             self.apply_tokens_from_store(Some(&tok_keys));
+        }
+        if !usr_keys.is_empty() {
+            self.apply_users_from_store(Some(&usr_keys));
         }
         if !ov_keys.is_empty() && !self.apply_overrides_from_store(origin) {
             ov_keys.clear();

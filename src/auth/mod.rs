@@ -26,6 +26,7 @@ pub mod cookie;
 pub mod http;
 pub mod jwt;
 pub mod ldap;
+pub mod local;
 pub mod oidc;
 pub mod roles;
 pub mod session;
@@ -314,6 +315,8 @@ pub struct AuthService {
     bearer_limiter: Limiter,
     /// Personal API access tokens.
     pub tokens: tokens::TokenStore,
+    /// Local console users (username and password kept by Denali).
+    pub users: local::UserStore,
     /// `auth.api_tokens.enabled` of the running config.
     tokens_enabled: std::sync::atomic::AtomicBool,
     /// Failed password logins take at least this long (blunts username probing by timing).
@@ -348,6 +351,7 @@ impl AuthService {
                 window_ms: cfg.lockout_secs.max(1) * 1000,
             },
             tokens: tokens::TokenStore::default(),
+            users: local::UserStore::new(),
             tokens_enabled: std::sync::atomic::AtomicBool::new(cfg.api_tokens.enabled),
             failure_floor: Duration::from_millis(400),
         }))
@@ -380,9 +384,26 @@ impl AuthService {
         Ok(())
     }
 
-    /// Sign-in options for the login screen.
+    /// Sign-in options for the login screen: the configured providers, plus a username and
+    /// password form while any local user is enabled (before the break-glass token).
     pub fn providers(&self) -> Vec<ProviderInfo> {
-        self.providers.load().order.clone()
+        let mut out = self.providers.load().order.clone();
+        if self.users.any_enabled() {
+            let at = out
+                .iter()
+                .position(|p| p.kind == ProviderKind::BreakGlass)
+                .unwrap_or(out.len());
+            out.insert(
+                at,
+                ProviderInfo {
+                    id: local::LOCAL_ID.into(),
+                    name: "Username and password".into(),
+                    kind: ProviderKind::Local,
+                    login_url: None,
+                },
+            );
+        }
+        out
     }
 
     /// Read-only provider status for the identity screen (no secrets): OIDC issuer, discovery and
@@ -403,7 +424,7 @@ impl AuthService {
                         v["ldap"] = l.status();
                     }
                 }
-                ProviderKind::BreakGlass => {}
+                ProviderKind::BreakGlass | ProviderKind::Local => {}
             }
             out.push(v);
         }
@@ -413,6 +434,9 @@ impl AuthService {
     /// Whether a sign-in method with this provider id is configured right now (API tokens of a
     /// removed provider stop working).
     pub fn provider_active(&self, id: &str) -> bool {
+        if id == local::LOCAL_ID {
+            return self.users.any_enabled();
+        }
         self.providers.load().order.iter().any(|p| p.id == id)
     }
 
@@ -424,7 +448,7 @@ impl AuthService {
 
     /// Whether any sign-in method exists (otherwise the console is open on loopback only).
     pub fn has_providers(&self) -> bool {
-        !self.providers.load().order.is_empty()
+        !self.providers.load().order.is_empty() || self.users.any_enabled()
     }
 
     /// LDAP "Test connection".
@@ -578,6 +602,8 @@ pub async fn password_login(
     let is_break_glass = provider == BREAK_GLASS_ID;
     let kind = if is_break_glass {
         Some(ProviderKind::BreakGlass)
+    } else if provider == local::LOCAL_ID && !svc.users.is_empty() {
+        Some(ProviderKind::Local)
     } else if providers.ldap.contains_key(provider) {
         Some(ProviderKind::Ldap)
     } else {
@@ -620,6 +646,8 @@ pub async fn password_login(
                 Some(_) => Err(AuthError::InvalidCredentials),
                 None => Err(AuthError::UnknownProvider),
             }
+        } else if kind == Some(ProviderKind::Local) {
+            local_login(svc, username, password).await
         } else {
             let p = providers
                 .ldap
@@ -653,6 +681,46 @@ pub async fn password_login(
         redirect_to: "/".into(),
         audit: ev,
     }
+}
+
+/// A local user's sign-in (the hash check runs on a blocking thread).
+async fn local_login(
+    svc: &AuthService,
+    username: &str,
+    password: &str,
+) -> Result<(Identity, Role), AuthError> {
+    let Ok(name) = local::clean_username(username) else {
+        return Err(AuthError::InvalidCredentials);
+    };
+    if password.is_empty() || password.len() > 1024 {
+        return Err(AuthError::InvalidCredentials);
+    }
+    let (user, pw) = (name.clone(), password.to_string());
+    let hash_of = svc.users.get(&name).map(|u| u.hash);
+    // Verify against a copy of the hash: the store lock is not held while hashing.
+    let ok = tokio::task::spawn_blocking(move || {
+        local::verify_password(&pw, hash_of.as_deref().unwrap_or(local::dummy_hash()))
+    })
+    .await
+    .unwrap_or(false);
+    let u = svc
+        .users
+        .get(&user)
+        .filter(|u| ok && !u.disabled)
+        .ok_or(AuthError::InvalidCredentials)?;
+    Ok((
+        Identity {
+            subject: format!("{}:{}", local::LOCAL_ID, u.username),
+            username: u.username.clone(),
+            display_name: u.display_name.clone(),
+            email: u.email.clone(),
+            provider: local::LOCAL_ID.into(),
+            kind: ProviderKind::Local,
+            groups: vec![],
+            hosts: u.hosts.clone(),
+        },
+        u.role,
+    ))
 }
 
 fn finish_event(ev: &mut AuthEvent, result: &Result<Session, AuthError>) {
@@ -748,6 +816,15 @@ pub fn bearer_auth(svc: &AuthService, authorization: &str, ip: IpAddr) -> (Beare
             Ok((rec, flush)) => {
                 if !svc.provider_active(&rec.owner.provider) {
                     return fail("provider_removed", Some(Box::new(rec)));
+                }
+                // A local user's token stops with the user (deleted or disabled).
+                if rec.owner.kind == ProviderKind::Local
+                    && svc
+                        .users
+                        .get(&rec.owner.username)
+                        .is_none_or(|u| u.disabled)
+                {
+                    return fail("user_removed", Some(Box::new(rec)));
                 }
                 let id = Identity {
                     subject: rec.owner.subject.clone(),
