@@ -12,6 +12,7 @@
 
 pub mod assets;
 mod console;
+mod explore;
 mod export;
 mod http_util;
 mod identity;
@@ -21,6 +22,8 @@ mod report;
 mod tests;
 #[cfg(test)]
 mod tests_edge;
+#[cfg(test)]
+mod tests_explore;
 #[cfg(test)]
 mod tests_hosts;
 #[cfg(test)]
@@ -408,12 +411,8 @@ impl Admin {
                     "per-host statistics are off (audit.host_capacity = 0)",
                 ),
             },
-            (&Method::GET, "/api/events") => {
-                let f = filter_from_query(&query);
-                let evs = st.audit.recent(&f);
-                let refs: Vec<&crate::core::Event> = evs.iter().map(|e| &**e).collect();
-                json_ok(&json!({ "events": refs, "count": refs.len() }))
-            }
+            (&Method::GET, "/api/events") => explore::events(st, &query).await,
+            (&Method::GET, "/api/events/facets") => explore::facets(st, &query).await,
             (&Method::GET, "/api/events/stream") => self.stream(&query, &req, &auth),
             (&Method::GET, p) if p.starts_with("/api/events/") => {
                 let id = percent_decode(&p["/api/events/".len()..]);
@@ -1120,24 +1119,48 @@ impl Drop for SseGuard {
 
 pub(super) fn filter_from_query(q: &str) -> EventFilter {
     let mut f = EventFilter::default();
+    let mut not = EventFilter::default();
     for (k, v) in parse_query(q) {
         let v = (!v.is_empty()).then_some(v);
         match k.as_str() {
-            "action" => f.action = v,
-            "ip" => f.ip = v,
-            "category" => f.category = v,
-            "q" => f.q = v,
-            "country" => f.country = v,
             "limit" => f.limit = v.and_then(|x| x.parse().ok()),
+            "offset" => f.offset = v.and_then(|x| x.parse().ok()),
             "since_ms" => f.since_ms = v.and_then(|x| x.parse().ok()),
-            "host" => f.host = v,
-            "id" => f.id = v,
-            "path" => f.path = v,
-            "rule" => f.rule = v,
-            _ => {}
+            "until_ms" => f.until_ms = v.and_then(|x| x.parse().ok()),
+            k => match k.strip_prefix("not_") {
+                Some(k) => set_condition(&mut not, k, v),
+                None => set_condition(&mut f, k, v),
+            },
         }
     }
+    if not.has_conditions() {
+        f.exclude = Some(Box::new(not));
+    }
     f
+}
+
+/// Set one match condition of an event filter from a query parameter (unknown keys are ignored).
+fn set_condition(f: &mut EventFilter, k: &str, v: Option<String>) {
+    match k {
+        "action" => f.action = v,
+        "ip" => f.ip = v,
+        "category" => f.category = v,
+        "q" => f.q = v,
+        "country" => f.country = v,
+        "host" => f.host = v,
+        "id" => f.id = v,
+        "path" => f.path = v,
+        "rule" => f.rule = v,
+        "asn" => f.asn = v,
+        "ja4" => f.ja4 = v,
+        "status" => f.status = v,
+        "method" => f.method = v,
+        "ua" => f.ua = v,
+        "min_score" => f.min_score = v.and_then(|x| x.parse().ok()),
+        "min_waf_us" => f.min_waf_us = v.and_then(|x| x.parse().ok()),
+        "max_waf_us" => f.max_waf_us = v.and_then(|x| x.parse().ok()),
+        _ => {}
+    }
 }
 
 /// Replace secret-looking values in a serialized config.

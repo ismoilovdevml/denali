@@ -1,0 +1,233 @@
+//! Events explorer API: paging with totals, the extended filter (asn, ja4, status class, method,
+//! user agent, score, WAF time, time window, `not_*` exclusions), facets, and the audit log source.
+
+use super::tests::{TOKEN, bearer, call, start};
+use crate::audit::host_stats::test_event;
+use crate::core::Action;
+
+fn ev(i: u64, action: Action) -> crate::core::Event {
+    let mut e = test_event(
+        &format!("203.0.113.{}", i % 4),
+        "shop.example.com",
+        &format!("/item/{i}"),
+        action,
+    );
+    e.id = format!("{:028x}", i + 1);
+    e.ts_ms = 1_800_000_000_000 + i * 1_000;
+    e.asn = Some(if i.is_multiple_of(2) { 14061 } else { 16509 });
+    e.as_org = Some(
+        if i.is_multiple_of(2) {
+            "DigitalOcean"
+        } else {
+            "Amazon"
+        }
+        .into(),
+    );
+    e.ja4 = Some(format!("t13d_{}", i % 3));
+    e.status = [200, 403, 404, 502][(i % 4) as usize];
+    e.method = if i.is_multiple_of(5) { "POST" } else { "GET" }.into();
+    e.user_agent = if i.is_multiple_of(2) {
+        "sqlmap/1.7"
+    } else {
+        "Mozilla/5.0"
+    }
+    .into();
+    e.score = i as u32;
+    e.waf_us = 100 * i;
+    e
+}
+
+#[tokio::test]
+async fn events_page_filter_and_exclude() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    for i in 0..40 {
+        state.audit.record(ev(
+            i,
+            if i.is_multiple_of(2) {
+                Action::Block
+            } else {
+                Action::Log
+            },
+        ));
+    }
+    let (k, v) = bearer();
+    let h = [(k, v.as_str())];
+    let get = |q: &str| {
+        let url = format!("{base}/api/events?{q}");
+        let c = c.clone();
+        async move { call(&c, "GET", &url, &h, None).await.json() }
+    };
+    let ids = |j: &serde_json::Value| -> Vec<u64> {
+        j["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| u64::from_str_radix(e["id"].as_str().unwrap(), 16).unwrap() - 1)
+            .collect()
+    };
+
+    // Paging: newest first, a total over all matches.
+    let p1 = get("limit=10").await;
+    assert_eq!(p1["total"], 40);
+    assert_eq!(p1["count"], 10);
+    assert_eq!(ids(&p1), (30..40).rev().collect::<Vec<_>>());
+    let p4 = get("limit=10&offset=30").await;
+    assert_eq!(ids(&p4), (0..10).rev().collect::<Vec<_>>());
+    assert_eq!(get("limit=10&offset=40").await["count"], 0);
+
+    // New conditions.
+    let j = get("asn=AS14061&limit=100").await;
+    assert_eq!(j["total"], 20);
+    assert_eq!(get("asn=14061,16509&limit=100").await["total"], 40);
+    assert_eq!(get("ja4=T13D_1&limit=100").await["total"], 13);
+    assert_eq!(get("ja4=t13d_*&limit=100").await["total"], 40);
+    assert_eq!(get("status=5xx&limit=100").await["total"], 10);
+    assert_eq!(get("status=403,404&limit=100").await["total"], 20);
+    assert_eq!(get("method=post&limit=100").await["total"], 8);
+    assert_eq!(get("ua=SQLMAP&limit=100").await["total"], 20);
+    assert_eq!(get("min_score=35&limit=100").await["total"], 5);
+    assert_eq!(
+        get("min_waf_us=1000&max_waf_us=1900&limit=100").await["total"],
+        10
+    );
+    let t0 = 1_800_000_000_000u64;
+    let j = get(&format!(
+        "since_ms={}&until_ms={}&limit=100",
+        t0 + 5_000,
+        t0 + 9_000
+    ))
+    .await;
+    assert_eq!(ids(&j), vec![9, 8, 7, 6, 5]);
+
+    // Exclusions: any one excluded condition drops the event.
+    assert_eq!(get("not_asn=14061&limit=100").await["total"], 20);
+    assert_eq!(
+        get("not_status=4xx&not_method=POST&limit=100").await["total"],
+        16
+    );
+    let j = get("action=block&not_ip=203.0.113.0&limit=100").await;
+    assert_eq!(j["total"], 10);
+    assert!(
+        j["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["client_ip"] == "203.0.113.2")
+    );
+
+    // The live stream and export share the filter: an excluded value never appears there either.
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/export?format=json&not_asn=16509&status=403"),
+        &h,
+        None,
+    )
+    .await;
+    let arr: serde_json::Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(arr.as_array().unwrap().len(), 0, "403s are all AS16509");
+}
+
+#[tokio::test]
+async fn facets_summarise_the_matching_events() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    for i in 0..40 {
+        state.audit.record(ev(
+            i,
+            if i.is_multiple_of(2) {
+                Action::Block
+            } else {
+                Action::Log
+            },
+        ));
+    }
+    let (k, v) = bearer();
+    let h = [(k, v.as_str())];
+    let t0 = 1_800_000_000_000u64;
+    let url = format!(
+        "{base}/api/events/facets?asn=14061&fields=ip,asn,status,ja4,rule&top=3&buckets=4&since_ms={t0}&until_ms={}",
+        t0 + 40_000
+    );
+    let r = call(&c, "GET", &url, &h, None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["total"], 20);
+    assert_eq!(j["by_action"]["block"], 20);
+    assert_eq!(j["by_action"]["log"], 0);
+    assert_eq!(j["facets"]["asn"]["values"][0]["value"], "14061");
+    assert_eq!(j["facets"]["asn"]["values"][0]["label"], "DigitalOcean");
+    assert_eq!(j["facets"]["ip"]["distinct"], 2);
+    assert_eq!(j["facets"]["ja4"]["values"].as_array().unwrap().len(), 3);
+    assert_eq!(j["facets"]["rule"]["values"][0]["value"], "sqli-1");
+    let buckets = j["histogram"]["buckets"].as_array().unwrap();
+    assert_eq!(buckets.len(), 4);
+    assert_eq!(buckets[0][0], 5, "block slot of the first 10 s");
+    assert!(j["facets"].get("host").is_none(), "only the asked fields");
+
+    let bad = call(
+        &c,
+        "GET",
+        &format!("{base}/api/events/facets?fields=password"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(bad.status, 400);
+    // Not mistaken for an event id.
+    let all = call(&c, "GET", &format!("{base}/api/events/facets"), &h, None).await;
+    assert_eq!(all.json()["total"], 40);
+}
+
+#[tokio::test]
+async fn events_and_facets_read_the_audit_log() {
+    let dir = std::env::temp_dir().join(format!(
+        "denali-explore-{}-{}",
+        std::process::id(),
+        crate::core::new_event_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("audit.jsonl");
+    let log_s = log.to_string_lossy().to_string();
+    let (state, base, c) = start(Some(TOKEN), |cfg| {
+        cfg.audit.path = Some(log_s);
+        cfg.audit.ring_size = 10;
+    })
+    .await;
+    for i in 0..30 {
+        state.audit.record(ev(i, Action::Block));
+    }
+    state.audit.flush().await;
+    let (k, v) = bearer();
+    let h = [(k, v.as_str())];
+    let get = |q: &str| {
+        let url = format!("{base}/api/events?{q}");
+        let c = c.clone();
+        async move { call(&c, "GET", &url, &h, None).await }
+    };
+    // Memory holds the newest 10 only; the log holds all 30.
+    assert_eq!(get("limit=100").await.json()["total"], 10);
+    let r = get("source=audit&limit=5&offset=20").await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["source"], "audit");
+    assert_eq!(j["total"], 30);
+    let first = j["events"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(u64::from_str_radix(&first, 16).unwrap() - 1, 9);
+    assert_eq!(j["count"], 5);
+    let j = get("source=audit&status=5xx&limit=100").await.json();
+    assert_eq!(j["total"], 7);
+    let f = call(
+        &c,
+        "GET",
+        &format!("{base}/api/events/facets?source=audit&fields=status"),
+        &h,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(f["total"], 30);
+    assert_eq!(f["source"], "audit");
+    assert_eq!(f["facets"]["status"]["distinct"], 4);
+    assert_eq!(get("source=disk").await.status, 400);
+    let _ = std::fs::remove_dir_all(&dir);
+}

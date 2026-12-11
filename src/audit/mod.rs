@@ -7,6 +7,7 @@
 //! On-disk format and threat model: see [`chain`].
 
 pub mod chain;
+pub mod explore;
 pub mod export;
 pub mod geo_stats;
 pub mod host_stats;
@@ -136,27 +137,58 @@ impl AuditConfig {
     }
 }
 
-/// Filter for `Auditor::recent`.
+/// Filter for `Auditor::recent` / `Auditor::query`, the export and the live stream.
+///
+/// Every set field must match (AND). List fields take a comma-separated list (any value matches).
+/// `exclude` holds the negated conditions (`not_ip=`, `not_rule=` ... in a query string): an
+/// event that matches any one of them is dropped.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct EventFilter {
+    /// Outcome list: `block`, `challenge`, `log`, `allow`, `monitored`, `!allow`.
     pub action: Option<String>,
+    /// IPs, CIDRs and `prefix*`, comma-separated.
     pub ip: Option<String>,
+    /// Detection category list.
     pub category: Option<String>,
+    /// Free text: path, query, user agent, host, method, id, IP, JA4, rule ids, evidence, messages.
     pub q: Option<String>,
     pub limit: Option<usize>,
-    /// ISO country code (needs GeoIP).
+    /// Matches to skip before the first one returned (pagination; newest first).
+    pub offset: Option<usize>,
+    /// ISO country code list (needs GeoIP).
     pub country: Option<String>,
     /// Only events at or after this time (Unix ms).
     pub since_ms: Option<u64>,
+    /// Only events at or before this time (Unix ms).
+    pub until_ms: Option<u64>,
     /// Host header, case-insensitive, port ignored unless given; `*.example.com` matches subdomains.
     pub host: Option<String>,
     /// Exact event id (the `Reference:` on block pages, the `x-denali-event` header).
     pub id: Option<String>,
     /// Case-insensitive substring of the path.
     pub path: Option<String>,
-    /// Rule id of any finding, case-insensitive; a trailing `*` matches a prefix.
+    /// Rule id list of any finding, case-insensitive; a trailing `*` matches a prefix.
     pub rule: Option<String>,
+    /// AS number list (`14061` or `AS14061`).
+    pub asn: Option<String>,
+    /// JA4 fingerprint list, case-insensitive; a trailing `*` matches a prefix.
+    pub ja4: Option<String>,
+    /// Response status list: exact codes (`404`) or classes (`4xx`).
+    pub status: Option<String>,
+    /// HTTP method list, case-insensitive.
+    pub method: Option<String>,
+    /// Case-insensitive substring of the user agent.
+    pub ua: Option<String>,
+    /// Anomaly score at least this.
+    pub min_score: Option<u32>,
+    /// WAF inspection time at least this (microseconds).
+    pub min_waf_us: Option<u64>,
+    /// WAF inspection time at most this (microseconds).
+    pub max_waf_us: Option<u64>,
+    /// Negated conditions: an event matching any condition set here is excluded.
+    #[serde(skip)]
+    pub exclude: Option<Box<EventFilter>>,
 }
 
 /// `host` filter: `app.example.com` matches `app.example.com` and `app.example.com:8443`;
@@ -189,111 +221,195 @@ fn host_matches(want: &str, host: &str) -> bool {
     bare(host) == bare(&want)
 }
 
+/// Non-empty trimmed items of a comma list.
+fn items(s: &str) -> impl Iterator<Item = &str> {
+    s.split(',').map(str::trim).filter(|x| !x.is_empty())
+}
+
+/// Case-insensitive match against a list whose items may end in `*` (prefix).
+fn list_matches(want: &str, got: &str) -> bool {
+    items(want).any(|w| match w.strip_suffix('*') {
+        Some(p) => got.len() >= p.len() && got[..p.len()].eq_ignore_ascii_case(p),
+        None => got.eq_ignore_ascii_case(w),
+    })
+}
+
+fn status_matches(want: &str, status: u16) -> bool {
+    items(want).any(|w| {
+        let b = w.as_bytes();
+        if b.len() == 3 && b[1..].eq_ignore_ascii_case(b"xx") && b[0].is_ascii_digit() {
+            return status / 100 == u16::from(b[0] - b'0');
+        }
+        w.parse::<u16>().is_ok_and(|s| s == status)
+    })
+}
+
+fn asn_matches(want: &str, asn: Option<u32>) -> bool {
+    let Some(asn) = asn else { return false };
+    items(want).any(|w| {
+        let w = w
+            .strip_prefix("AS")
+            .or_else(|| w.strip_prefix("as"))
+            .unwrap_or(w);
+        w.parse::<u32>().is_ok_and(|a| a == asn)
+    })
+}
+
+fn set(o: &Option<String>) -> Option<&str> {
+    o.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
 impl EventFilter {
-    /// True when the event passes every set condition. `action` accepts a comma list and "!allow".
+    /// True when the event passes every set condition and none of the excluded ones.
     pub fn matches(&self, ev: &Event) -> bool {
-        if self.since_ms.is_some_and(|s| ev.ts_ms < s) {
-            return false;
-        }
-        if let Some(a) = self.action.as_deref().filter(|s| !s.is_empty()) {
-            let act = ev.action.as_str();
-            let ok = a.split(',').map(str::trim).any(|x| match x {
-                "!allow" | "non-allow" => ev.action != Action::Allow,
-                "monitored" => ev.monitored,
-                x => x == act,
-            });
-            if !ok {
-                return false;
-            }
-        }
-        if let Some(ip) = self.ip.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && !ip_matches(ip, &ev.client_ip)
-        {
-            return false;
-        }
-        if let Some(h) = self.host.as_deref().filter(|s| !s.trim().is_empty())
-            && !host_stats::host_matches(h, &ev.host)
-        {
-            return false;
-        }
-        if let Some(c) = self.category.as_deref().filter(|s| !s.is_empty())
-            && !ev.findings.iter().any(|f| f.category.as_str() == c)
-        {
-            return false;
-        }
-        if let Some(cc) = self
-            .country
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !ev
-                .country
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case(cc))
-        {
-            return false;
-        }
-        if let Some(h) = self
-            .host
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !host_matches(h, &ev.host)
-        {
-            return false;
-        }
-        if let Some(id) = self.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            && !ev.id.eq_ignore_ascii_case(id)
-        {
-            return false;
-        }
-        if let Some(p) = self
-            .path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && !ev.path.to_lowercase().contains(&p.to_lowercase())
-        {
-            return false;
-        }
-        if let Some(r) = self
-            .rule
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let r = r.to_ascii_lowercase();
-            let ok = ev.findings.iter().any(|f| {
-                let id = f.rule_id.to_ascii_lowercase();
-                match r.strip_suffix('*') {
-                    Some(prefix) => id.starts_with(prefix),
-                    None => id == r,
+        self.eval(ev, false) && !self.exclude.as_ref().is_some_and(|x| x.eval(ev, true))
+    }
+
+    /// True when any condition is set (the time window, limit and offset do not count).
+    pub fn has_conditions(&self) -> bool {
+        [
+            &self.action,
+            &self.ip,
+            &self.category,
+            &self.q,
+            &self.country,
+            &self.host,
+            &self.id,
+            &self.path,
+            &self.rule,
+            &self.asn,
+            &self.ja4,
+            &self.status,
+            &self.method,
+            &self.ua,
+        ]
+        .iter()
+        .any(|o| set(o).is_some())
+            || self.min_score.is_some()
+            || self.min_waf_us.is_some()
+            || self.max_waf_us.is_some()
+    }
+
+    /// `any = false`: every set condition holds (an empty filter matches everything).
+    /// `any = true`: at least one set condition holds (an empty filter matches nothing).
+    fn eval(&self, ev: &Event, any: bool) -> bool {
+        macro_rules! cond {
+            ($active:expr, $ok:expr) => {
+                if $active {
+                    let ok: bool = $ok;
+                    if any && ok {
+                        return true;
+                    }
+                    if !any && !ok {
+                        return false;
+                    }
                 }
-            });
-            if !ok {
+            };
+        }
+        // The time window always applies as a plain bound, never as an exclusion.
+        if !any {
+            if self.since_ms.is_some_and(|s| ev.ts_ms < s) {
+                return false;
+            }
+            if self.until_ms.is_some_and(|u| ev.ts_ms > u) {
                 return false;
             }
         }
-        if let Some(q) = self.q.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(a) = set(&self.action) {
+            cond!(
+                true,
+                items(a).any(|x| match x {
+                    "!allow" | "non-allow" => ev.action != Action::Allow,
+                    "monitored" => ev.monitored,
+                    x => x == ev.action.as_str(),
+                })
+            );
+        }
+        if let Some(ip) = set(&self.ip) {
+            cond!(true, ip_matches(ip, &ev.client_ip));
+        }
+        if let Some(h) = set(&self.host) {
+            cond!(
+                true,
+                host_stats::host_matches(h, &ev.host) && host_matches(h, &ev.host)
+            );
+        }
+        if let Some(c) = set(&self.category) {
+            cond!(
+                true,
+                ev.findings
+                    .iter()
+                    .any(|f| items(c).any(|x| x == f.category.as_str()))
+            );
+        }
+        if let Some(cc) = set(&self.country) {
+            cond!(
+                true,
+                ev.country.as_deref().is_some_and(|c| list_matches(cc, c))
+            );
+        }
+        if let Some(id) = set(&self.id) {
+            cond!(true, items(id).any(|x| ev.id.eq_ignore_ascii_case(x)));
+        }
+        if let Some(p) = set(&self.path) {
+            cond!(true, ev.path.to_lowercase().contains(&p.to_lowercase()));
+        }
+        if let Some(r) = set(&self.rule) {
+            cond!(
+                true,
+                ev.findings.iter().any(|f| list_matches(r, &f.rule_id))
+            );
+        }
+        if let Some(a) = set(&self.asn) {
+            cond!(true, asn_matches(a, ev.asn));
+        }
+        if let Some(j) = set(&self.ja4) {
+            cond!(true, ev.ja4.as_deref().is_some_and(|x| list_matches(j, x)));
+        }
+        if let Some(s) = set(&self.status) {
+            cond!(true, status_matches(s, ev.status));
+        }
+        if let Some(m) = set(&self.method) {
+            cond!(true, list_matches(m, &ev.method));
+        }
+        if let Some(u) = set(&self.ua) {
+            cond!(
+                true,
+                ev.user_agent.to_lowercase().contains(&u.to_lowercase())
+            );
+        }
+        cond!(
+            self.min_score.is_some(),
+            ev.score >= self.min_score.unwrap_or(0)
+        );
+        cond!(
+            self.min_waf_us.is_some(),
+            ev.waf_us >= self.min_waf_us.unwrap_or(0)
+        );
+        cond!(
+            self.max_waf_us.is_some(),
+            ev.waf_us <= self.max_waf_us.unwrap_or(u64::MAX)
+        );
+        if let Some(q) = set(&self.q) {
             let q = q.to_lowercase();
             let hit = |s: &str| s.to_lowercase().contains(&q);
-            let ok = hit(&ev.path)
-                || hit(&ev.query)
-                || hit(&ev.user_agent)
-                || hit(&ev.host)
-                || hit(&ev.method)
-                || ev.id.contains(&q)
-                || ev.client_ip.to_string().contains(&q)
-                || ev.ja4.as_deref().is_some_and(hit)
-                || ev
-                    .findings
-                    .iter()
-                    .any(|f| hit(&f.rule_id) || hit(&f.evidence) || hit(&f.message));
-            if !ok {
-                return false;
-            }
+            cond!(
+                true,
+                hit(&ev.path)
+                    || hit(&ev.query)
+                    || hit(&ev.user_agent)
+                    || hit(&ev.host)
+                    || hit(&ev.method)
+                    || ev.id.contains(&q)
+                    || ev.client_ip.to_string().contains(&q)
+                    || ev.ja4.as_deref().is_some_and(hit)
+                    || ev
+                        .findings
+                        .iter()
+                        .any(|f| hit(&f.rule_id) || hit(&f.evidence) || hit(&f.message))
+            );
         }
-        true
+        !any
     }
 }
 
@@ -578,6 +694,27 @@ impl Auditor {
     pub fn recent(&self, f: &EventFilter) -> Vec<Arc<Event>> {
         let limit = f.limit.unwrap_or(100).clamp(1, self.ring.slots.len());
         self.ring.scan(limit, |e| f.matches(e))
+    }
+
+    /// One page of matching events in memory (newest first, `f.offset` skipped) and how many
+    /// events in memory match in all.
+    pub fn query(&self, f: &EventFilter) -> explore::Page {
+        let mut p = explore::Pager::new(f.offset.unwrap_or(0), f.limit.unwrap_or(100), true);
+        for e in self.ring.scan(usize::MAX, |e| f.matches(e)) {
+            p.offer(&e);
+        }
+        p.finish()
+    }
+
+    /// Facets of the matching events in memory (see [`explore::Facets`]).
+    pub fn facets(&self, f: &EventFilter, mut acc: explore::Facets) -> explore::Facets {
+        self.ring.scan(usize::MAX, |e| {
+            if f.matches(e) {
+                acc.offer(e);
+            }
+            false
+        });
+        acc
     }
 
     /// Every event currently held in memory, newest first.
