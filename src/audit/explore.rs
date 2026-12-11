@@ -10,6 +10,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
+/// Shortest time axis of a histogram derived from the events themselves.
+const MIN_HIST_SPAN_MS: u64 = 10 * 60 * 1000;
+
 /// Largest page read from the audit log on disk (memory pages are capped by the ring size).
 pub const MAX_LIMIT: usize = 500;
 /// Largest offset (deep pages on disk would hold too many events).
@@ -284,8 +287,13 @@ impl Facets {
         let (from, to) = match self.fixed() {
             Some(w) => w,
             None if self.total > 0 => {
-                let from = self.from_ms.unwrap_or(self.first_ms);
+                let mut from = self.from_ms.unwrap_or(self.first_ms);
                 let to = self.to_ms.unwrap_or(self.last_ms).max(from + 1);
+                // Events within a few seconds (or a single one) still get a readable time axis:
+                // the window is at least ten minutes, ending at the newest event.
+                if self.from_ms.is_none() && to - from < MIN_HIST_SPAN_MS {
+                    from = to.saturating_sub(MIN_HIST_SPAN_MS);
+                }
                 (from, to)
             }
             None => (0, 0),
@@ -380,6 +388,7 @@ mod tests {
             country: Some("DE".into()),
             asn: Some(14061),
             as_org: Some("DigitalOcean".into()),
+            loc: None,
             service: None,
             forensics: None,
         })
@@ -463,8 +472,22 @@ mod tests {
             f.offer(&ev(i, Action::Challenge));
         }
         let v = f.finish(10);
-        assert_eq!(v["histogram"]["from_ms"], 1_000);
+        // 70 ms of events: the axis is widened to the minimum span, ending at the newest event.
+        assert_eq!(
+            v["histogram"]["from_ms"],
+            1_070u64.saturating_sub(MIN_HIST_SPAN_MS)
+        );
         assert_eq!(v["histogram"]["to_ms"], 1_070);
+        // A long enough span keeps the events' own window.
+        let mut f = Facets::new(&["action".to_string()], None, None, 4);
+        for t in [5_000_000u64, 5_000_000 + 2 * MIN_HIST_SPAN_MS] {
+            let mut e = (*ev(0, Action::Challenge)).clone();
+            e.ts_ms = t;
+            f.offer(&Arc::new(e));
+        }
+        let v = f.finish(10);
+        assert_eq!(v["histogram"]["from_ms"], 5_000_000);
+        assert_eq!(v["histogram"]["to_ms"], 5_000_000 + 2 * MIN_HIST_SPAN_MS);
         assert_eq!(v["facets"]["action"]["values"][0]["value"], "challenge");
         let empty = Facets::new(&[], None, None, 4).finish(10);
         assert_eq!(empty["total"], 0);

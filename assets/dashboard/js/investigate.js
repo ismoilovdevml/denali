@@ -6,7 +6,7 @@
 // through h() (textContent / setAttribute), never as HTML.
 import {
   h, mount, icon, api, qs, toast, can, cannotText, copyText, fmtInt, fmtNum, fmtTime, fmtAgo, fmtUs, fmtMs,
-  catLabel, countryName, eventBadge, eventLabel, eventTitle, midTrunc, CATEGORY, ACTION_LABEL, store, confirmBox,
+  catLabel, countryName, eventBadge, eventLabel, eventTitle, midTrunc, CATEGORY, ACTION_LABEL, store, confirmBox, flag,
 } from './lib.js';
 import { histChart } from './charts.js';
 
@@ -363,9 +363,62 @@ function decisionPath(ev) {
   h('li', { class: 'pass' }, h('b', { text: 'Outcome' }), ` · score ${ev.score} → ${eventLabel(ev)}${ev.monitored ? ' (monitor mode let it through)' : ''}`));
 }
 
+/** Percent-decoding as the WAF sees it (up to three rounds; `+` is a space in the query only). */
+function decodeAll(text, plusIsSpace) {
+  let out = String(text || '');
+  for (let i = 0; i < 3; i++) {
+    let next = plusIsSpace ? out.replace(/\+/g, ' ') : out;
+    try { next = decodeURIComponent(next); } catch { next = next.replace(/%([0-9a-f]{2})/gi, (m, x) => String.fromCharCode(parseInt(x, 16))); }
+    if (next === out) break;
+    out = next;
+  }
+  return out;
+}
+// Invisible and control characters are shown as <U+2028> so a hidden separator cannot hide a payload.
+const HIDDEN = /[\u0000-\u001f\u007f-\u009f\u00ad\u200b-\u200f\u2028\u2029\u202a-\u202e\u2060-\u2064\ufeff]/g;
+const hiddenCount = (t) => (String(t || '').match(HIDDEN) || []).length;
+/** Text with hidden characters made visible and the matched evidence (if found) highlighted. */
+function revealed(text, evidence) {
+  const t = String(text || '');
+  const out = [];
+  let mark = null;
+  const ev = String(evidence || '').trim();
+  if (ev.length >= 3) {
+    const i = t.toLowerCase().indexOf(ev.toLowerCase());
+    if (i >= 0) mark = [i, i + ev.length];
+  }
+  const pushText = (s, marked) => {
+    let last = 0;
+    for (const m of s.matchAll(HIDDEN)) {
+      if (m.index > last) out.push(marked ? h('mark', { text: s.slice(last, m.index) }) : s.slice(last, m.index));
+      out.push(h('span', { class: 'ctl', title: 'Invisible character', text: `U+${m[0].charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}` }));
+      last = m.index + m[0].length;
+    }
+    if (last < s.length) out.push(marked ? h('mark', { text: s.slice(last) }) : s.slice(last));
+  };
+  if (mark) { pushText(t.slice(0, mark[0]), false); pushText(t.slice(mark[0], mark[1]), true); pushText(t.slice(mark[1]), false); } else pushText(t, false);
+  return h('span', { class: 'mono revealed' }, out);
+}
+/** What triggered: per finding the rule, where it matched, the matched text, and the request part decoded. */
+function whyBlock(ev) {
+  const fs = [...(ev.findings || [])].sort((a, b) => b.score - a.score);
+  const loc = (l) => (l ? (l.name != null ? `${l.kind} · ${l.name}` : l.kind) : '');
+  const partOf = (l) => (!l ? null : l.kind === 'path' ? ['Path', ev.path, false] : l.kind === 'query' ? ['Query', ev.query, true] : null);
+  if (!fs.length) {
+    return h('p', { class: 'muted', text: ev.action === 'allow' ? 'No findings: the request was allowed.' : `No findings recorded for this ${eventLabel(ev).toLowerCase()} request (a ban, deny list or rate limit decides before any rule matches).` });
+  }
+  return h('div', { class: 'col gap8' }, fs.map((f) => {
+    const part = partOf(f.location);
+    return h('div', { class: 'finding' },
+      h('div', { class: 'row wrap between' }, h('div', { class: 'row wrap' }, pivot('rule', f.rule_id), pivot('category', f.category)), h('span', { class: 'small muted', text: `+${f.score} · ${loc(f.location)}` })),
+      f.message ? h('div', { class: 'small', text: f.message }) : null,
+      f.evidence ? h('div', { class: 'evidence' }, h('span', { class: 'small muted', text: 'Matched: ' }), revealed(f.evidence)) : null,
+      part && part[1] && decodeAll(part[1], part[2]) !== part[1] && decodeAll(part[1], part[2]) !== String(f.evidence || '') ? h('div', { class: 'evidence' }, h('span', { class: 'small muted', text: `${part[0]}, decoded: ` }), revealed(decodeAll(part[1], part[2]), decodeAll(f.evidence || '', part[2]))) : null);
+  }));
+}
+
 function renderEvent(body, ev) {
   const json = JSON.stringify(ev, null, 2);
-  const loc = (l) => (l ? (l.name != null ? `${l.kind}: ${l.name}` : l.kind) : '');
   mount(body,
     h('div', { class: 'row wrap between' }, h('div', { class: 'row' }, eventBadge(ev), h('b', { text: eventTitle(ev) })), h('span', { class: 'mono small muted', text: ev.id })),
     h('div', { class: 'row wrap' },
@@ -375,11 +428,12 @@ function renderEvent(body, ev) {
       h('button', { class: 'btn sm primary', type: 'button', dataset: { need: 'manage_rules' }, title: 'Open the rule builder prefilled from this event: allow it, or skip the triggering rule on this path', onclick: () => { closeDrawer(); app.navigate('rules', { exception: ev.id }); } }, 'Create exception…'),
       h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => { closeDrawer(); app.navigate('rules', { ip: ev.client_ip }); } }, 'Rule for this IP…'),
       h('button', { class: 'btn sm danger', type: 'button', dataset: { need: 'manage_bans' }, onclick: () => banIps([ev.client_ip], `event ${ev.id}`) }, 'Ban IP…')),
+    h('section', null, h('h3', { text: `Why · ${(ev.findings || []).length} finding${(ev.findings || []).length === 1 ? '' : 's'}, score ${ev.score}` }), whyBlock(ev)),
     h('section', null, h('h3', { text: 'Source' }), kv([
       ['Client IP', pivot('ip', ev.client_ip)],
-      ev.country ? ['Country', pivot('country', ev.country)] : null,
+      ev.country ? ['Country', h('span', { class: 'row' }, flag(ev.country), pivot('country', ev.country), ev.loc && ev.loc.city ? h('span', { class: 'muted small', text: ev.loc.city }) : null)] : null,
       ev.asn ? ['Network', pivot('asn', String(ev.asn), { extra: ev.as_org })] : null,
-      ['JA4', ev.ja4 ? pivot('ja4', ev.ja4) : '—', true],
+      ['JA4', ev.ja4 ? pivot('ja4', ev.ja4) : h('span', { class: 'muted', title: 'Denali sees the TLS handshake only when it terminates TLS itself; behind a proxy set [server] proxy_tls_headers', text: '— (TLS ends before Denali)' }), true],
       ['User agent', ev.user_agent ? pivot('ua', ev.user_agent) : '—', true],
       ev.service ? ['Client class', `Internal service · ${ev.service}`] : null,
       ev.forensics && (ev.forensics.intel || []).length ? ['Threat feeds', h('span', { class: 'row wrap' }, ev.forensics.intel.map((t) => pivot('intel', t)))] : null,
@@ -389,7 +443,10 @@ function renderEvent(body, ev) {
       ['Method', pivot('method', ev.method)],
       ['Host', ev.host ? pivot('host', ev.host) : '—'],
       ['Path', pivot('path', ev.path)],
+      decodeAll(ev.path, false) !== ev.path ? ['Path, decoded', revealed(decodeAll(ev.path, false)), true] : null,
       ['Query', ev.query || '—', true],
+      ev.query && decodeAll(ev.query, true) !== ev.query ? ['Query, decoded', revealed(decodeAll(ev.query, true)), true] : null,
+      hiddenCount(decodeAll(ev.path, false) + decodeAll(ev.query, true)) ? ['Hidden characters', h('span', { class: 'warn-t', text: `${hiddenCount(decodeAll(ev.path, false) + decodeAll(ev.query, true))} invisible or control characters after decoding` })] : null,
       ['Body bytes', fmtInt(ev.bytes_in)],
     ])),
     h('section', null, h('h3', { text: 'Decision path' }), decisionPath(ev)),
@@ -412,12 +469,6 @@ function renderEvent(body, ev) {
       h('div', { class: 'table-wrap' }, h('table', { class: 'headers' }, h('tbody', null, ev.forensics.headers.map(([k, v]) => h('tr', null, h('td', { class: 'mono small nowrap', text: k }), h('td', { class: 'mono small', text: v })))))),
       h('p', { class: 'small muted', text: 'Credentials are replaced with [REDACTED] when captured (Authorization keeps its scheme, cookies their names).' })) : null,
     /\[REDACTED\]/.test(JSON.stringify([ev.query, (ev.findings || []).map((f) => f.evidence)])) ? h('p', { class: 'notice', role: 'note', text: 'Credentials in this request were replaced with [REDACTED] before it was stored.' }) : null,
-    h('section', null, h('h3', { text: `Findings (${(ev.findings || []).length})` }),
-      (ev.findings || []).length ? h('div', { class: 'col' }, ev.findings.map((f) => h('div', { class: 'finding' },
-        h('div', { class: 'row wrap' }, pivot('rule', f.rule_id), pivot('category', f.category), h('span', { class: 'small muted', text: `score ${f.score} · ${loc(f.location)}` })),
-        f.message ? h('div', { text: f.message }) : null,
-        f.evidence ? h('div', { class: 'evidence', text: f.evidence }) : null)))
-        : h('p', { class: 'muted', text: 'No findings.' })),
     h('details', null, h('summary', { text: 'Raw JSON' }), h('pre', { class: 'code', text: json })));
 }
 
