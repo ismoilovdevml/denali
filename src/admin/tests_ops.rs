@@ -359,3 +359,90 @@ async fn console_changes_have_a_history_and_roll_back() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn rule_packs_and_staged_rules_from_the_console() {
+    let (st, base, c) = super::tests::start(Some(super::tests::TOKEN), |_| {}).await;
+    let (k, v) = super::tests::bearer();
+    let h = [(k, v.as_str()), ("content-type", "application/json")];
+    let call = |m: &'static str, p: &str, b: Option<&str>| {
+        let url = format!("{base}{p}");
+        let c = c.clone();
+        let b = b.map(str::to_string);
+        async move { super::tests::call(&c, m, &url, &h, b.as_deref()).await }
+    };
+    // Packs: off by default, switched on in the console, listed with their signatures.
+    let r = call("GET", "/api/rules", None).await.json();
+    let edge = r["packs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "edge")
+        .unwrap()
+        .clone();
+    assert_eq!(edge["enabled"], false);
+    assert!(edge["signatures"].as_u64().unwrap() >= 5);
+    assert!(
+        r["detect"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "vp-edge-004" && d["cve"] == "CVE-2022-1388")
+    );
+    let r = call("PUT", "/api/detect/packs/edge", Some(r#"{"enabled":true}"#)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(st.cfg.load().detect.packs.iter().any(|p| p == "edge"));
+    let cat = st.detect.load().catalog();
+    assert!(cat.iter().find(|d| d.id == "vp-edge-004").unwrap().enabled);
+    assert_eq!(
+        call("PUT", "/api/detect/packs/nope", Some(r#"{"enabled":true}"#))
+            .await
+            .status,
+        404
+    );
+    // Back to the file value: no override left.
+    call(
+        "PUT",
+        "/api/detect/packs/edge",
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert!(st.overrides.lock().packs.is_empty());
+
+    // A staged rule: 24 h at 0 %, then promoted.
+    let r = call(
+        "POST",
+        "/api/rules",
+        Some(r#"{"rule":{"id":"stg","action":"block","score":5,"paths":["/stg"],"staged_percent":0},"stage_hours":24}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let row = |j: &serde_json::Value| {
+        j["custom"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["id"] == "stg")
+            .unwrap()
+            .clone()
+    };
+    let until = row(&r.json())["staged_until_ms"].as_u64().unwrap();
+    assert!(until > crate::core::now_ms() + 23 * 3_600_000);
+    assert_eq!(
+        call(
+            "POST",
+            "/api/rules",
+            Some(r#"{"rule":{"id":"bad","action":"block","paths":["/b"]},"stage_hours":9999}"#)
+        )
+        .await
+        .status,
+        400
+    );
+    let r = call("POST", "/api/rules/stg/promote", None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(row(&r.json())["staged_until_ms"].is_null());
+    assert_eq!(
+        call("POST", "/api/rules/stg/promote", None).await.status,
+        409
+    );
+}

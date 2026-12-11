@@ -583,6 +583,7 @@ pub fn rules(st: &AppState) -> Value {
                 "rule": r,
                 "toml": rule_toml(r),
                 "hits": st.audit.rule_hits(&id),
+                "staged_until_ms": r.staged_until_ms.filter(|u| *u > crate::core::now_ms()),
             })
         })
         .collect();
@@ -590,6 +591,21 @@ pub fn rules(st: &AppState) -> Value {
     json!({
         "detect": st.detect.load().catalog(),
         "detect_config": cfg.detect,
+        "packs": crate::detect::packs::PACKS.iter().map(|p| {
+            let ids: Vec<&str> = crate::detect::packs::SIGS
+                .iter()
+                .filter(|s| s.pack == p.name)
+                .map(|s| s.id)
+                .collect();
+            json!({
+                "name": p.name,
+                "description": p.description,
+                "enabled": crate::detect::packs::pack_on(&cfg.detect.packs, p.name),
+                "signatures": ids.len(),
+                "hits": ids.iter().map(|id| st.audit.rule_hits(id)).sum::<u64>(),
+                "console": st.overrides.lock().packs.get(p.name),
+            })
+        }).collect::<Vec<_>>(),
         "custom": custom,
         "rate_limits": {
             "enabled": b.enabled && b.rate_limit_enabled,
@@ -615,6 +631,23 @@ pub fn rules(st: &AppState) -> Value {
 #[derive(Deserialize)]
 pub struct RuleBody {
     rule: RuleConfig,
+    /// Staged rollout: hours (1-720) the rule applies only to `rule.staged_percent` of clients.
+    #[serde(default)]
+    stage_hours: Option<u64>,
+}
+
+/// Apply `stage_hours` to a rule from the console.
+fn stage(r: &mut RuleConfig, hours: Option<u64>) -> Result<(), String> {
+    if r.staged_percent > 100 {
+        return Err("staged_percent must be 0 to 100".into());
+    }
+    match hours {
+        Some(0) => r.staged_until_ms = None,
+        Some(h) if h <= 720 => r.staged_until_ms = Some(crate::core::now_ms() + h * 3_600_000),
+        Some(_) => return Err("stage_hours must be 1 to 720 (30 days)".into()),
+        None => {}
+    }
+    Ok(())
 }
 
 pub async fn create_rule(st: &Arc<AppState>, req: Request<Incoming>, actor: &str) -> Resp {
@@ -623,10 +656,13 @@ pub async fn create_rule(st: &Arc<AppState>, req: Request<Incoming>, actor: &str
         Ok(b) => b,
         Err(r) => return r,
     };
-    let r = match clean_rule(b.rule) {
+    let mut r = match clean_rule(b.rule) {
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e),
     };
+    if let Err(e) = stage(&mut r, b.stage_hours) {
+        return err(StatusCode::BAD_REQUEST, &e);
+    }
     if let Some(sc) = &sc
         && let Err(e) = super::scope::check_hosts(sc, "rule", &r.hosts)
     {
@@ -685,10 +721,20 @@ pub async fn update_rule(
             "the rule id cannot change; duplicate the rule to make one with a new id",
         );
     }
-    let r = match clean_rule(rule) {
+    let mut r = match clean_rule(rule) {
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e),
     };
+    if b.stage_hours.is_none() {
+        // An edit without stage_hours keeps the rule's rollout (end it with promote).
+        if let Some(old) = st.overrides.lock().rules.iter().find(|x| x.id == id) {
+            r.staged_until_ms = old.staged_until_ms;
+            r.staged_percent = old.staged_percent;
+        }
+    }
+    if let Err(e) = stage(&mut r, b.stage_hours) {
+        return err(StatusCode::BAD_REQUEST, &e);
+    }
     if let Some(sc) = &sc
         && let Err(e) = super::scope::check_hosts(sc, "rule", &r.hosts)
     {
@@ -1662,6 +1708,78 @@ pub async fn toggle_detect_rule(
                     "detect_rule_toggle",
                     json!({ "id": id, "enabled": b.enabled }),
                 )
+                .await;
+            json_ok(&rules(st))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// `PUT /api/detect/packs/{name}` `{"enabled": bool}`: switch a managed rule pack.
+pub async fn set_pack(st: &Arc<AppState>, name: &str, req: Request<Incoming>, actor: &str) -> Resp {
+    #[derive(Deserialize)]
+    struct B {
+        enabled: bool,
+    }
+    let b: B = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let Some(p) = crate::detect::packs::PACKS.iter().find(|p| p.name == name) else {
+        return err(StatusCode::NOT_FOUND, "no rule pack with this name");
+    };
+    let file_on = crate::detect::packs::pack_on(&st.base_cfg.load().detect.packs, p.name);
+    let res = st.update_overrides_by(actor, "rule pack switched", |o| {
+        if b.enabled == file_on {
+            o.packs.remove(p.name);
+        } else {
+            o.packs.insert(p.name.to_string(), b.enabled);
+        }
+    });
+    match res {
+        Ok(()) => {
+            st.audit
+                .record_admin(
+                    actor,
+                    "rule_pack",
+                    json!({ "pack": p.name, "enabled": b.enabled }),
+                )
+                .await;
+            json_ok(&rules(st))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// `POST /api/rules/{id}/promote`: end a console rule's staged rollout now (full action).
+pub async fn promote_rule(st: &Arc<AppState>, id: &str, actor: &str) -> Resp {
+    let staged = st
+        .overrides
+        .lock()
+        .rules
+        .iter()
+        .find(|r| r.id == id)
+        .map(|r| r.staged_until_ms.is_some());
+    match staged {
+        None => {
+            return err(
+                StatusCode::NOT_FOUND,
+                "only rules created in the console can be promoted here; edit denali.toml for the others",
+            );
+        }
+        Some(false) => return err(StatusCode::CONFLICT, "this rule is not staged"),
+        Some(true) => {}
+    }
+    let res = st.update_overrides_by(actor, "rule promoted", |o| {
+        if let Some(r) = o.rules.iter_mut().find(|r| r.id == id) {
+            r.staged_until_ms = None;
+            r.staged_percent = 0;
+        }
+    });
+    match res {
+        Ok(()) => {
+            st.audit
+                .record_admin(actor, "rule_promote", json!({ "id": id }))
                 .await;
             json_ok(&rules(st))
         }

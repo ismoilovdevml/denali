@@ -226,6 +226,7 @@ pub fn check_target(
         let id = rest
             .strip_suffix("/toggle")
             .or_else(|| rest.strip_suffix("/move"))
+            .or_else(|| rest.strip_suffix("/promote"))
             .unwrap_or(rest);
         let id = super::percent_decode(id);
         let cfg = st.cfg.load();

@@ -152,6 +152,14 @@ it follows the largest `inspect_body_bytes` here, so compressed bodies get the s
 | `countries` | `[]` | ISO country codes (needs [geoip]); unknown country never matches. |
 | `asns` | `[]` | Autonomous system numbers (needs [geoip] asn_db). |
 | `feeds` | `[]` | Threat feeds (`[[intel.feed]]` names) that must list the client IP; any one matches. |
+| `staged_until_ms` | unset | Staged rollout: until this time (Unix ms) the rule's block or challenge, and its score, apply only to `staged_percent` of clients; for the others the match is logged with score 0 and the message starts with `[staged, logged only]`. Afterwards the rule applies to everyone. |
+| `staged_percent` | `0` | Share of clients (0-100) the action applies to while staged, chosen by a hash of the rule id and client IP, so a client gets the same outcome every time and on every node. 0 = log only. |
+
+In the console, "Roll out: staged for 6 h / 24 h / 3 days / 7 days" with "log only" or "act on 10 / 25 /
+50 % of clients" sets these (`POST /api/rules` with `"stage_hours"`); the rule shows "staged" and
+a **Promote now** button (`POST /api/rules/{id}/promote`) ends the stage early. The matched requests
+are in the events explorer under `rule=<id>`, so the false positives can be checked before the rule
+blocks anyone.
 
 ## `[detect]`
 
@@ -169,6 +177,31 @@ it follows the largest `inspect_body_bytes` here, so compressed bodies get the s
 | `exclusion` | `[]` | Per-path false-positive tuning, see `[[detect.exclusion]]`. |
 | `upload_block_extensions` | `["php", "php3", "php4", "php5", "php6", "php7", "php8", "phtml", "phar", "pht", "phps", "pgif", "shtml", "htaccess", "jsp", "jspx", "jspf", "jsw", "jsv", "asp", "aspx", "ashx", "asmx", "asa", "cer", "cdx", "cgi", "pl", "war"]` | Multipart file names with any of these extensions are blocked (`upload-001`); double extensions (`x.php.jpg`) and NUL / `;` / `::$DATA` / trailing-dot tricks are unwrapped. The default lists types a web server runs from an upload directory. `py`, `sh` and `jar` are not in it (ordinary attachments on developer, LMS and support portals); to block them again, repeat the list with them added, e.g. `upload_block_extensions = ["php", ..., "war", "py", "sh", "jar"]`. Web-shell content in an upload (`rce-*`) is checked whatever the extension. |
 | `upload_dirs` | `["/uploads/", "/upload/", "/files/", "/images/", "/static/", "/media/", "/wp-content/uploads/"]` | Directories that hold user files: requesting a server-side script there is blocked (`upload-002`). |
+| `packs` | `[]` | Managed rule packs to turn on: `java`, `atlassian`, `php`, `wordpress`, `drupal`, `nodejs`, `edge`, `apache`, or `all`. |
+
+### Managed rule packs
+
+Virtual patches for CVEs that are exploited in the wild, grouped by product. Each signature
+(`vp-<pack>-NNN`, with its CVE in the catalog and in the finding's message) matches the
+exploit's distinctive request: the vulnerable endpoint together with the parameter, header or
+encoding the exploit needs (for example `vp-edge-004`, CVE-2022-1388: `/mgmt/tm/util/bash`;
+`vp-java-001`, Spring4Shell: a `class.module.classLoader.*` parameter). Ordinary requests to the
+same product do not match, so a pack can stay on in front of applications that do not run it.
+
+| Pack | Covers |
+|---|---|
+| `java` | Spring4Shell, Spring Cloud Function and Gateway SpEL, Struts 2 OGNL (Content-Type and `.action` parameters) |
+| `atlassian` | Confluence OGNL in the URL (CVE-2022-26134), setup reset (CVE-2023-22515), page variables (CVE-2021-26084), text-inline.vm (CVE-2023-22527) |
+| `php` | PHPUnit eval-stdin, ThinkPHP invokefunction, Laravel Ignition, PHP-CGI soft hyphen (CVE-2024-4577) |
+| `wordpress` | WP File Manager connector, XML-RPC `system.multicall` |
+| `drupal` | Drupalgeddon 2 render arrays |
+| `nodejs` | Next.js middleware bypass (CVE-2025-29927) |
+| `edge` | Citrix ADC traversal, FortiOS traversal and auth bypass, F5 iControl bash, Ivanti Connect Secure, PAN-OS GlobalProtect SESSID, vCenter vROps upload, Workspace ONE SSTI, MOVEit, Exchange ProxyShell and ProxyLogon |
+| `apache` | Apache 2.4.49/50 encoded traversal, mod_proxy unix-socket SSRF |
+
+Signatures score as critical (5), so they block at the default threshold; `disabled_rules`,
+`[[detect.exclusion]]` and the console's per-rule switch work on them like on any rule. The console
+(Rules → Detection engine) switches packs on and off without editing the file.
 
 ## `[[detect.exclusion]]`
 

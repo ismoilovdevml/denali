@@ -60,6 +60,18 @@ pub struct RuleConfig {
     pub asns: Vec<u32>,
     /// Threat feeds (`[[intel.feed]]` names) that must list the client IP; any one matches.
     pub feeds: Vec<String>,
+    /// Staged rollout: until this time (Unix ms) the rule's block or challenge applies only to
+    /// `staged_percent` of clients (chosen by IP, so a client sees the same outcome every time);
+    /// for the others the match is only logged, with score 0. Afterwards the rule applies fully.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staged_until_ms: Option<u64>,
+    /// Share of clients (0-100) the action applies to while staged; 0 = log only.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub staged_percent: u8,
+}
+
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 struct Rule {
@@ -80,6 +92,23 @@ struct Rule {
     countries: Vec<String>,
     asns: Vec<u32>,
     feeds: Vec<String>,
+    staged_until_ms: Option<u64>,
+    staged_percent: u8,
+}
+
+/// Stable 0-99 bucket of a client for a rule's staged rollout.
+pub fn rollout_bucket(rule: &str, ip: IpAddr) -> u8 {
+    // FNV-1a over the rule id and the address: stable across restarts and nodes.
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let octets: Vec<u8> = match ip {
+        IpAddr::V4(a) => a.octets().to_vec(),
+        IpAddr::V6(a) => a.octets().to_vec(),
+    };
+    for b in rule.bytes().chain(octets) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    (h % 100) as u8
 }
 
 #[derive(Debug, Default)]
@@ -205,6 +234,8 @@ impl RuleSet {
                 countries: r.countries.iter().map(|c| c.to_ascii_uppercase()).collect(),
                 asns: r.asns.clone(),
                 feeds: r.feeds.iter().map(|f| f.to_ascii_lowercase()).collect(),
+                staged_until_ms: r.staged_until_ms,
+                staged_percent: r.staged_percent.min(100),
                 id,
             });
         }
@@ -255,19 +286,28 @@ impl RuleSet {
                 out.action = None;
                 return out;
             }
+            // Staged: outside the rollout share the match is only recorded.
+            let held = r.staged_until_ms.is_some_and(|u| crate::core::now_ms() < u)
+                && rollout_bucket(&r.id, ip) >= r.staged_percent;
+            let msg = if r.description.is_empty() {
+                "custom rule matched"
+            } else {
+                r.description.as_str()
+            };
             out.findings.push(Finding {
                 rule_id: r.id.clone(),
                 category: Category::Custom,
-                score: r.score,
+                score: if held { 0 } else { r.score },
                 location: Location::Path,
                 evidence: truncate(decoded_path, 120),
-                message: if r.description.is_empty() {
-                    "custom rule matched".into()
+                message: if held {
+                    format!("[staged, logged only] {msg}")
                 } else {
-                    r.description.clone()
+                    msg.to_string()
                 },
             });
             if let Some(a) = r.action {
+                let a = if held { a.min(Action::Log) } else { a };
                 out.action = Some(out.action.map_or(a, |cur| cur.max(a)));
             }
         }
@@ -518,5 +558,55 @@ mod tests {
                 .action,
             Some(Action::Block)
         );
+    }
+
+    #[test]
+    fn staged_rollout_applies_to_a_stable_share_of_clients() {
+        let mk = |until: Option<u64>, pct: u8| {
+            RuleSet::compile(
+                &[RuleConfig {
+                    id: "new-block".into(),
+                    action: Some(Action::Block),
+                    score: 5,
+                    paths: vec!["/x".into()],
+                    staged_until_ms: until,
+                    staged_percent: pct,
+                    ..Default::default()
+                }],
+                &AccessConfig::default(),
+            )
+            .unwrap()
+        };
+        let m = http::Method::GET;
+        let u: http::Uri = "/x".parse().unwrap();
+        let h = http::HeaderMap::new();
+        let geo = GeoInfo::default();
+        let later = crate::core::now_ms() + 3_600_000;
+        let run = |rs: &RuleSet, ip: &str| rs.evaluate(&view(ip, &m, &u, &h), "/x", &geo);
+        // 0 %: every client is only logged, score 0, marked staged.
+        let rs = mk(Some(later), 0);
+        for i in 0..50 {
+            let o = run(&rs, &format!("198.51.100.{i}"));
+            assert_eq!(o.action, Some(Action::Log));
+            assert_eq!(o.findings[0].score, 0);
+            assert!(o.findings[0].message.starts_with("[staged"));
+        }
+        // 30 %: about 30 of 1000 clients in 100 are blocked, and the same ones every time.
+        let rs = mk(Some(later), 30);
+        let blocked: Vec<String> = (0..1000)
+            .map(|i| format!("10.{}.{}.1", i / 250, i % 250))
+            .filter(|ip| run(&rs, ip).action == Some(Action::Block))
+            .collect();
+        assert!((200..400).contains(&blocked.len()), "{}", blocked.len());
+        for ip in &blocked {
+            assert_eq!(run(&rs, ip).action, Some(Action::Block));
+            assert!(rollout_bucket("new-block", ip.parse().unwrap()) < 30);
+        }
+        // Stage over (or never staged): everyone.
+        for rs in [mk(Some(1), 0), mk(None, 0)] {
+            let o = run(&rs, "198.51.100.1");
+            assert_eq!(o.action, Some(Action::Block));
+            assert_eq!(o.findings[0].score, 5);
+        }
     }
 }

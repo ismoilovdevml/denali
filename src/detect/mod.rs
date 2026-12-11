@@ -12,6 +12,7 @@ mod extract;
 mod lfi;
 mod misc;
 mod normalize;
+pub mod packs;
 mod prompt;
 mod protocol;
 mod rce;
@@ -69,6 +70,9 @@ pub struct DetectConfig {
     /// Directories that hold user files: requesting a server-side script there is blocked
     /// (`upload-002`).
     pub upload_dirs: Vec<String>,
+    /// Managed rule packs (virtual patches for known CVEs) to turn on: `java`, `atlassian`,
+    /// `php`, `wordpress`, `drupal`, `nodejs`, `edge`, `apache`, or `all`.
+    pub packs: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,6 +123,7 @@ impl Default for DetectConfig {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            packs: vec![],
         }
     }
 }
@@ -132,6 +137,12 @@ pub struct RuleInfo {
     pub description: String,
     /// False when switched off by `disabled_rules` or above the configured paranoia level.
     pub enabled: bool,
+    /// Managed pack of a virtual-patch signature.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pack: Option<&'static str>,
+    /// CVE a virtual patch covers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cve: Option<&'static str>,
 }
 
 /// A raw analyzer match: byte offsets into the value's lowercase (== normalized) text.
@@ -530,6 +541,8 @@ struct CompiledExclusion {
     hosts: Vec<String>,
     /// Indexed by `Rule as usize`.
     rules: Vec<bool>,
+    /// The rule-id globs, for ids outside the static catalog (managed packs).
+    patterns: Vec<String>,
     locations: Vec<(LocKind, Option<String>)>,
 }
 
@@ -544,6 +557,7 @@ impl CompiledExclusion {
             .iter()
             .map(|r| pats.iter().any(|p| glob(p, r.def().id)))
             .collect();
+        let patterns = pats.clone();
         let locations = x
             .locations
             .iter()
@@ -585,8 +599,14 @@ impl CompiledExclusion {
                 .filter(|h| !h.is_empty())
                 .collect(),
             rules,
+            patterns,
             locations,
         }
+    }
+
+    /// [`covers`](Self::covers) for a rule id outside the static catalog.
+    fn covers_id(&self, id: &str, loc: &Location) -> bool {
+        self.patterns.iter().any(|p| glob(p, id)) && self.covers_location(loc)
     }
 
     fn applies(&self, path: &str, host: &str) -> bool {
@@ -599,9 +619,10 @@ impl CompiledExclusion {
     }
 
     fn covers(&self, rule: Rule, loc: &Location) -> bool {
-        if !self.rules[rule as usize] {
-            return false;
-        }
+        self.rules[rule as usize] && self.covers_location(loc)
+    }
+
+    fn covers_location(&self, loc: &Location) -> bool {
         if self.locations.is_empty() {
             return true;
         }
@@ -677,6 +698,8 @@ impl Ctx<'_> {
 
 pub struct Engine {
     cfg: DetectConfig,
+    /// Signatures of the enabled managed packs.
+    packs: Vec<packs::Compiled>,
     /// Indexed by `Rule as usize`.
     enabled: Vec<bool>,
     exclusions: Vec<CompiledExclusion>,
@@ -734,6 +757,7 @@ impl Engine {
                 ..cfg.clone()
             },
             enabled,
+            packs: packs::compile(&cfg.packs, &cfg.disabled_rules),
             exclusions: cfg.exclusion.iter().map(CompiledExclusion::new).collect(),
             uploads: upload::Uploads::new(&cfg.upload_block_extensions, &cfg.upload_dirs),
             llm_paths: cfg
@@ -880,6 +904,20 @@ impl Engine {
             );
         }
         self.upload_checks(&ctx, &path, &collected, &mut findings);
+        if !self.packs.is_empty() {
+            let raw = normalize::percent_decode(req.path.as_bytes(), false);
+            let once = String::from_utf8_lossy(&raw);
+            for p in &self.packs {
+                if let Some(f) = p.check(req, &once, &collected)
+                    && !ctx
+                        .excl
+                        .iter()
+                        .any(|x| x.covers_id(&f.rule_id, &f.location))
+                {
+                    findings.push(f);
+                }
+            }
+        }
         let mut hits: Vec<Hit> = Vec::new();
         for item in &collected.items {
             if ctx.out_of_time() {
@@ -1216,8 +1254,20 @@ impl Engine {
                     paranoia: d.paranoia,
                     description: d.description.to_string(),
                     enabled: self.on(*r),
+                    pack: None,
+                    cve: None,
                 }
             })
+            .chain(packs::SIGS.iter().map(|s| RuleInfo {
+                id: s.id.to_string(),
+                category: s.category,
+                score: s.score,
+                paranoia: 1,
+                description: s.description.to_string(),
+                enabled: self.packs.iter().any(|c| c.def.id == s.id),
+                pack: Some(s.pack),
+                cve: (!s.cve.is_empty()).then_some(s.cve),
+            }))
             .collect()
     }
 }

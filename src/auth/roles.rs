@@ -135,6 +135,7 @@ pub const ENDPOINTS: &[EndpointRule] = &[
     ep("PUT", "/api/rules/*", Action::ManageRules),
     ep("POST", "/api/rules/*", Action::ManageRules),
     ep("PUT", "/api/detect/rules/*", Action::ManageRules),
+    ep("PUT", "/api/detect/packs/*", Action::ManageRules),
     ep("DELETE", "/api/rules/*", Action::ManageRules),
     ep("POST", "/api/exclusions", Action::ManageRules),
     ep("POST", "/api/exclusions/dry-run", Action::Analyze),

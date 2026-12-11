@@ -564,9 +564,17 @@ impl Admin {
                 let id = percent_decode(&p["/api/rules/".len()..p.len() - "/toggle".len()]);
                 console::toggle_rule(st, &id, req, &actor).await
             }
+            (&Method::POST, p) if p.starts_with("/api/rules/") && p.ends_with("/promote") => {
+                let id = percent_decode(&p["/api/rules/".len()..p.len() - "/promote".len()]);
+                console::promote_rule(st, &id, &actor).await
+            }
             (&Method::POST, p) if p.starts_with("/api/rules/") && p.ends_with("/move") => {
                 let id = percent_decode(&p["/api/rules/".len()..p.len() - "/move".len()]);
                 console::move_rule(st, &id, req, &actor).await
+            }
+            (&Method::PUT, p) if p.starts_with("/api/detect/packs/") => {
+                let name = percent_decode(&p["/api/detect/packs/".len()..]);
+                console::set_pack(st, &name, req, &actor).await
             }
             (&Method::PUT, p) if p.starts_with("/api/detect/rules/") => {
                 let id = percent_decode(&p["/api/detect/rules/".len()..]);

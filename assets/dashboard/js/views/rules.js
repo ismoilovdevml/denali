@@ -99,7 +99,7 @@ export function render(root, ctx, params) {
         h('span', { class: 'col gap4 grow' }, h('b', { class: 'ell', text: r.id }), h('span', { class: 'mono small muted ell', text: exprOf(r.rule) })),
         h('span', { class: 'col gap4', style: { 'align-items': 'flex-end' } },
           r.rule.action ? badge(r.rule.action, POLICY_LABEL[r.rule.action]) : h('span', { class: 'badge soft', text: `score +${r.rule.score}` }),
-          h('span', { class: 'small muted', text: `${fmtNum(r.hits)} hits · ${r.source === 'console' ? 'console' : 'denali.toml'}${r.enabled ? '' : ' · disabled'}` })));
+          h('span', { class: 'small muted', text: `${fmtNum(r.hits)} hits · ${r.source === 'console' ? 'console' : 'denali.toml'}${r.enabled ? '' : ' · disabled'}${r.staged_until_ms ? ' · staged' : ''}` })));
       b.addEventListener('click', () => { selected = r.id; editing = null; drawList(); drawEditor(); });
       return b;
     }) : h('p', { class: 'empty', text: 'No custom rules yet. Build one on the right; it is checked against recent traffic before you save it.' }));
@@ -181,6 +181,11 @@ export function render(root, ctx, params) {
             toast(`${r.id}: ${on ? 'enabled' : 'disabled'}`);
             drawList(); drawEditor();
           } }), ' ', h('span', { class: 'small muted', text: r.enabled ? 'enabled' : 'disabled: kept, not evaluated' })),
+          r.staged_until_ms ? [h('dt', { text: 'Rollout' }), h('dd', null,
+            h('span', { text: `staged until ${fmtTime(r.staged_until_ms, true)}: the action applies to ${r.rule.staged_percent || 0}% of clients, the rest are only logged. ` }),
+            r.source === 'console' ? h('button', { class: 'btn xs', type: 'button', dataset: { need: 'manage_rules' }, text: 'Promote now', onclick: async () => {
+              try { data = await api(`/api/rules/${encodeURIComponent(r.id)}/promote`, { method: 'POST' }); toast(`${r.id}: full action for everyone`); drawList(); drawEditor(); } catch (e) { toast(e.message, true); }
+            } }) : null)] : null,
           r.source === 'console' ? [h('dt', { text: 'Order' }), h('dd', null,
             h('button', { class: 'btn xs', type: 'button', dataset: { need: 'manage_rules' }, text: '↑ Earlier', onclick: () => move(r.id, 'up') }), ' ',
             h('button', { class: 'btn xs', type: 'button', dataset: { need: 'manage_rules' }, text: '↓ Later', onclick: () => move(r.id, 'down') }),
@@ -221,7 +226,18 @@ export function render(root, ctx, params) {
     const score = h('input', { type: 'number', min: 1, max: 100, value: draft.score, 'aria-label': 'Score to add', hidden: draft.action !== 'score', style: { width: '90px' } });
     score.addEventListener('input', () => { draft.score = score.value; runDry(); });
     const actions = radioGroup([['block', 'Block'], ['challenge', 'Challenge'], ['log', 'Log'], ['allow', 'Allow (skip all checks)'], ['score', 'Add to score']], draft.action,
-      (v) => { draft.action = v; score.hidden = v !== 'score'; runDry(); }, { cls: 'row wrap', label: 'Action', itemClass: () => 'pill-opt' });
+      (v) => { draft.action = v; score.hidden = v !== 'score'; rollout.hidden = !['block', 'challenge', 'score'].includes(v); runDry(); }, { cls: 'row wrap', label: 'Action', itemClass: () => 'pill-opt' });
+    // Staged rollout: block/challenge only part of the clients (or none) for a while, log the rest.
+    const stageSel = h('select', { 'aria-label': 'Rollout' },
+      [['0', 'At once'], ['6', 'Staged for 6 hours'], ['24', 'Staged for 24 hours'], ['72', 'Staged for 3 days'], ['168', 'Staged for 7 days']].map(([v, t]) => h('option', { value: v, text: t, selected: String(draft.stage_hours || 0) === v })));
+    const pctSel = h('select', { 'aria-label': 'Share of clients while staged' },
+      [['0', 'log only'], ['10', 'act on 10% of clients'], ['25', 'act on 25%'], ['50', 'act on 50%']].map(([v, t]) => h('option', { value: v, text: t, selected: String(draft.staged_percent || 0) === v })));
+    const rollout = h('div', { class: 'row wrap', hidden: !['block', 'challenge', 'score'].includes(draft.action) }, h('b', { class: 'small', text: 'Roll out' }), stageSel, pctSel,
+      h('span', { class: 'small muted', text: 'While staged, the other clients are only logged; then the rule applies to everyone.' }));
+    const syncPct = () => { pctSel.disabled = stageSel.value === '0'; };
+    stageSel.addEventListener('change', () => { draft.stage_hours = Number(stageSel.value); syncPct(); });
+    pctSel.addEventListener('change', () => { draft.staged_percent = Number(pctSel.value); });
+    syncPct();
     const toml = h('button', { class: 'btn', type: 'button', text: 'View as TOML' });
     toml.addEventListener('click', async () => {
       if (!tomlBox.hidden) { tomlBox.hidden = true; toml.textContent = 'View as TOML'; return; }
@@ -246,6 +262,7 @@ export function render(root, ctx, params) {
       h('div', { class: 'grid g-kpi' }, h('label', { class: 'field' }, h('span', { text: 'Rule id' }), id), h('label', { class: 'field' }, h('span', { text: 'Description' }), desc)),
       h('div', { class: 'col' }, h('b', { class: 'small', text: 'When the incoming request matches' }), conds, add),
       h('div', { class: 'col' }, h('b', { class: 'small', text: 'Then' }), h('div', { class: 'row wrap' }, actions, score)),
+      head ? null : rollout,
       dryBox,
       warn,
       h('div', { class: 'row wrap' }, save, cancel, toml, h('span', { class: 'small muted', text: editing ? 'Keeps the id and its place in the order; active immediately.' : 'Saved to the console overrides file and active immediately.' })),
@@ -269,9 +286,11 @@ export function render(root, ctx, params) {
             return;
           }
         }
+        const staged = !head && !rollout.hidden && Number(stageSel.value) > 0;
+        const body = (x) => (staged ? { rule: { ...x, staged_percent: Number(pctSel.value) }, stage_hours: Number(stageSel.value) } : { rule: x });
         const r = editing
-          ? await api('/api/rules/' + encodeURIComponent(editing), { method: 'PUT', json: { rule: { ...rule, id: editing } } })
-          : await api('/api/rules', { method: 'POST', json: { rule } });
+          ? await api('/api/rules/' + encodeURIComponent(editing), { method: 'PUT', json: body({ ...rule, id: editing }) })
+          : await api('/api/rules', { method: 'POST', json: body(rule) });
         data = r;
         toast(editing ? `Rule ${editing} updated` : `Rule ${rule.id} is active`);
         selected = editing || rule.id;
@@ -480,12 +499,26 @@ export function render(root, ctx, params) {
                   toast(`${r.id}: ${on ? 'on' : 'off'} everywhere`);
                   drawCatalog();
                 } }), ' ', h('button', { class: 'btn xs', type: 'button', dataset: { need: 'manage_rules' }, title: 'Skip this rule on one host (a detection exception)', text: 'Skip on a host…', onclick: () => skipOnHost(r.id) })]),
-              h('td', { class: 'small', text: r.description }))))))]);
+              h('td', { class: 'small', text: r.cve ? `${r.cve} · ${r.description}` : r.description }))))))]);
       }));
     };
     search.addEventListener('input', draw);
     if (params.catalog) { search.value = params.catalog; setTimeout(() => catalogBox.scrollIntoView({ block: 'start' }), 50); }
+    const packs = h('div', { class: 'col gap8' }, h('b', { class: 'small', text: 'Managed rule packs: virtual patches for exploited CVEs' }),
+      h('div', { class: 'table-wrap' }, h('table', null,
+        h('thead', null, h('tr', null, ['Pack', 'Covers', 'Signatures', 'Hits', 'State'].map((t, i) => h('th', { class: i === 2 || i === 3 ? 'right' : '', text: t })))),
+        h('tbody', null, (data.packs || []).map((p) => h('tr', null,
+          h('td', null, h('button', { class: 'linkbtn mono', type: 'button', title: 'Show its signatures', text: p.name, onclick: () => { search.value = `vp-${p.name === 'atlassian' ? 'atl' : p.name === 'wordpress' ? 'wp' : p.name === 'nodejs' ? 'node' : p.name}-`; draw(); } })),
+          h('td', { class: 'small', text: p.description }),
+          h('td', { class: 'right num', text: p.signatures }),
+          h('td', { class: 'right num' }, p.hits ? h('button', { class: 'linkbtn', type: 'button', text: fmtInt(p.hits), onclick: () => ctx.explore({ rule: 'vp-*' }) }) : '0'),
+          h('td', { class: 'nowrap' }, switchEl({ checked: p.enabled, label: `Rule pack ${p.name}`, onchange: async (on) => {
+            try { data = await api(`/api/detect/packs/${encodeURIComponent(p.name)}`, { method: 'PUT', json: { enabled: on } }); toast(`Pack ${p.name}: ${on ? 'on' : 'off'}`); } catch (e) { toast(e.message, true); }
+            drawCatalog();
+          } }), p.console != null ? h('span', { class: 'small muted', text: ' console' }) : null)))))),
+      h('p', { class: 'small muted', text: 'Each signature matches the exploit request of one CVE (endpoint plus the parameter, header or encoding it needs), so a pack is safe to keep on in front of other applications. Set [detect] packs = ["all"] to turn them on in denali.toml.' }));
     mount(catalogBox,
+      packs,
       h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Detection engine' }),
         h('p', { class: 'card-sub', text: `${data.detect.length} rules · paranoia ${dc.paranoia} of 4 · ${dc.enabled ? 'enabled' : 'disabled'} · blocks at score ${data.waf.block_threshold}. Change paranoia and disabled_rules in [detect].` })), search),
       box);

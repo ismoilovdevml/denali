@@ -63,6 +63,10 @@ pub struct Overrides {
     /// `[[rule]]`s of the file switched on or off in the console, by id (console rules carry
     /// their own `enabled`).
     pub rule_enabled: BTreeMap<String, bool>,
+    /// Managed rule packs switched on (true) or off (false) in the console; layered over
+    /// `[detect] packs`.
+    #[serde(default)]
+    pub packs: BTreeMap<String, bool>,
 }
 
 impl BotOverrides {
@@ -130,6 +134,7 @@ impl Overrides {
             && self.exclusions.is_empty()
             && self.detect_disabled.is_empty()
             && self.rule_enabled.is_empty()
+            && self.packs.is_empty()
     }
 
     /// Every value the console sets in place of a `denali.toml` value, with the file's value:
@@ -177,6 +182,14 @@ impl Overrides {
                 "Default AI crawler policy".into(),
                 json!(file.bot.ai_default_action),
                 json!(a),
+            );
+        }
+        for (name, on) in &self.packs {
+            item(
+                format!("pack/{name}"),
+                format!("Rule pack {name}"),
+                json!(crate::detect::packs::pack_on(&file.detect.packs, name)),
+                json!(on),
             );
         }
         for (name, a) in &b.ai_crawlers {
@@ -231,6 +244,9 @@ impl Overrides {
         if let Some(id) = key.strip_prefix("exclusion/") {
             return self.exclusions.remove(id).is_some();
         }
+        if let Some(name) = key.strip_prefix("pack/") {
+            return self.packs.remove(name).is_some();
+        }
         false
     }
 
@@ -270,6 +286,22 @@ impl Overrides {
             // The bot module matches names case-insensitively: drop any spelling from the file.
             bc.ai_crawlers.retain(|k, _| !k.eq_ignore_ascii_case(name));
             bc.ai_crawlers.insert(name.clone(), *action);
+        }
+        if !self.packs.is_empty() {
+            let p = &mut cfg.detect.packs;
+            // Spell out `all` so one pack can be switched off.
+            if p.iter().any(|x| x.eq_ignore_ascii_case("all")) {
+                *p = crate::detect::packs::PACKS
+                    .iter()
+                    .map(|d| d.name.to_string())
+                    .collect();
+            }
+            for (name, on) in &self.packs {
+                p.retain(|x| !x.eq_ignore_ascii_case(name));
+                if *on {
+                    p.push(name.clone());
+                }
+            }
         }
         for (id, off) in &self.detect_disabled {
             cfg.detect

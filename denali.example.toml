@@ -70,6 +70,7 @@ deny = []                               # CIDRs that are always blocked
 paranoia = 1                            # 1 = fewest false positives .. 4 = most aggressive
 disabled_rules = []                     # e.g. ["ssrf-002"]
 llm_paths = []                          # prompt-injection checks only here, e.g. ["/api/chat"] (case-insensitive prefix)
+# packs = ["all"]                       # virtual patches for exploited CVEs: java atlassian php wordpress drupal nodejs edge apache
 # max_decompressed_bytes = 1048576      # gzip/deflate/br/zstd output cap; unset = largest inspect_body_bytes
 # max_decompress_ratio = 100            # zip-bomb guard once the output passes 64 KiB
 # upload_block_extensions = ["php", "php3", "php4", "php5", "php6", "php7", "php8", "phtml", "phar", "pht",

@@ -84,6 +84,22 @@ impl Config {
         }
         self.alert.validate()?;
         self.intel.validate()?;
+        for p in &self.detect.packs {
+            if !p.eq_ignore_ascii_case("all")
+                && !crate::detect::packs::PACKS
+                    .iter()
+                    .any(|d| d.name.eq_ignore_ascii_case(p))
+            {
+                anyhow::bail!(
+                    "detect.packs: unknown pack {p:?} (known: all, {})",
+                    crate::detect::packs::PACKS
+                        .iter()
+                        .map(|d| d.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+        }
         crate::branding::BrandingConfig::validate(&self.branding)?;
         for l in &self.bot.path_limits {
             crate::bot::LimitKey::parse(&l.key)
