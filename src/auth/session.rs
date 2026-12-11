@@ -102,6 +102,14 @@ pub struct SessionStore {
     path: Mutex<Option<std::path::PathBuf>>,
     /// Last save (ms); activity is saved at most once a minute.
     saved_ms: std::sync::atomic::AtomicU64,
+    /// Background writer: file writes (with fsync) never run on a request thread.
+    writer: std::sync::OnceLock<std::sync::mpsc::Sender<WriteMsg>>,
+}
+
+enum WriteMsg {
+    Write(std::path::PathBuf, Vec<Saved>),
+    /// Everything sent before has been written.
+    Flush(std::sync::mpsc::SyncSender<()>),
 }
 
 /// File name of the saved sessions, next to the console state.
@@ -141,6 +149,48 @@ impl SessionStore {
             max_per_user,
             path: Mutex::new(None),
             saved_ms: std::sync::atomic::AtomicU64::new(0),
+            writer: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn writer(&self) -> &std::sync::mpsc::Sender<WriteMsg> {
+        self.writer.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<WriteMsg>();
+            let _ = std::thread::Builder::new()
+                .name("denali-sessions".into())
+                .spawn(move || {
+                    while let Ok(m) = rx.recv() {
+                        // Only the newest pending snapshot matters.
+                        let mut latest = None;
+                        let mut acks = Vec::new();
+                        for m in std::iter::once(m).chain(rx.try_iter()) {
+                            match m {
+                                WriteMsg::Write(p, v) => latest = Some((p, v)),
+                                WriteMsg::Flush(a) => acks.push(a),
+                            }
+                        }
+                        if let Some((p, v)) = latest
+                            && let Err(e) = write_private(&p, &v)
+                        {
+                            tracing::warn!(file = %p.display(), error = %e, "could not save console sessions");
+                        }
+                        for a in acks {
+                            let _ = a.send(());
+                        }
+                    }
+                });
+            tx
+        })
+    }
+
+    /// Wait (up to 2 s) until every save requested so far is on disk (shutdown, tests).
+    pub fn flush(&self) {
+        if self.path.lock().is_none() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if self.writer().send(WriteMsg::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
         }
     }
 
@@ -212,9 +262,7 @@ impl SessionStore {
                 user_agent: s.user_agent.clone(),
             })
             .collect();
-        if let Err(e) = write_private(&p, &list) {
-            tracing::warn!(file = %p.display(), error = %e, "could not save console sessions");
-        }
+        let _ = self.writer().send(WriteMsg::Write(p, list));
     }
 
     /// Save when activity has not been written for a minute.
@@ -474,6 +522,7 @@ mod tests {
         let mut bg = ident("bg");
         bg.kind = ProviderKind::BreakGlass;
         let g = st.create(bg, Role::Admin, IP, None, 1_000).unwrap();
+        st.flush();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains(&a.sid), "the file never holds a cookie");
         #[cfg(unix)]
@@ -491,12 +540,14 @@ mod tests {
         assert!(st2.get(&g.sid, 2_000).is_none());
         // Removal is saved: a third process does not see it.
         st2.remove(&a.sid);
+        st2.flush();
         let st3 = SessionStore::new(1000, 100, 10, 10);
         assert_eq!(st3.open(Some(path.clone()), 3_000), 0);
         // Expired sessions are not restored.
         let b = st3
             .create(ident("b"), Role::Viewer, IP, None, 3_000)
             .unwrap();
+        st3.flush();
         let st4 = SessionStore::new(1000, 100, 10, 10);
         assert_eq!(st4.open(Some(path), 3_000 + 1_000_000), 0);
         assert!(st4.get(&b.sid, 3_000 + 1_000_000).is_none());

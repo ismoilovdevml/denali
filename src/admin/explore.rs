@@ -347,11 +347,48 @@ pub async fn readiness(st: &Arc<AppState>, query: &str) -> Resp {
         .parse::<usize>()
         .unwrap_or(100)
         .clamp(1, 1000);
-    let (evs, partial, name) = match collect(st, &params, f, "readiness").await {
-        Ok(x) => x,
+    // Folded event by event: nothing is collected, whatever the window holds.
+    let src = match source(st, &params) {
+        Ok(s) => s,
         Err(r) => return r,
     };
-    let mut v = crate::audit::readiness::report(evs.iter().map(|e| &**e), limit);
+    let (acc, partial, name) = match src {
+        Source::Memory => {
+            let mut acc = crate::audit::readiness::Readiness::default();
+            for e in st.audit.recent(&EventFilterExt::all(f)) {
+                acc.offer(&e);
+            }
+            (acc, false, "memory")
+        }
+        Source::Index(ix) => {
+            let r = tokio::task::spawn_blocking(move || {
+                let mut acc = crate::audit::readiness::Readiness::default();
+                let run = ix.scan(&f, crate::audit::index::Budget::default(), |e| {
+                    acc.offer(e);
+                    true
+                });
+                run.map(|r| (acc, r.partial))
+            })
+            .await;
+            match r {
+                Ok(Ok((acc, p))) => (acc, p, "index"),
+                Ok(Err(e)) => {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("reading the event index: {e}"),
+                    );
+                }
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+        }
+        Source::Audit(..) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "readiness reads memory or the event index (source=memory|index)",
+            );
+        }
+    };
+    let mut v = acc.finish(limit);
     v["partial"] = json!(partial);
     v["source"] = json!(name);
     json_ok(&v)

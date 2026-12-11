@@ -290,6 +290,7 @@ async fn run(path: PathBuf, cfg: Config) -> anyhow::Result<()> {
     px.drain_upgrades(deadline).await;
     // Console sessions (with their last activity) for the next start.
     state.auth.sessions.save(denali::core::now_ms());
+    state.auth.sessions.flush();
     state.audit.flush().await;
     tracing::info!("stopped");
     Ok(())

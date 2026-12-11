@@ -285,16 +285,43 @@ pub fn normalize_host_glob(p: &str) -> Result<String, String> {
 }
 
 /// A [`normalize_host_glob`] pattern against an already normalized host (`*` = one or more
-/// characters, dots included).
+/// characters, dots included). Iterative, with one backtrack point: at most pattern × host steps
+/// whatever the pattern, so a long Host header cannot make it explode.
 pub(crate) fn host_glob_matches(pattern: &str, host: &str) -> bool {
-    fn m(p: &[u8], h: &[u8]) -> bool {
-        match p.split_first() {
-            None => h.is_empty(),
-            Some((b'*', rest)) => (1..=h.len()).any(|i| m(rest, &h[i..])),
-            Some((c, rest)) => h.first() == Some(c) && m(rest, &h[1..]),
+    // `*` (one or more) is "any one character" followed by "zero or more".
+    const ANY: u8 = 0;
+    const STAR: u8 = 1;
+    let mut p: Vec<u8> = Vec::with_capacity(pattern.len() + 4);
+    for b in pattern.bytes() {
+        if b == b'*' {
+            p.extend_from_slice(&[ANY, STAR]);
+        } else {
+            p.push(b);
         }
     }
-    m(pattern.as_bytes(), host.as_bytes())
+    let h = host.as_bytes();
+    let (mut pi, mut hi) = (0usize, 0usize);
+    let mut back: Option<(usize, usize)> = None; // (pattern index after the star, host index)
+    while hi < h.len() {
+        if pi < p.len() && p[pi] == STAR {
+            back = Some((pi + 1, hi));
+            pi += 1;
+        } else if pi < p.len() && (p[pi] == ANY || p[pi] == h[hi]) {
+            pi += 1;
+            hi += 1;
+        } else if let Some((bp, bh)) = back {
+            // Let the last star take one more character and retry from there.
+            back = Some((bp, bh + 1));
+            pi = bp;
+            hi = bh + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == STAR {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// `pattern` (exact or `*.suffix`) against an already normalized host.
@@ -848,6 +875,22 @@ upstream = "http://r:3"
         assert!(!host_glob_matches("stage-*", "stage-"));
         assert!(host_glob_matches("*.trk.uz", "a.b.trk.uz"));
         assert!(!host_glob_matches("*.trk.uz", "trk.uz"));
+        assert!(host_glob_matches("a*b*c", "aXbYc"));
+        assert!(
+            !host_glob_matches("a*b*c", "abc"),
+            "each * takes at least one character"
+        );
+        assert!(host_glob_matches("*-test.*.uz", "api-test.shop.uz"));
+        assert!(!host_glob_matches("*-test.*.uz", "api-test.uz"));
+        // A pathological pattern against a long host answers at once (no exponential backtracking).
+        let long = "a".repeat(253);
+        let t = std::time::Instant::now();
+        assert!(!host_glob_matches("a*a*a*a*b", &long));
+        assert!(
+            t.elapsed() < std::time::Duration::from_millis(50),
+            "{:?}",
+            t.elapsed()
+        );
     }
 
     #[test]

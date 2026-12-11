@@ -130,13 +130,7 @@ impl AppState {
                 .map(|p| p.with_file_name(crate::auth::session::FILE_NAME)),
             now0,
         );
-        let dropped = auth.sessions.retain(|s| {
-            s.identity.kind != crate::auth::ProviderKind::Local
-                || auth
-                    .users
-                    .get(&s.identity.username)
-                    .is_some_and(|u| !u.disabled && u.role == s.role)
-        });
+        let dropped = auth.revalidate_sessions();
         if restored > 0 {
             tracing::info!(restored, dropped, "console sessions restored");
         }
@@ -333,9 +327,24 @@ impl AppState {
     ) {
         let scope = self.cfg.load().bot.ban_scope;
         match crate::bot::softban::fingerprint(scope, ua, ja4) {
-            Some(fp) => self
-                .soft_bans
-                .ban(self.bans.key(ip), fp, secs, reason, now_ms()),
+            Some(fp) => {
+                // A script rotating its user agent collects client bans: past a few, the whole
+                // address goes.
+                if self
+                    .soft_bans
+                    .ban(self.bans.key(ip), fp, secs, reason.clone(), now_ms())
+                {
+                    self.auto_ban(
+                        ip,
+                        secs,
+                        format!(
+                            "{} client bans on this address in {} min (last: {reason})",
+                            crate::bot::softban::ESCALATE_AFTER,
+                            crate::bot::softban::ESCALATE_WINDOW_MS / 60_000
+                        ),
+                    );
+                }
+            }
             None => self.auto_ban(ip, secs, reason),
         }
     }

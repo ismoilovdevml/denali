@@ -1,7 +1,7 @@
 // Anomalies: what is unusual right now (GET /api/anomalies) and, for a spike, what changed
 // (hostile events of the last ten minutes against the hour before, by IP, network, country, path,
 // rule and user agent).
-import { h, mount, api, qs, fmtNum, fmtInt, fmtPct, catLabel, flag, countryName } from './lib.js';
+import { h, mount, api, qs, fmtNum, fmtInt, fmtPct, catLabel, flag, countryName, store } from './lib.js';
 
 const STATE = { spike: 'Spike', drop: 'Drop', normal: 'Normal', learning: 'Learning' };
 const pct = (v) => (v == null ? '' : `${v > 0 ? '+' : ''}${fmtNum(Math.round(v))}%`);
@@ -71,14 +71,17 @@ const FIELDS = [['ip', 'Client IPs'], ['asn', 'Networks'], ['country', 'Countrie
  */
 export async function whatChanged(ctx, { host }) {
   const now = Date.now(), win = 10 * 60e3;
-  const base = { fields: FIELDS.map((f) => f[0]).filter((f) => !(host && f === 'host')).join(','), top: 20, ...(host ? { host } : {}) };
+  // The event index reaches back the whole hour; memory may hold only minutes on a busy edge.
+  const i = store.stats && store.stats.audit && store.stats.audit.index;
+  const ix = i && i.enabled && !i.error && i.events != null;
+  const base = { fields: FIELDS.map((f) => f[0]).filter((f) => !(host && f === 'host')).join(','), top: 20, ...(host ? { host } : {}), ...(ix ? { source: 'index' } : {}) };
   const box = h('div', { class: 'col gap12' }, h('p', { class: 'muted', text: 'Comparing…' }));
   ctx.openPanel(`What changed${host ? ' on ' + host : ''}`, box);
   let now10, before;
   try {
     [now10, before] = await Promise.all([
-      api('/api/events/facets?' + qs({ ...base, from: String(now - win), to: String(now) })),
-      api('/api/events/facets?' + qs({ ...base, from: String(now - 7 * win), to: String(now - win) })),
+      api('/api/events/facets?' + qs({ ...base, since_ms: String(now - win), until_ms: String(now) })),
+      api('/api/events/facets?' + qs({ ...base, since_ms: String(now - 7 * win), until_ms: String(now - win - 1) })),
     ]);
   } catch (e) { mount(box, h('p', { class: 'empty', text: `Could not compare: ${e.message}` })); return; }
   const tn = now10.total || 0, tb = before.total || 0;

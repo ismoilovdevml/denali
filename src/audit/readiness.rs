@@ -21,7 +21,7 @@ const SPREAD_CLIENTS: usize = 20;
 #[derive(Default)]
 struct RuleAgg {
     events: u64,
-    clients: HashMap<String, u64>,
+    clients: HashMap<std::net::IpAddr, u64>,
     internal: u64,
     service: u64,
     /// Upstream answered 2xx/3xx: the application served the request as ordinary.
@@ -33,36 +33,41 @@ struct RuleAgg {
 #[derive(Default)]
 struct HostAgg {
     events: u64,
-    clients: HashSet<String>,
+    clients: HashSet<std::net::IpAddr>,
     rules: HashMap<String, RuleAgg>,
 }
 
-fn internal(ip: &std::net::IpAddr) -> bool {
-    !crate::geo::is_public(ip)
+/// The report built one event at a time (no event is kept): feed it with [`Readiness::offer`],
+/// read it with [`Readiness::finish`].
+#[derive(Default)]
+pub struct Readiness {
+    hosts: HashMap<String, HostAgg>,
+    total: u64,
 }
 
-/// The report over `events` (any order; non-monitored events are ignored). At most `limit` hosts,
-/// busiest first, each with up to ten rules.
-pub fn report<'a>(events: impl Iterator<Item = &'a Event>, limit: usize) -> Value {
-    let mut hosts: HashMap<String, HostAgg> = HashMap::new();
-    let mut total = 0u64;
-    for e in events {
+impl Readiness {
+    /// Count one event (non-monitored ones are ignored).
+    pub fn offer(&mut self, e: &Event) {
         if !e.monitored {
-            continue;
+            return;
         }
-        total += 1;
-        let h = hosts.entry(host_key(&e.host).into_owned()).or_default();
+        self.total += 1;
+        let h = self
+            .hosts
+            .entry(host_key(&e.host).into_owned())
+            .or_default();
         h.events += 1;
-        let ip = e.client_ip.to_string();
-        h.clients.insert(ip.clone());
+        h.clients.insert(e.client_ip);
         // The rule that decided: the strongest finding.
         let Some(f) = e.findings.iter().max_by_key(|f| f.score) else {
-            continue;
+            return;
         };
         let r = h.rules.entry(f.rule_id.clone()).or_default();
-        r.category = f.category.as_str().to_string();
+        if r.category.is_empty() {
+            r.category = f.category.as_str().to_string();
+        }
         r.events += 1;
-        *r.clients.entry(ip).or_default() += 1;
+        *r.clients.entry(e.client_ip).or_default() += 1;
         if internal(&e.client_ip) {
             r.internal += 1;
         }
@@ -76,6 +81,27 @@ pub fn report<'a>(events: impl Iterator<Item = &'a Event>, limit: usize) -> Valu
             .entry(route_template(&e.path).into_owned())
             .or_default() += 1;
     }
+
+    pub fn finish(self, limit: usize) -> Value {
+        finish(self.hosts, self.total, limit)
+    }
+}
+
+fn internal(ip: &std::net::IpAddr) -> bool {
+    !crate::geo::is_public(ip)
+}
+
+/// The report over `events` (any order; non-monitored events are ignored). At most `limit` hosts,
+/// busiest first, each with up to ten rules.
+pub fn report<'a>(events: impl Iterator<Item = &'a Event>, limit: usize) -> Value {
+    let mut r = Readiness::default();
+    for e in events {
+        r.offer(e);
+    }
+    r.finish(limit)
+}
+
+fn finish(hosts: HashMap<String, HostAgg>, total: u64, limit: usize) -> Value {
     let mut rows: Vec<(u64, Value)> = hosts
         .into_iter()
         .map(|(host, h)| {

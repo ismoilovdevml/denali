@@ -381,7 +381,52 @@ impl AuthService {
         for id in gone {
             self.sessions.remove_provider(&id);
         }
+        self.revalidate_sessions();
         Ok(())
+    }
+
+    /// Drop the sessions whose role or host scope the current configuration would no longer give:
+    /// a `role_map` changed in denali.toml, a local user removed, disabled or given another role.
+    /// Run at start (after loading saved sessions) and on every reload. Returns how many went.
+    pub fn revalidate_sessions(&self) -> usize {
+        let p = self.providers.load();
+        let n = self.sessions.retain(|s| {
+            let id = &s.identity;
+            let email = id.email.as_deref();
+            let expected = match id.kind {
+                ProviderKind::Oidc => p.oidc.get(&id.provider).map(|o| {
+                    let role =
+                        roles::map_role(&o.cfg.role_map, o.cfg.default_role, &id.groups, email);
+                    (
+                        role,
+                        role.and_then(|r| roles::map_hosts(&o.cfg.role_map, r, &id.groups, email)),
+                    )
+                }),
+                ProviderKind::Ldap => p.ldap.get(&id.provider).map(|l| {
+                    let role =
+                        roles::map_role(&l.cfg.role_map, l.cfg.default_role, &id.groups, email);
+                    (
+                        role,
+                        role.and_then(|r| roles::map_hosts(&l.cfg.role_map, r, &id.groups, email)),
+                    )
+                }),
+                ProviderKind::Local => self
+                    .users
+                    .get(&id.username)
+                    .filter(|u| !u.disabled)
+                    .map(|u| (Some(u.role), u.hosts.clone())),
+                ProviderKind::BreakGlass => return true,
+            };
+            matches!(expected, Some((Some(role), hosts)) if role == s.role && hosts == id.hosts)
+        });
+        if n > 0 {
+            self.sessions.save(crate::core::now_ms());
+            tracing::info!(
+                dropped = n,
+                "console sessions ended: role or access changed"
+            );
+        }
+        n
     }
 
     /// Sign-in options for the login screen: the configured providers, plus a username and

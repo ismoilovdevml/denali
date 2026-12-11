@@ -6,8 +6,10 @@
 //! offender's user agent (`ip_ua`) or TLS fingerprint (`ip_ja4`, falling back to the user agent when
 //! there is no JA4): the script stays out, the other clients behind the address do not notice.
 //! A client that changes its user agent gets a fresh start, which is the price of not banning the
-//! whole address; repeat offenders are banned again within seconds. These bans live in memory on
-//! this node (they are short; a restart or another node starts clean). Console bans stay IP bans.
+//! whole address; repeat offenders are banned again within seconds. An address that collects
+//! [`ESCALATE_AFTER`] client bans within [`ESCALATE_WINDOW_MS`] (a script rotating its user agent)
+//! is banned as a whole after all. These bans live in memory on this node (they are short; a restart
+//! or another node starts clean). Console bans stay IP bans.
 
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -66,18 +68,50 @@ pub fn fingerprint(scope: BanScope, ua: &str, ja4: Option<&str>) -> Option<(u64,
 pub struct SoftBans {
     map: DashMap<(IpAddr, u64), SoftBan>,
     len: AtomicUsize,
+    /// Client bans per address in the current escalation window: (count, window start).
+    per_addr: DashMap<IpAddr, (u32, u64)>,
+    /// Last full sweep of expired entries (at most one per [`PURGE_EVERY_MS`]).
+    purged_ms: std::sync::atomic::AtomicU64,
 }
 
 /// Entries kept at most; beyond it new bans are refused (the IP-wide limits still apply).
 const MAX: usize = 100_000;
+/// Client bans on one address within the window after which the whole address is banned.
+pub const ESCALATE_AFTER: u32 = 10;
+pub const ESCALATE_WINDOW_MS: u64 = 10 * 60 * 1000;
+/// Expired entries are swept at most this often when the table is full.
+const PURGE_EVERY_MS: u64 = 5_000;
 
 impl SoftBans {
-    /// Ban `key` (the client key: IPv4 address or IPv6 prefix) with fingerprint `fp`.
-    pub fn ban(&self, key: IpAddr, fp: (u64, String), secs: u64, reason: String, now: u64) {
+    /// Ban `key` (the client key: IPv4 address or IPv6 prefix) with fingerprint `fp`. Returns
+    /// true when the address has collected [`ESCALATE_AFTER`] client bans within the window: the
+    /// caller then bans the whole address.
+    pub fn ban(&self, key: IpAddr, fp: (u64, String), secs: u64, reason: String, now: u64) -> bool {
+        let escalate = {
+            let mut e = self.per_addr.entry(key).or_insert((0, now));
+            if now.saturating_sub(e.1) > ESCALATE_WINDOW_MS {
+                *e = (0, now);
+            }
+            e.0 += 1;
+            e.0 >= ESCALATE_AFTER
+        };
+        if escalate {
+            self.per_addr.remove(&key);
+            self.remove_ip(key);
+            return true;
+        }
         if self.len.load(Relaxed) >= MAX {
-            self.purge(now);
+            let last = self.purged_ms.load(Relaxed);
+            if now >= last + PURGE_EVERY_MS
+                && self
+                    .purged_ms
+                    .compare_exchange(last, now, Relaxed, Relaxed)
+                    .is_ok()
+            {
+                self.purge(now);
+            }
             if self.len.load(Relaxed) >= MAX {
-                return;
+                return false;
             }
         }
         let until = if secs == 0 { 0 } else { now + secs * 1000 };
@@ -90,6 +124,11 @@ impl SoftBans {
         if self.map.insert((key, fp.0), e).is_none() {
             self.len.fetch_add(1, Relaxed);
         }
+        if self.per_addr.len() > MAX {
+            self.per_addr
+                .retain(|_, (_, start)| now.saturating_sub(*start) <= ESCALATE_WINDOW_MS);
+        }
+        false
     }
 
     /// The ban of this client (address + user agent or JA4), if any. A plain atomic load when
@@ -98,11 +137,11 @@ impl SoftBans {
         if self.len.load(Relaxed) == 0 {
             return None;
         }
-        let mut keys = vec![fp(1, ua)];
-        if let Some(j) = ja4.filter(|j| !j.is_empty()) {
-            keys.push(fp(2, j));
-        }
-        for k in keys {
+        let keys = [
+            Some(fp(1, ua)),
+            ja4.filter(|j| !j.is_empty()).map(|j| fp(2, j)),
+        ];
+        for k in keys.into_iter().flatten() {
             let hit = self.map.get(&(key, k)).map(|e| e.clone());
             if let Some(e) = hit {
                 if e.until_ms != 0 && e.until_ms <= now {
@@ -117,20 +156,30 @@ impl SoftBans {
         None
     }
 
-    /// Lift every client ban on `key`; how many.
-    pub fn remove_ip(&self, key: IpAddr) -> usize {
-        let before = self.map.len();
-        self.map.retain(|k, _| k.0 != key);
-        let n = before - self.map.len();
-        self.len.fetch_sub(n.min(self.len.load(Relaxed)), Relaxed);
+    /// Remove the entries `drop` selects, counting exactly what was removed (concurrent inserts
+    /// are not miscounted).
+    fn remove_where(&self, drop: impl Fn(&(IpAddr, u64), &SoftBan) -> bool) -> usize {
+        let removed = AtomicUsize::new(0);
+        self.map.retain(|k, e| {
+            let d = drop(k, e);
+            if d {
+                removed.fetch_add(1, Relaxed);
+            }
+            !d
+        });
+        let n = removed.into_inner();
+        self.len.fetch_sub(n, Relaxed);
         n
     }
 
+    /// Lift every client ban on `key`; how many.
+    pub fn remove_ip(&self, key: IpAddr) -> usize {
+        self.per_addr.remove(&key);
+        self.remove_where(|k, _| k.0 == key)
+    }
+
     fn purge(&self, now: u64) {
-        let before = self.map.len();
-        self.map.retain(|_, e| e.until_ms == 0 || e.until_ms > now);
-        let n = before - self.map.len();
-        self.len.fetch_sub(n.min(self.len.load(Relaxed)), Relaxed);
+        self.remove_where(|_, e| e.until_ms != 0 && e.until_ms <= now);
     }
 
     /// Active client bans: (client key, ban), newest first.
@@ -196,5 +245,31 @@ mod tests {
         );
         assert_eq!(b.remove_ip(ip), 1);
         assert!(fingerprint(BanScope::Ip, "x", None).is_none());
+    }
+
+    #[test]
+    fn rotating_user_agents_escalate_to_the_address() {
+        let b = SoftBans::default();
+        let ip: IpAddr = "100.64.9.9".parse().unwrap();
+        for i in 0..ESCALATE_AFTER - 1 {
+            let f = fingerprint(BanScope::IpUa, &format!("bot/{i}"), None).unwrap();
+            assert!(!b.ban(ip, f, 60, "trap".into(), 1_000 + u64::from(i)));
+        }
+        assert_eq!(b.list(2_000).len(), (ESCALATE_AFTER - 1) as usize);
+        let f = fingerprint(BanScope::IpUa, "bot/last", None).unwrap();
+        assert!(
+            b.ban(ip, f, 60, "trap".into(), 2_000),
+            "the tenth one bans the address"
+        );
+        assert!(b.list(2_000).is_empty(), "replaced by the address ban");
+        assert_eq!(b.len.load(Relaxed), 0);
+        // Another address is counted on its own, and the window resets.
+        let other: IpAddr = "100.64.9.10".parse().unwrap();
+        for i in 0..ESCALATE_AFTER - 1 {
+            let f = fingerprint(BanScope::IpUa, &format!("x/{i}"), None).unwrap();
+            assert!(!b.ban(other, f, 60, "trap".into(), 1_000));
+        }
+        let f = fingerprint(BanScope::IpUa, "x/late", None).unwrap();
+        assert!(!b.ban(other, f, 60, "trap".into(), 1_000 + ESCALATE_WINDOW_MS + 1));
     }
 }

@@ -141,12 +141,22 @@ pub fn one_host(query: &str, scope: &[String]) -> Result<String, String> {
     Ok(q.join("&"))
 }
 
-/// Whether every host matched by `pattern` (exact or `*.x`) is inside the scope.
+/// Whether every host matched by `pattern` (exact, `*.x`, or `*` anywhere such as
+/// `stage-*.x`) is inside the scope.
 pub fn covers(scope: &[String], pattern: &str) -> bool {
     let p = crate::net::host::normalized_host(pattern.trim());
     scope.iter().any(|s| {
         if *s == p {
             return true;
+        }
+        // `*` elsewhere than a leading `*.`: every host the pattern matches ends with the text after
+        // its last `*`, so it is covered when that tail lies under a `*.suffix` scope entry
+        // (`stage-*.trk.uz` under `*.trk.uz`). Never under an exact host.
+        if p.contains('*') && !(p.starts_with("*.") && p.matches('*').count() == 1) {
+            let tail = &p[p.rfind('*').map_or(0, |i| i + 1)..];
+            return s
+                .strip_prefix("*")
+                .is_some_and(|suffix| suffix.starts_with('.') && tail.ends_with(suffix));
         }
         match p.strip_prefix("*.") {
             Some(rest) => s.starts_with("*.") && host_in_scope(std::slice::from_ref(s), rest),
@@ -345,6 +355,19 @@ mod tests {
         assert!(covers(&sc, "*.eu.shop.example.com"));
         assert!(!covers(&sc, "shop.example.com"));
         assert!(!covers(&sc, "*.example.com"));
+        // `*` anywhere: covered when the text after the last `*` lies under a `*.x` entry.
+        assert!(covers(&sc, "stage-*.shop.example.com"));
+        assert!(covers(&sc, "*-test.shop.example.com"));
+        assert!(!covers(&sc, "stage-*"));
+        assert!(!covers(&sc, "stage-*.example.com"));
+        assert!(
+            !covers(&sc, "pay*.example.com"),
+            "an exact host never covers a pattern"
+        );
+        assert!(
+            !covers(&sc, "*shop.example.com"),
+            "'*shop' also matches evilshop.example.com"
+        );
         assert!(check_hosts(&sc, "rule", &[]).is_err());
         assert!(check_hosts(&sc, "rule", &s(&["pay.example.com", "x.com"])).is_err());
         assert!(check_hosts(&sc, "rule", &s(&["pay.example.com"])).is_ok());

@@ -67,6 +67,44 @@ pub struct GeoInfo {
     pub intel: Vec<std::sync::Arc<str>>,
 }
 
+/// The parts of a City record read on every request (no subdivisions, no names).
+#[derive(Deserialize, Default)]
+struct CityLite<'a> {
+    #[serde(borrow, default)]
+    country: IsoOnly<'a>,
+    #[serde(borrow, default)]
+    registered_country: IsoOnly<'a>,
+    #[serde(default)]
+    location: LocLite,
+}
+#[derive(Deserialize, Default)]
+struct IsoOnly<'a> {
+    #[serde(borrow, default)]
+    iso_code: Option<&'a str>,
+}
+#[derive(Deserialize, Default)]
+struct LocLite {
+    #[serde(default)]
+    latitude: Option<f64>,
+    #[serde(default)]
+    longitude: Option<f64>,
+}
+#[derive(Deserialize, Default)]
+struct CityName<'a> {
+    #[serde(borrow, default)]
+    city: CityNames<'a>,
+}
+#[derive(Deserialize, Default)]
+struct CityNames<'a> {
+    #[serde(borrow, default)]
+    names: EnName<'a>,
+}
+#[derive(Deserialize, Default)]
+struct EnName<'a> {
+    #[serde(borrow, default)]
+    en: Option<&'a str>,
+}
+
 #[derive(Default)]
 pub struct Geo {
     country: Option<Reader<Vec<u8>>>,
@@ -131,6 +169,17 @@ impl Geo {
         })
     }
 
+    /// English city name of `ip` (City databases only): filled into the events that are kept, not
+    /// looked up for every request.
+    pub fn city_name(&self, ip: IpAddr) -> Option<String> {
+        if !self.city || !is_public(&ip) {
+            return None;
+        }
+        let r = self.country.as_ref()?;
+        let c = r.lookup(ip).ok()?.decode::<CityName>().ok()??;
+        c.city.names.en.map(|n| n.chars().take(64).collect())
+    }
+
     pub fn enabled(&self) -> bool {
         self.country.is_some() || self.asn.is_some()
     }
@@ -143,8 +192,10 @@ impl Geo {
         if self.city
             && let Some(r) = &self.country
             && let Ok(res) = r.lookup(ip)
-            && let Ok(Some(c)) = res.decode::<geoip2::City>()
+            && let Ok(Some(c)) = res.decode::<CityLite>()
         {
+            // Only the code and the position on every request; the city name is looked up for
+            // the events that are kept (`city_name`).
             out.country = c
                 .country
                 .iso_code
@@ -159,7 +210,7 @@ impl Geo {
                 out.loc = Some(crate::core::GeoLoc {
                     lat: lat as f32,
                     lon: lon as f32,
-                    city: c.city.names.english.map(|n| n.chars().take(64).collect()),
+                    city: None,
                 });
             }
         } else if let Some(r) = &self.country

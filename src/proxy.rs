@@ -733,6 +733,11 @@ impl Proxy {
         // Request details for the events that are kept (the audit log, monitor mode, log_allowed):
         // a plain allowed request skips the allocations.
         if action != Action::Allow || monitored || cfg.audit.log_allowed {
+            // The city name only for kept events (City databases): one more lookup here instead
+            // of a name decoded and allocated on every request.
+            if let Some(l) = ev.loc.as_mut() {
+                l.city = state.geo.load().city_name(client_ip);
+            }
             ev.forensics = Some(Box::new(crate::core::Forensics {
                 http_version: Some(http_version(parts.version).into()),
                 sni: tls.as_ref().and_then(|t| t.sni.clone()),
