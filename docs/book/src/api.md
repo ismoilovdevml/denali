@@ -190,6 +190,16 @@ curl -H "Authorization: Bearer $DENALI_TOKEN" \
 The console's Events page, its dossiers (IP, network, country, JA4, host, path, rule) and its search
 box are built on these endpoints.
 
+## Attack campaigns
+
+`GET /api/campaigns` (viewer) groups hostile events (not allowed, or would-block in monitor mode)
+by detection category, host and route template (`/api/v1/items/{id}`) and splits a group where no
+event arrives for `gap_secs` (default 300). Parameters: the event filter and time window,
+`source=memory|index`, `gap_secs`, `min_events` (default 10), `limit` (default 30). Each campaign
+has `category`, `host`, `route`, `first_ms`, `last_ms`, `events`, `blocked`, `challenged`,
+`monitored`, `ips`, `paths`, `countries`, `top_ips` and `top_rules`; `partial` says the search read
+its limit (100,000 events). The Overview lists the largest of the selected range.
+
 ## Console change history
 
 Every change made in the console (or replicated from a cluster peer) is kept as a version: who, what

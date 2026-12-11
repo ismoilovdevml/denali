@@ -279,3 +279,81 @@ pub async fn facets(st: &Arc<AppState>, query: &str) -> Resp {
         }
     }
 }
+
+/// Events a campaign search reads at most (they are held in memory while grouped).
+const CAMPAIGN_EVENTS: usize = 100_000;
+
+/// `GET /api/campaigns?since_ms=&until_ms=&gap_secs=300&min_events=10&limit=30&source=memory|index`
+/// plus any event filter: hostile events grouped by category, host and route template, split
+/// where the attack pauses longer than `gap_secs`.
+pub async fn campaigns(st: &Arc<AppState>, query: &str) -> Resp {
+    let params = parse_query(query);
+    let mut f = filter_from_query(query);
+    if f.action.is_none() {
+        f.action = Some("!allow,monitored".into());
+    }
+    let gap = param(&params, "gap_secs")
+        .parse::<u64>()
+        .unwrap_or(300)
+        .clamp(10, 86_400)
+        * 1000;
+    let min = param(&params, "min_events")
+        .parse::<u64>()
+        .unwrap_or(10)
+        .max(1);
+    let limit = param(&params, "limit")
+        .parse::<usize>()
+        .unwrap_or(30)
+        .clamp(1, 200);
+    let src = match source(st, &params) {
+        Ok(s) => s,
+        Err(r) => return r,
+    };
+    let (evs, partial, name) = match src {
+        Source::Memory => (st.audit.recent(&EventFilterExt::all(f)), false, "memory"),
+        Source::Index(ix) => {
+            let r = tokio::task::spawn_blocking(move || {
+                let mut v: Vec<Arc<crate::core::Event>> = Vec::new();
+                let run = ix.scan(&f, crate::audit::index::Budget::default(), |e| {
+                    v.push(e.clone());
+                    v.len() < CAMPAIGN_EVENTS
+                });
+                run.map(|r| (v, r.partial))
+            })
+            .await;
+            match r {
+                Ok(Ok((v, p))) => {
+                    let cut = v.len() >= CAMPAIGN_EVENTS;
+                    (v, p || cut, "index")
+                }
+                Ok(Err(e)) => {
+                    return err(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("reading the event index: {e}"),
+                    );
+                }
+                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+            }
+        }
+        Source::Audit(..) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "campaigns read memory or the event index (source=memory|index)",
+            );
+        }
+    };
+    let n = evs.len();
+    let groups = crate::audit::campaigns::group(evs.iter().map(|e| &**e), gap, min, limit);
+    json_ok(
+        &json!({ "campaigns": groups, "events": n, "partial": partial, "source": name, "gap_secs": gap / 1000 }),
+    )
+}
+
+/// Every matching event in memory (no page size).
+struct EventFilterExt;
+impl EventFilterExt {
+    fn all(mut f: crate::audit::EventFilter) -> crate::audit::EventFilter {
+        f.limit = Some(usize::MAX);
+        f
+    }
+}

@@ -6,6 +6,7 @@
 //!
 //! On-disk format and threat model: see [`chain`].
 
+pub mod campaigns;
 pub mod chain;
 pub mod explore;
 pub mod export;

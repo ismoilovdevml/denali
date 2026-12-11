@@ -1,5 +1,5 @@
 // Overview: KPIs, traffic, posture, live map, event stream and top lists. Every figure is real.
-import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage, RANGE_OPTIONS, rangeText, defaultRange, coveredSeries, sharedRange, setSharedRange } from '../lib.js';
+import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage, RANGE_OPTIONS, rangeText, defaultRange, coveredSeries, sharedRange, setSharedRange, store, fmtTime } from '../lib.js';
 import { areaChart, sparkline, ring, downsample } from '../charts.js';
 import { setUnderAttack } from '../investigate.js';
 import { centroid, proj, arcPath } from '../geo.js';
@@ -119,6 +119,39 @@ export function render(root, ctx) {
   parts.topTab = 'ips';
   const topTabs = radioGroup([['ips', 'IPs'], ['paths', 'Paths']], 'ips', (v) => { parts.topTab = v; if (ctx.stats) renderTop(ctx.stats); }, { label: 'Top list' });
   const hostsCard = topHostsCard(ctx);
+  // ---------------------------------------------------------------- campaigns
+  const campBox = h('div', { class: 'table-wrap' }, h('p', { class: 'empty', text: 'Loading…' }));
+  const campSub = h('p', { class: 'card-sub' });
+  const campCard = h('section', { class: 'glass card' }, h('div', null, h('h2', { text: 'Attack campaigns' }), campSub), campBox);
+  const loadCampaigns = async () => {
+    const ix = store.stats && store.stats.audit && store.stats.audit.index;
+    const useIndex = !!(ix && ix.enabled && !ix.error && ix.events != null);
+    const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 }[range] || 86400e3;
+    const since = Date.now() - span;
+    try {
+      const r = await api('/api/campaigns?' + qs({ since_ms: since, min_events: 5, limit: 8, ...(useIndex ? { source: 'index' } : {}), ...ctx.hostParams() }));
+      campSub.textContent = `Hostile requests grouped by attack type and target, split where they pause over ${r.gap_secs / 60} min · ${rangeText(ctx.stats, range).toLowerCase()} · ${useIndex ? 'event index' : 'events in memory'}${r.partial ? ' (search limit reached)' : ''}`;
+      if (!r.campaigns.length) { mount(campBox, h('p', { class: 'empty', text: 'No campaigns (5+ hostile requests on one target) in this range.' })); return; }
+      const dur = (a, b) => { const m = Math.round((b - a) / 60e3); return m < 1 ? '<1 min' : m < 90 ? `${m} min` : `${(m / 60).toFixed(1)} h`; };
+      mount(campBox, h('table', null,
+        h('thead', null, h('tr', null, ['Attack', 'When', 'Requests', 'IPs', 'Stopped', 'Top IP'].map((t, i) => h('th', { class: i >= 2 && i <= 4 ? 'right' : null, text: t })))),
+        h('tbody', null, r.campaigns.map((c) => {
+          const stopped = c.blocked + c.challenged;
+          const prefix = c.route.split('{')[0] || c.route;
+          const open = () => ctx.explore({ category: c.category, host: c.host, path: prefix, from: String(c.first_ms - 1), to: String(c.last_ms + 1), ...(useIndex ? { source: 'index' } : {}) });
+          return h('tr', { class: 'click', tabindex: 0, onclick: open, onkeydown: (e) => { if (e.key === 'Enter') open(); } },
+            h('td', { class: 'path' }, h('div', { class: 'host-cell' }, h('span', null, h('b', { text: catLabel(c.category) }), ' on ', h('span', { class: 'mono', text: `${c.host}${c.route}` })),
+              h('span', { class: 'route-host', text: `${c.paths} path${c.paths === 1 ? '' : 's'} · ${c.top_rules.map((x) => x.value).slice(0, 3).join(', ')}` }))),
+            h('td', { class: 'small nowrap', title: `${fmtTime(c.first_ms, true)} → ${fmtTime(c.last_ms, true)}`, text: `${fmtTime(c.first_ms)} · ${dur(c.first_ms, c.last_ms)}` }),
+            h('td', { class: 'right num', text: fmtInt(c.events) }),
+            h('td', { class: 'right num', text: fmtInt(c.ips) }),
+            h('td', { class: 'right num', text: c.monitored === c.events ? 'monitor' : fmtPct(stopped / c.events, 0) }),
+            h('td', { class: 'mono small' }, c.top_ips[0] ? `${c.top_ips[0].value} (${fmtInt(c.top_ips[0].count)})` : '—'));
+        }))));
+    } catch (e) { if (e.status !== 401) mount(campBox, h('p', { class: 'form-err', text: e.message })); }
+  };
+  loadCampaigns();
+  const campTimer = setInterval(() => { if (!document.hidden) loadCampaigns(); }, 30000);
   const netEvents = (n) => ctx.navigate('events', { ip: netIpFilter(n) });
 
   mount(root, toolbar,
@@ -129,6 +162,7 @@ export function render(root, ctx) {
       h('section', { class: 'glass card card-in' }, h('h2', { text: 'Top attack types' }), parts.types, parts.hints = h('p', { class: 'small muted' })),
       h('section', { class: 'glass card card-in' }, h('div', { class: 'row between' }, h('h2', { text: 'AI agents right now' }), h('a', { href: '#bots', class: 'small', text: 'Bot Shield →' })), parts.bots),
       h('section', { class: 'glass card card-in' }, h('div', { class: 'row wrap between' }, h('h2', { text: 'Top sources' }), geoTabs), parts.geo)),
+    campCard,
     hostsCard.el,
     h('section', { class: 'glass card card-in' },
       h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Top offenders' }), h('p', { class: 'card-sub', text: 'Blocked, challenged or logged requests since start. Click a value for its dossier.' })), topTabs),
@@ -391,5 +425,5 @@ export function render(root, ctx) {
     update(st);
     if (first) { first = false; setTimeout(() => root.classList.add('settled'), 2600); }
   });
-  return () => { off(); closeFeed(); clearInterval(ageTimer); clearInterval(botTimer); disposeChart(); };
+  return () => { off(); closeFeed(); clearInterval(ageTimer); clearInterval(botTimer); clearInterval(campTimer); disposeChart(); };
 }

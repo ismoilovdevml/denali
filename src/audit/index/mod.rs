@@ -224,6 +224,16 @@ impl Index {
         Ok((acc, run))
     }
 
+    /// Every matching event, newest first, until `visit` returns false or the budget runs out.
+    pub fn scan(
+        &self,
+        f: &EventFilter,
+        budget: Budget,
+        visit: impl FnMut(&Arc<Event>) -> bool,
+    ) -> Result<Run, String> {
+        query::scan(&self.db, f, budget, None, visit).map_err(|e| e.to_string())
+    }
+
     /// Status for `/api/audit` and the console.
     pub fn status(&self) -> serde_json::Value {
         let (events, oldest, newest) = store::span(&self.db).unwrap_or((0, None, None));

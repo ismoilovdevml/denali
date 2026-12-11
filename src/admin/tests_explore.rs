@@ -320,3 +320,38 @@ async fn index_source_says_when_it_is_off() {
     assert_eq!(r.status, 400);
     assert!(r.body.contains("[audit.index]"), "{}", r.body);
 }
+
+#[tokio::test]
+async fn campaigns_group_hostile_events() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    for i in 0..40 {
+        let mut e = ev(i, Action::Block);
+        e.path = format!("/api/v1/items/{}", 1000 + i);
+        state.audit.record(e);
+    }
+    let (k, v) = bearer();
+    let h = [(k, v.as_str())];
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/campaigns?min_events=5"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let j = r.json();
+    assert_eq!(j["campaigns"][0]["route"], "/api/v1/items/{id}");
+    assert_eq!(j["campaigns"][0]["events"], 40);
+    assert_eq!(j["campaigns"][0]["ips"], 4);
+    assert_eq!(j["source"], "memory");
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/campaigns?source=audit"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 400);
+}
