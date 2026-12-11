@@ -1391,7 +1391,7 @@ pub(crate) fn filter_for_tests(q: &str) -> EventFilter {
 /// Fields the query syntax knows (`host:x`, `-ip:y`), as in the console's query bar.
 const QUERY_FIELDS: &[&str] = &[
     "action", "ip", "category", "country", "host", "id", "path", "rule", "asn", "ja4", "status",
-    "method", "ua", "intel",
+    "method", "ua", "intel", "client",
 ];
 
 /// Split free text `q` written in the query syntax (`host:a -ip:10.0.0.0/8 score>=5 "union
@@ -1496,6 +1496,7 @@ fn set_condition(f: &mut EventFilter, k: &str, v: Option<String>) {
         "method" => f.method = v,
         "ua" => f.ua = v,
         "intel" => f.intel = v,
+        "client" => f.client = v,
         "min_score" => f.min_score = v.and_then(|x| x.parse().ok()),
         "min_waf_us" => f.min_waf_us = v.and_then(|x| x.parse().ok()),
         "max_waf_us" => f.max_waf_us = v.and_then(|x| x.parse().ok()),

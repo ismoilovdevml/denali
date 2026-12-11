@@ -144,6 +144,7 @@ parameters; every condition that is set must match. List parameters take a comma
 | `method` | HTTP methods, case-insensitive |
 | `ua` | case-insensitive substring of the user agent |
 | `intel` | threat-feed names listing the client IP (`[[intel.feed]]`) |
+| `client` | client class: `internal` (private, CGNAT, loopback, link-local addresses), `service` (a `[[bot.service_clients]]` entry matched) or `external` |
 | `min_score` | anomaly score at least this |
 | `min_waf_us`, `max_waf_us` | time spent inside the WAF, in microseconds, at least / at most this |
 | `q` | free text in the path, query, user agent, host, method, event id, client IP, JA4, rule ids, evidence and messages |

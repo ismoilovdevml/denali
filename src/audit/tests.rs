@@ -1143,3 +1143,20 @@ fn hints_services_and_monitored_series_are_counted_apart() {
     assert_eq!(k["totals"]["hints"], 0);
     assert_eq!(series_total(&k, "1m", "monitored"), 0);
 }
+
+#[test]
+fn client_class_filter_finds_own_infrastructure() {
+    use crate::audit::host_stats::test_event;
+    let f = crate::admin::filter_from_query("action=block&client=internal,service");
+    let internal = test_event("172.17.4.11", "imzo.example.uz", "/x", Action::Block);
+    let mut service = test_event("203.0.113.9", "imzo.example.uz", "/x", Action::Block);
+    service.service = Some("billing".into());
+    let external = test_event("185.220.101.4", "imzo.example.uz", "/x", Action::Block);
+    let cgnat = test_event("100.64.3.2", "imzo.example.uz", "/x", Action::Block);
+    assert!(f.matches(&internal));
+    assert!(f.matches(&service));
+    assert!(f.matches(&cgnat));
+    assert!(!f.matches(&external));
+    let ext = crate::admin::filter_from_query("q=client:external");
+    assert!(ext.matches(&external) && !ext.matches(&internal));
+}

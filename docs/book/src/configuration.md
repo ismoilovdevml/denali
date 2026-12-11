@@ -849,6 +849,19 @@ Kinds:
 - **ops:** the node itself: records dropped by the audit log, the event index or the alert engine,
   audit write errors, SIEM sink failures, or cluster peers that are down.
 
+**Blocking your own infrastructure.** One rule catches a block of your own servers, pods or
+service clients the moment it happens (before a whole service fails):
+
+```toml
+[[alert.rule]]
+name = "own-infra-blocked"
+kind = "event"
+filter = "action=block&client=internal,service"
+group_by = "ip"
+cooldown_secs = 600
+severity = "critical"
+```
+
 Alerts look at every inspected request (allowed ones too, so ratios work), on a bounded queue; the
 proxy never waits for them. Muting a rule in the console (1 h, 4 h, 1 day) records its alerts
 without sending them; mutes do not survive a restart.

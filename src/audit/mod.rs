@@ -217,6 +217,9 @@ pub struct EventFilter {
     pub intel: Option<String>,
     /// Case-insensitive substring of the user agent.
     pub ua: Option<String>,
+    /// Client class list: `internal` (private, CGNAT, loopback, link-local addresses), `service`
+    /// (a `[[bot.service_clients]]` entry matched) or `external` (anything else).
+    pub client: Option<String>,
     /// Anomaly score at least this.
     pub min_score: Option<u32>,
     /// WAF inspection time at least this (microseconds).
@@ -333,6 +336,7 @@ impl EventFilter {
             &self.method,
             &self.ua,
             &self.intel,
+            &self.client,
         ]
         .iter()
         .any(|o| set(o).is_some())
@@ -430,6 +434,18 @@ impl EventFilter {
                 ev.forensics
                     .as_ref()
                     .is_some_and(|f| f.intel.iter().any(|x| list_matches(t, x)))
+            );
+        }
+        if let Some(c) = set(&self.client) {
+            let internal = !crate::geo::is_public(&ev.client_ip);
+            cond!(
+                true,
+                items(c).any(|x| match x.to_ascii_lowercase().as_str() {
+                    "internal" => internal,
+                    "service" => ev.service.is_some(),
+                    "external" => !internal && ev.service.is_none(),
+                    _ => false,
+                })
             );
         }
         if let Some(u) = set(&self.ua) {
