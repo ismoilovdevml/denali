@@ -35,6 +35,7 @@ fn ev(i: u64, action: Action, score: u32) -> Event {
         asn: None,
         as_org: None,
         service: None,
+        forensics: None,
     }
 }
 

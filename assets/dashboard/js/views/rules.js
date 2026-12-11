@@ -422,7 +422,10 @@ export function render(root, ctx, params) {
     const url = h('input', { type: 'text', class: 'grow mono', value: ev ? `${ev.path}${ev.query ? '?' + ev.query : ''}` : '/search?q=1%27%20OR%201%3D1--', 'aria-label': 'URL or path' });
     const ip = h('input', { type: 'text', class: 'mono', placeholder: '192.0.2.10', value: ev ? ev.client_ip : '', 'aria-label': 'Client IP (optional)', style: { width: '170px' } });
     const headers = h('textarea', { rows: 3, placeholder: 'User-Agent: curl/8\nContent-Type: application/json', 'aria-label': 'Headers, one per line' });
-    if (ev) headers.value = [ev.host ? `Host: ${ev.host}` : null, ev.user_agent ? `User-Agent: ${ev.user_agent}` : null].filter(Boolean).join('\n');
+    if (ev) {
+      const captured = ((ev.forensics && ev.forensics.headers) || []).filter(([k, v]) => !/^(host|user-agent|content-length|connection)$/i.test(k) && !String(v).includes('[REDACTED]'));
+      headers.value = [ev.host ? `Host: ${ev.host}` : null, ev.user_agent ? `User-Agent: ${ev.user_agent}` : null, ...captured.map(([k, v]) => `${k}: ${v}`)].filter(Boolean).join('\n');
+    }
     const body = h('textarea', { rows: 3, placeholder: 'Request body (optional)', 'aria-label': 'Body' });
     const out = h('div', { class: 'col gap12', 'aria-live': 'polite' });
     const run = h('button', { class: 'btn primary', type: 'submit', dataset: { need: 'analyze' }, text: 'Inspect' });
@@ -443,7 +446,7 @@ export function render(root, ctx, params) {
           h('p', { class: 'small muted', text: r.note }));
       } catch (er) { mount(out, h('p', { class: 'form-err', text: er.message })); } finally { run.disabled = false; }
     });
-    mount(tester, ev ? [h('p', { class: 'notice', role: 'note' }, h('b', { text: `Replaying event ${ev.id}. ` }), 'Method, URL, host, user agent and client IP come from the event; other headers and the body are not stored, so add them if they matter. Values shown as [REDACTED] were redacted before storage.'), form] : form);
+    mount(tester, ev ? [h('p', { class: 'notice', role: 'note' }, h('b', { text: `Replaying event ${ev.id}. ` }), 'Method, URL, client IP and the captured headers come from the event (credentials were redacted and are left out); the body is not stored, so add it if it matters.'), form] : form);
     if (ev) { tester.scrollIntoView({ block: 'start' }); run.focus(); }
   }
 

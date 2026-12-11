@@ -148,12 +148,15 @@ export function pivot(key, value, { label, extra, cls = '' } = {}) {
 
 // ------------------------------------------------------------------ cURL
 const shq = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-/** A curl command that repeats the request line, host and user agent (headers and body are not stored). */
+/** A curl command that repeats the request line and its captured headers (redacted ones and the body are left out). */
 export function curlOf(ev) {
   const url = `https://${ev.host || 'HOST'}${ev.path}${ev.query ? '?' + ev.query : ''}`;
   const parts = ['curl', '-sk', '-o', '/dev/null', '-w', shq('%{http_code}\\n')];
   if (ev.method && ev.method !== 'GET') parts.push('-X', shq(ev.method));
+  const hdrs = (ev.forensics && ev.forensics.headers) || [];
+  const skip = /^(host|content-length|connection|transfer-encoding|user-agent)$/i;
   if (ev.user_agent) parts.push('-H', shq('User-Agent: ' + ev.user_agent));
+  for (const [k, v] of hdrs) if (!skip.test(k) && !String(v).includes('[REDACTED]')) parts.push('-H', shq(`${k}: ${v}`));
   parts.push(shq(url));
   return parts.join(' ');
 }
@@ -323,6 +326,31 @@ export function openEvent(ev) {
   showEntry({ type: 'event', ev });
 }
 
+/** The order Denali checks a request in, and which findings belong to each step. */
+const STAGES = [
+  ['Ban and access lists', (f) => f.category === 'ip_reputation' || f.rule_id === 'access-deny'],
+  ['Rate limits', (f) => f.category === 'rate_limit'],
+  ['Bot defence', (f) => ['bot', 'ai_crawler', 'scanner', 'trap'].includes(f.category)],
+  ['Custom rules', (f) => f.category === 'custom'],
+  ['Attack detection', () => true],
+];
+
+/** Where the decision came from: each step with its findings, the score and the mode. */
+function decisionPath(ev) {
+  const left = [...(ev.findings || [])];
+  const rows = STAGES.map(([name, test]) => {
+    const mine = left.filter(test);
+    for (const f of mine) left.splice(left.indexOf(f), 1);
+    return [name, mine];
+  });
+  const decided = rows.findIndex(([, fs]) => fs.length);
+  return h('ol', { class: 'trace' }, rows.map(([name, fs], i) => h('li', { class: fs.length ? 'hit' : 'pass' },
+    h('b', { text: name }),
+    fs.length ? h('span', null, ' · ', fs.map((f, k) => [k ? ', ' : '', h('span', { class: 'mono', text: f.rule_id }), f.score ? ` (+${f.score})` : ''])) : h('span', { class: 'muted', text: ' · nothing' }),
+    i === decided ? h('span', { class: 'badge soft', text: 'first signal' }) : null)),
+  h('li', { class: 'pass' }, h('b', { text: 'Outcome' }), ` · score ${ev.score} → ${eventLabel(ev)}${ev.monitored ? ' (monitor mode let it through)' : ''}`));
+}
+
 function renderEvent(body, ev) {
   const json = JSON.stringify(ev, null, 2);
   const loc = (l) => (l ? (l.name != null ? `${l.kind}: ${l.name}` : l.kind) : '');
@@ -351,6 +379,7 @@ function renderEvent(body, ev) {
       ['Query', ev.query || '—', true],
       ['Body bytes', fmtInt(ev.bytes_in)],
     ])),
+    h('section', null, h('h3', { text: 'Decision path' }), decisionPath(ev)),
     h('section', null, h('h3', { text: 'Decision' }), kv([
       ['Outcome', ev.monitored ? h('span', null, pivot('action', 'monitored'), ' monitor mode logged it and let it through') : pivot('action', ev.action, { label: eventLabel(ev) })],
       ['Anomaly score', String(ev.score)],
@@ -358,6 +387,17 @@ function renderEvent(body, ev) {
       ['WAF time', fmtUs(ev.waf_us)],
       ['Upstream', ev.upstream_ms == null ? 'not forwarded' : fmtMs(ev.upstream_ms)],
     ])),
+    ev.forensics ? h('section', null, h('h3', { text: 'Connection' }), kv([
+      ev.forensics.http_version ? ['Protocol', ev.forensics.http_version] : null,
+      ev.forensics.sni ? ['TLS server name', ev.forensics.sni, true] : null,
+      ev.forensics.alpn ? ['ALPN', ev.forensics.alpn, true] : null,
+      ev.forensics.route ? ['Route', ev.forensics.route, true] : null,
+      ev.forensics.node ? ['Node', ev.forensics.node] : null,
+      ev.forensics.resp_type || ev.forensics.resp_bytes != null ? ['Response', `${ev.forensics.resp_type || '—'}${ev.forensics.resp_bytes != null ? ` · ${fmtInt(ev.forensics.resp_bytes)} bytes` : ''}`] : null,
+    ])) : null,
+    ev.forensics && (ev.forensics.headers || []).length ? h('section', null, h('h3', { text: `Request headers (${ev.forensics.headers.length})` }),
+      h('div', { class: 'table-wrap' }, h('table', { class: 'headers' }, h('tbody', null, ev.forensics.headers.map(([k, v]) => h('tr', null, h('td', { class: 'mono small nowrap', text: k }), h('td', { class: 'mono small', text: v })))))),
+      h('p', { class: 'small muted', text: 'Credentials are replaced with [REDACTED] when captured (Authorization keeps its scheme, cookies their names).' })) : null,
     /\[REDACTED\]/.test(JSON.stringify([ev.query, (ev.findings || []).map((f) => f.evidence)])) ? h('p', { class: 'notice', role: 'note', text: 'Credentials in this request were replaced with [REDACTED] before it was stored.' }) : null,
     h('section', null, h('h3', { text: `Findings (${(ev.findings || []).length})` }),
       (ev.findings || []).length ? h('div', { class: 'col' }, ev.findings.map((f) => h('div', { class: 'finding' },

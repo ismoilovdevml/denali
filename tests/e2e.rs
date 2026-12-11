@@ -1580,3 +1580,54 @@ async fn monitor_mode_series_and_low_signal_hints() {
         assert_eq!(m, 1, "series {k}");
     }
 }
+
+#[tokio::test]
+async fn events_keep_forensics_without_credentials() {
+    let (addr, state) = spawn_denali(
+        r#"
+[[rule]]
+id = "no-admin"
+action = "block"
+paths = ["/admin*"]
+"#,
+    )
+    .await;
+    let raw = "GET /admin/x?token=abc HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nAuthorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlc2lnbmF0dXJl\r\nCookie: session=supersecretvalue; theme=dark\r\nX-Api-Key: k-1234567890\r\nX-Trace: plain-value\r\nConnection: close\r\n\r\n";
+    let (st, _) = send(addr, raw).await;
+    assert_eq!(st, 403);
+    let ev = state
+        .audit
+        .recent(&denali::audit::EventFilter::default())
+        .into_iter()
+        .find(|e| e.path == "/admin/x")
+        .expect("event");
+    let fx = ev.forensics.as_ref().expect("forensics");
+    assert_eq!(fx.http_version.as_deref(), Some("HTTP/1.1"));
+    assert!(fx.resp_type.is_some());
+    let get = |n: &str| {
+        fx.headers
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(get("authorization"), Some("Bearer [REDACTED]"));
+    assert_eq!(get("cookie"), Some("session=[REDACTED]; theme=[REDACTED]"));
+    assert_eq!(get("x-api-key"), Some("[REDACTED]"));
+    assert_eq!(get("x-trace"), Some("plain-value"));
+    let json = serde_json::to_string(&*ev).unwrap();
+    assert!(
+        !json.contains("supersecretvalue")
+            && !json.contains("k-1234567890")
+            && !json.contains("eyJhbGci"),
+        "{json}"
+    );
+    // Allowed requests keep the small fields but no headers.
+    let (st, _) = send(addr, &get_path("/ok")).await;
+    assert_eq!(st, 200);
+}
+
+fn get_path(p: &str) -> String {
+    format!(
+        "GET {p} HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nAccept-Language: en\r\nConnection: close\r\n\r\n"
+    )
+}

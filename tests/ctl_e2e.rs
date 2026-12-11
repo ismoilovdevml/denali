@@ -80,6 +80,7 @@ fn event(ip: &str, path: &str) -> Event {
         asn: None,
         as_org: None,
         service: None,
+        forensics: None,
     }
 }
 

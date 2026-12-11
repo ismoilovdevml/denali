@@ -10,6 +10,9 @@
 //! * finding evidence taken from such a parameter, header or cookie (`Location` name), and the same
 //!   patterns inside any other evidence.
 //!
+//! * captured request headers whose name looks like a credential, and the same patterns inside
+//!   any other header value (`Authorization` and cookie values are masked when captured).
+//!
 //! Attack evidence in other parameters is kept, so `?token=…&q=1' or 1=1` still shows the injection.
 
 use crate::core::{Event, Location};
@@ -293,6 +296,21 @@ impl Redactor {
             ev.query = q;
             changed = true;
         }
+        if let Some(fx) = ev.forensics.as_mut() {
+            for (name, value) in fx.headers.iter_mut() {
+                // Masked when captured (Authorization keeps its scheme, cookies their names).
+                if value.contains(MARK) {
+                    continue;
+                }
+                if self.is_secret_name(name) {
+                    *value = MARK.into();
+                    changed = true;
+                } else if let Cow::Owned(v) = self.patterns(value) {
+                    *value = v;
+                    changed = true;
+                }
+            }
+        }
         for f in &mut ev.findings {
             if f.evidence.is_empty() || f.evidence == MARK {
                 continue;
@@ -432,6 +450,7 @@ mod tests {
             asn: None,
             as_org: None,
             service: None,
+            forensics: None,
         };
         assert!(!off.event(&mut e));
         assert_eq!(e.query, "token=abc");

@@ -374,6 +374,7 @@ mod tests {
             asn: Some(14061),
             as_org: Some("DigitalOcean".into()),
             service: None,
+            forensics: None,
         })
     }
 

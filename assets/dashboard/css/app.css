@@ -639,3 +639,9 @@ table.admin-log td { vertical-align: top; }
 .density-comfortable .nav a { min-height: 38px; }
 .density-comfortable .facet-row { padding: 4px 6px; }
 .node-detail td { background: var(--surface2); }
+.trace { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 3px; font-size: 12px; }
+.trace li.pass { color: var(--muted); }
+.trace li.pass b { font-weight: 500; }
+.trace li.hit b { color: var(--ink); }
+.trace .badge { margin-left: 6px; }
+table.headers td { height: auto; padding: 3px 6px; vertical-align: top; overflow-wrap: anywhere; }

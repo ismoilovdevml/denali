@@ -78,6 +78,9 @@ pub struct AuditConfig {
     pub sinks: Vec<sink::SinkConfig>,
     /// Indexed event store for fast console searches (`[audit.index]`, off by default).
     pub index: index::IndexConfig,
+    /// Keep the request headers of logged (non-allowed) requests in their events, with
+    /// credentials replaced: `Authorization`, cookies (names kept), and secret-looking names.
+    pub capture_headers: bool,
 }
 
 impl Default for AuditConfig {
@@ -102,6 +105,7 @@ impl Default for AuditConfig {
             stats_snapshot_secs: 60,
             sinks: Vec::new(),
             index: index::IndexConfig::default(),
+            capture_headers: true,
         }
     }
 }

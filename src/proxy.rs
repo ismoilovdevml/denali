@@ -629,7 +629,22 @@ impl Proxy {
             asn: geo.asn,
             as_org: geo.as_org.clone(),
             service: v.service.as_ref().map(|s| s.name.to_string()),
+            forensics: None,
         };
+        ev.forensics = Some(Box::new(crate::core::Forensics {
+            http_version: Some(format!("{:?}", parts.version)),
+            sni: tls.as_ref().and_then(|t| t.sni.clone()),
+            alpn: tls.as_ref().and_then(|t| t.alpn.clone()),
+            node: state.cluster.get().map(|c| c.node().to_string()),
+            route: cfg.route_for(&host).map(|i| cfg.routes[i].hosts.join(",")),
+            resp_bytes: None,
+            resp_type: None,
+            headers: if cfg.audit.capture_headers && (action != Action::Allow || monitored) {
+                capture_headers(&parts.headers)
+            } else {
+                Vec::new()
+            },
+        }));
 
         // API callers get JSON they can parse instead of an HTML page.
         let api = matches!(action, Action::Block | Action::Challenge)
@@ -708,6 +723,17 @@ impl Proxy {
             }
         }
         ev.status = resp.status().as_u16();
+        if let Some(fx) = ev.forensics.as_mut() {
+            let h = resp.headers();
+            fx.resp_bytes = h
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok());
+            fx.resp_type = h
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .map(|v| truncate(v, 100));
+        }
         if !v.bypass {
             state.bot.observe(client_ip, &path, ev.status, now);
         }
@@ -800,6 +826,7 @@ impl Proxy {
             asn: geo.asn,
             as_org: geo.as_org.clone(),
             service: None,
+            forensics: None,
         };
         self.state.audit.record(ev);
         let api = wants_json(
@@ -1504,6 +1531,37 @@ contact the site owner and quote the reference below.</p><p>Reference: <code>{ev
 /// Kept for callers outside the proxy; new code should use [`crate::net::path`].
 pub fn percent_decode_lossy(s: &str) -> String {
     crate::net::path::percent_decode(s).into_owned()
+}
+
+/// Request headers for an event: at most 40, names up to 64 and values up to 256 characters.
+/// Credentials never reach the event: `Authorization` / `Proxy-Authorization` are masked and
+/// cookies keep their names only (other secret-looking names are masked by the redactor).
+fn capture_headers(h: &http::HeaderMap) -> Vec<(String, String)> {
+    const MARK: &str = crate::audit::redact::MARK;
+    h.iter()
+        .take(40)
+        .map(|(k, v)| {
+            let name = truncate(k.as_str(), 64);
+            let raw = String::from_utf8_lossy(v.as_bytes());
+            let value = match k.as_str() {
+                "authorization" | "proxy-authorization" => match raw.split_once(' ') {
+                    // Keep the scheme: "Bearer [REDACTED]".
+                    Some((scheme, _)) if scheme.len() <= 20 => format!("{scheme} {MARK}"),
+                    _ => MARK.to_string(),
+                },
+                "cookie" => raw
+                    .split(';')
+                    .map(|c| c.split_once('=').map_or(c.trim(), |(n, _)| n.trim()))
+                    .filter(|n| !n.is_empty())
+                    .map(|n| format!("{n}={MARK}"))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                "set-cookie" => MARK.to_string(),
+                _ => truncate(&raw, 256),
+            };
+            (name, value)
+        })
+        .collect()
 }
 
 #[cfg(test)]

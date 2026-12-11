@@ -333,6 +333,7 @@ well if a ban must never hit them.
 | `stats_path` | unset | Statistics snapshot file. Default: `denali-stats.json` next to the audit log; none without one. |
 | `stats_snapshot_secs` | `60` | Seconds between statistics snapshots. 0 = do not persist statistics. |
 | `sink` | see `[[audit.sink]]` | SIEM streaming sinks (`[[audit.sink]]`). |
+| `capture_headers` | `true` | Keep the request headers of logged (non-allowed) requests in their events (`forensics.headers`), with credentials replaced: `Authorization` keeps only its scheme, cookies only their names, secret-looking names and JWT / long-token values are masked. Every event also records the HTTP version, TLS server name and ALPN, the route, the cluster node and the response size and type. |
 | `index` | see `[audit.index]` | Indexed event store for fast console searches (`[audit.index]`, off by default). |
 
 ## `[audit.index]`

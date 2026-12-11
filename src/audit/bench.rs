@@ -44,6 +44,7 @@ fn long_event(i: usize, cc: &str) -> Event {
         asn: Some(64496),
         as_org: Some("Example Net".into()),
         service: None,
+        forensics: None,
     }
 }
 

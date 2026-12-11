@@ -184,6 +184,37 @@ pub struct Event {
     /// Name of the `[[bot.service_clients]]` entry the request matched ("internal service" class).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
+    /// Request details for investigation (HTTP version, TLS, node, route, response, headers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forensics: Option<Box<Forensics>>,
+}
+
+/// Details of a request kept for investigation. Headers are captured for logged (non-allowed)
+/// requests only, with credentials replaced (see `audit::redact`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Forensics {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<String>,
+    /// TLS server name the client asked for (when Denali terminates TLS).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sni: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alpn: Option<String>,
+    /// Cluster node that handled the request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// The `[[route]]` that served it (its host patterns).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+    /// Response size from `Content-Length` and its type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resp_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resp_type: Option<String>,
+    /// Request headers in arrival order, as `[name, value]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub headers: Vec<(String, String)>,
 }
 
 pub fn now_ms() -> u64 {

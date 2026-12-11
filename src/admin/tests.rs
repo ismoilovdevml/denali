@@ -100,6 +100,7 @@ fn sample_event(action: Action) -> Event {
         asn: None,
         as_org: None,
         service: None,
+        forensics: None,
     }
 }
 

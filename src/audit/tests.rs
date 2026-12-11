@@ -48,6 +48,7 @@ fn ev(i: u64, action: Action) -> Event {
         asn: None,
         as_org: None,
         service: None,
+        forensics: None,
     }
 }
 
