@@ -54,6 +54,8 @@ pub struct AppState {
     history_path: Option<PathBuf>,
     /// Lines in the history file; it is rewritten with the kept versions past twice the limit.
     history_lines: AtomicUsize,
+    /// Scheduled reports (`[[alert.report]]`): what each one last did.
+    pub reports: crate::admin::schedule::Reports,
 }
 
 /// One version of the console overrides: who changed them, how, and the result.
@@ -172,8 +174,11 @@ impl AppState {
             ),
             history: parking_lot::Mutex::new(history),
             history_path: hist_path,
+            reports: Default::default(),
         });
         let _ = st.me.set(Arc::downgrade(&st));
+        st.reports
+            .load(st.overrides_path.as_deref().and_then(|p| p.parent()));
         st.start_alerts(&st.cfg.load())?;
         st.schedule_under_attack_end();
         st.apis.set_capacity(if st.cfg.load().api.discovery {

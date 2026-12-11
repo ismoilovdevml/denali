@@ -183,6 +183,7 @@ async fn run(path: PathBuf, cfg: Config) -> anyhow::Result<()> {
             }
         });
     }
+    tokio::spawn(denali::admin::schedule::run(state.clone()));
     tokio::spawn(denali::metrics::summary_loop(
         state.clone(),
         std::time::Duration::from_secs(60),

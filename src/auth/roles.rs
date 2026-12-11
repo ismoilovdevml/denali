@@ -120,6 +120,8 @@ pub const ENDPOINTS: &[EndpointRule] = &[
     ep("POST", "/api/intel/refresh", Action::ManagePolicies),
     ep("POST", "/api/alerts/test", Action::ManagePolicies),
     ep("POST", "/api/alerts/mute", Action::ManagePolicies),
+    ep("GET", "/api/reports/schedules", Action::Read),
+    ep("POST", "/api/reports/schedules/*", Action::ManagePolicies),
     ep("POST", "/api/bans", Action::ManageBans),
     ep("DELETE", "/api/bans/*", Action::ManageBans),
     ep("GET", "/api/geo", Action::Read),

@@ -1,6 +1,6 @@
 // Reports & export: printable report (browser "Save as PDF"), event export (CSV / JSON) with
 // filters, event explorer and the audit chain head.
-import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtBytes, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL, applyCoverage, rangeText, MONITORED_LABEL, sharedRange, setSharedRange } from '../lib.js';
+import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtBytes, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL, applyCoverage, rangeText, MONITORED_LABEL, sharedRange, setSharedRange, scopedHosts, applyPermissions } from '../lib.js';
 import { downsample } from '../charts.js';
 
 const PERIODS = { '1h': ['Last hour', '10s', 3600e3], '24h': ['Last 24 hours', '1m', 86400e3], '7d': ['Last 7 days', '1h', 7 * 86400e3], '30d': ['Last 30 days', '1d', 30 * 86400e3] };
@@ -80,10 +80,48 @@ export function render(root, ctx, params) {
     h('div', { class: 'row wrap between' }, previewInfo, h('button', { class: 'btn sm', type: 'button', text: 'Open in the events explorer →', onclick: () => ctx.explore({ action: f.action, category: f.category, ip: f.ip, country: f.country.toUpperCase(), q: f.q, host: f.host.trim(), path: f.path, rule: f.rule, id: f.id, ...(f.source === 'audit' ? { source: 'audit', range: f.span === 'all' ? '7d' : f.span || '24h' } : {}) }) })), table);
 
   const auditCard = h('section', { class: 'glass card card-in no-print' });
+  const schedCard = h('section', { class: 'glass card card-in no-print', hidden: true });
 
   // Arriving with a filter (search, "Events" buttons) shows the matching events first.
   const reportGrid = h('div', { class: 'grid g-2-1' }, builder, h('div', { class: 'wide col gap16' }, paper));
-  if (fromUrl) mount(root, exportCard, reportGrid, auditCard); else mount(root, reportGrid, exportCard, auditCard);
+  if (fromUrl) mount(root, exportCard, reportGrid, schedCard, auditCard); else mount(root, reportGrid, schedCard, exportCard, auditCard);
+
+  /** [[alert.report]]: reports the server sends on a schedule, with their last outcome. */
+  async function drawSchedules() {
+    if (scopedHosts()) return;
+    let r;
+    try { r = await api('/api/reports/schedules'); } catch { return; }
+    const rows = r.schedules || [];
+    schedCard.hidden = false;
+    if (!rows.length) {
+      mount(schedCard, h('h2', { text: 'Scheduled reports' }), h('p', { class: 'small muted' }, 'None. Add ', h('code', { text: '[[alert.report]]' }), ' (every = "weekly", day = "mon", at = "09:00", utc_offset = "+05:00", channels = ["ops"]) to send the PDF or XLSX report to Telegram, Slack or a webhook.'));
+      return;
+    }
+    const when = (x) => x.every === 'daily' ? `daily ${x.at}` : x.every === 'weekly' ? `${x.day || 'mon'} ${x.at}` : `day ${x.day || 1} ${x.at}`;
+    const last = (l) => !l ? '—' : l.what === 'missed' ? `missed ${fmtAgo(l.ts_ms)}` : `${l.ok ? 'sent' : 'failed'} ${fmtAgo(l.ts_ms)}${l.what === 'manual' ? ' (manual)' : ''}${l.ok ? ` · ${fmtBytes(l.bytes)}` : ''}`;
+    const table = h('table', { class: 'tbl' },
+      h('thead', null, h('tr', null, ['Name', 'When', 'Covers', 'Format', 'Channels', 'Next', 'Last', ''].map((t) => h('th', { text: t })))),
+      h('tbody', null, rows.map((x) => {
+        const btn = h('button', { class: 'btn sm', type: 'button', text: x.running ? 'Sending…' : 'Send now', disabled: x.running, dataset: { need: 'manage_policies' } });
+        btn.addEventListener('click', async () => {
+          btn.disabled = true; btn.textContent = 'Sending…';
+          try { await api(`/api/reports/schedules/${encodeURIComponent(x.name)}/send`, { method: 'POST' }); toast(`Report "${x.name}" sent`); } catch (e) { toast(e.message, true); }
+          drawSchedules();
+        });
+        return h('tr', null,
+          h('td', null, h('b', { text: x.name }), x.host ? h('div', { class: 'small muted', text: x.host }) : null),
+          h('td', { text: `${when(x)} UTC${x.utc_offset}` }),
+          h('td', { text: PERIODS[x.period] ? PERIODS[x.period][0] : x.period }),
+          h('td', { text: x.format.toUpperCase() }),
+          h('td', { text: x.channels.join(', ') }),
+          h('td', { text: !x.this_node ? `node ${x.node}` : x.next_ms ? fmtTime(x.next_ms, true) : '—' }),
+          h('td', null, h('span', { text: last(x.last) }), x.last && x.last.error ? h('div', { class: 'small form-err', text: x.last.error }) : null),
+          h('td', null, btn));
+      })));
+    mount(schedCard, h('div', null, h('h2', { text: 'Scheduled reports' }), h('p', { class: 'card-sub', text: 'Sent by the server on a schedule ([[alert.report]]). Telegram gets the file; Slack gets the key figures and a link; webhooks get the file in base64.' })), h('div', { class: 'tbl-wrap' }, table));
+    applyPermissions(schedCard);
+  }
+  drawSchedules();
 
   function windowMs() {
     const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 }[f.span];

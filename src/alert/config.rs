@@ -20,6 +20,188 @@ pub struct AlertConfig {
     pub channels: Vec<ChannelConfig>,
     #[serde(rename = "rule")]
     pub rules: Vec<AlertRule>,
+    /// Scheduled reports sent to channels (`[[alert.report]]`).
+    #[serde(rename = "report")]
+    pub reports: Vec<ReportSchedule>,
+}
+
+/// How often a scheduled report goes out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Every {
+    Daily,
+    #[default]
+    Weekly,
+    Monthly,
+}
+
+impl Every {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Every::Daily => "daily",
+            Every::Weekly => "weekly",
+            Every::Monthly => "monthly",
+        }
+    }
+}
+
+/// `[[alert.report]]`: the security report (PDF or XLSX) sent to channels on a schedule.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReportSchedule {
+    pub name: String,
+    pub every: Every,
+    /// weekly: `mon` ... `sun` (default `mon`); monthly: day of the month, 1-28 (default 1).
+    pub day: Option<String>,
+    /// Local time of day, `HH:MM` (default `08:00`).
+    pub at: String,
+    /// Offset of that local time from UTC, `+05:00` (default `+00:00`).
+    pub utc_offset: String,
+    /// Period the report covers: `24h`, `7d` or `30d` (default: day, week or 30 days by `every`).
+    pub period: Option<String>,
+    /// `pdf` (default) or `xlsx`.
+    pub format: String,
+    /// Only this host (its per-host statistics and events).
+    pub host: Option<String>,
+    /// Event table from `memory` (default) or the `audit` log.
+    pub source: String,
+    /// Rows in the event table, 1-1000.
+    pub events: usize,
+    /// `[[alert.channel]]` names.
+    pub channels: Vec<String>,
+    /// In a cluster: only the node with this name sends it (default: every node sends its own).
+    pub node: Option<String>,
+}
+
+impl Default for ReportSchedule {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            every: Every::Weekly,
+            day: None,
+            at: "08:00".into(),
+            utc_offset: "+00:00".into(),
+            period: None,
+            format: "pdf".into(),
+            host: None,
+            source: "memory".into(),
+            events: 100,
+            channels: Vec::new(),
+            node: None,
+        }
+    }
+}
+
+impl ReportSchedule {
+    /// Minutes after local midnight.
+    pub fn at_minutes(&self) -> Result<u32, String> {
+        let (h, m) = self
+            .at
+            .trim()
+            .split_once(':')
+            .ok_or_else(|| format!("at {:?}: expected HH:MM", self.at))?;
+        match (h.parse::<u32>(), m.parse::<u32>()) {
+            (Ok(h), Ok(m)) if h < 24 && m < 60 => Ok(h * 60 + m),
+            _ => Err(format!("at {:?}: expected HH:MM (00:00-23:59)", self.at)),
+        }
+    }
+
+    /// Offset from UTC in minutes (`+05:00` -> 300).
+    pub fn offset_minutes(&self) -> Result<i64, String> {
+        let s = self.utc_offset.trim();
+        let bad = || {
+            format!(
+                "utc_offset {:?}: expected +HH:MM or -HH:MM",
+                self.utc_offset
+            )
+        };
+        let (sign, rest) = match s.as_bytes().first() {
+            Some(b'+') => (1, &s[1..]),
+            Some(b'-') => (-1, &s[1..]),
+            _ => return Err(bad()),
+        };
+        let (h, m) = rest.split_once(':').ok_or_else(bad)?;
+        match (h.parse::<i64>(), m.parse::<i64>()) {
+            (Ok(h), Ok(m)) if h <= 14 && m < 60 => Ok(sign * (h * 60 + m)),
+            _ => Err(bad()),
+        }
+    }
+
+    /// weekly: 0 = Monday ... 6 = Sunday; monthly: day of the month; daily: 0.
+    pub fn day_number(&self) -> Result<u32, String> {
+        let d = self.day.as_deref().map(str::trim).unwrap_or("");
+        match self.every {
+            Every::Daily => Ok(0),
+            Every::Weekly => {
+                const DAYS: [&str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+                if d.is_empty() {
+                    return Ok(0);
+                }
+                let k = d.to_ascii_lowercase();
+                DAYS.iter()
+                    .position(|x| k.starts_with(x))
+                    .map(|i| i as u32)
+                    .ok_or_else(|| format!("day {d:?}: expected mon, tue, ... sun"))
+            }
+            Every::Monthly => {
+                if d.is_empty() {
+                    return Ok(1);
+                }
+                match d.parse::<u32>() {
+                    Ok(n) if (1..=28).contains(&n) => Ok(n),
+                    _ => Err(format!("day {d:?}: expected 1 to 28 for a monthly report")),
+                }
+            }
+        }
+    }
+
+    /// Report period key (`24h`, `7d`, `30d`).
+    pub fn period_key(&self) -> &str {
+        match self.period.as_deref().map(str::trim) {
+            Some(p) if !p.is_empty() => p,
+            _ => match self.every {
+                Every::Daily => "24h",
+                Every::Weekly => "7d",
+                Every::Monthly => "30d",
+            },
+        }
+    }
+
+    fn validate(&self, channels: &std::collections::HashSet<&str>) -> Result<(), String> {
+        self.at_minutes()?;
+        self.offset_minutes()?;
+        self.day_number()?;
+        if !["1h", "24h", "7d", "30d"].contains(&self.period_key()) {
+            return Err(format!(
+                "period {:?}: expected 24h, 7d or 30d",
+                self.period_key()
+            ));
+        }
+        if !["pdf", "xlsx"].contains(&self.format.as_str()) {
+            return Err(format!("format {:?}: expected pdf or xlsx", self.format));
+        }
+        if !["memory", "audit"].contains(&self.source.as_str()) {
+            return Err(format!(
+                "source {:?}: expected memory or audit",
+                self.source
+            ));
+        }
+        if !(1..=1000).contains(&self.events) {
+            return Err("events must be 1 to 1000".into());
+        }
+        if self.channels.is_empty() {
+            return Err("needs channels".into());
+        }
+        for c in &self.channels {
+            if !channels.contains(c.as_str()) {
+                return Err(format!("no alert.channel named {c:?}"));
+            }
+        }
+        if let Some(h) = &self.host {
+            crate::config::normalize_host_pattern(h).map_err(|e| format!("host: {e}"))?;
+        }
+        Ok(())
+    }
 }
 
 impl Default for AlertConfig {
@@ -31,6 +213,7 @@ impl Default for AlertConfig {
             history: 500,
             channels: Vec::new(),
             rules: Vec::new(),
+            reports: Vec::new(),
         }
     }
 }
@@ -343,6 +526,18 @@ impl AlertConfig {
                         r.name
                     );
                 }
+            }
+        }
+        let mut reports = std::collections::HashSet::new();
+        for r in &self.reports {
+            if r.name.trim().is_empty() {
+                anyhow::bail!("[[alert.report]] needs a name");
+            }
+            if !reports.insert(r.name.as_str()) {
+                anyhow::bail!("alert.report {:?} is defined twice", r.name);
+            }
+            if let Err(e) = r.validate(&names) {
+                anyhow::bail!("alert.report {:?}: {e}", r.name);
             }
         }
         if let Some(u) = &self.console_url

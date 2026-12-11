@@ -20,6 +20,7 @@ mod http_util;
 mod identity;
 pub mod overrides;
 mod report;
+pub mod schedule;
 pub(crate) mod scope;
 #[cfg(test)]
 mod tests;
@@ -518,6 +519,35 @@ impl Admin {
                 }
             }
             (&Method::GET, "/api/alerts") => alerts::status(st),
+            (&Method::GET, "/api/reports/schedules") => json_ok(&schedule::status(st)),
+            (&Method::POST, p)
+                if p.starts_with("/api/reports/schedules/") && p.ends_with("/send") =>
+            {
+                let name =
+                    percent_decode(&p["/api/reports/schedules/".len()..p.len() - "/send".len()]);
+                match schedule::send_now(st, &name).await {
+                    Ok(v) => {
+                        st.audit
+                            .record_admin(
+                                &actor,
+                                "report_send",
+                                json!({ "name": name, "ok": true }),
+                            )
+                            .await;
+                        json_ok(&v)
+                    }
+                    Err(e) => {
+                        st.audit
+                            .record_admin(
+                                &actor,
+                                "report_send",
+                                json!({ "name": name, "ok": false, "error": e }),
+                            )
+                            .await;
+                        err(StatusCode::BAD_GATEWAY, &e)
+                    }
+                }
+            }
             (&Method::POST, "/api/alerts/test") => alerts::test(st, req, &actor).await,
             (&Method::POST, "/api/alerts/mute") => alerts::mute(st, req, &actor).await,
             (&Method::GET, "/api/bans") => self.list_bans(),

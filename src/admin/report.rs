@@ -14,8 +14,8 @@ use http::{HeaderValue, Response, StatusCode, header};
 use serde_json::Value;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Fmt {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fmt {
     Xlsx,
     Pdf,
     Json,
@@ -268,23 +268,58 @@ pub async fn report(st: &Arc<AppState>, query: &str) -> Resp {
         "audit" => true,
         _ => return err(StatusCode::BAD_REQUEST, "source must be memory or audit"),
     };
-    let audit_path = st.audit.path().map(std::path::PathBuf::from);
-    if from_audit && audit_path.is_none() {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "the audit log is disabled ([audit] path)",
-        );
-    }
     let n = get("events")
         .parse::<usize>()
         .unwrap_or(DEFAULT_EVENTS)
         .clamp(1, MAX_EVENTS);
     let host = Some(get("host").trim()).filter(|h| !h.is_empty());
+    let r = match render(st, fmt, period, host, from_audit, n).await {
+        Ok(r) => r,
+        Err((code, e)) => return err(code, &e),
+    };
+    let mut resp = Response::new(full(Bytes::from(r.body)));
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(r.content_type),
+    );
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", r.filename)) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    resp
+}
+
+/// A finished report file.
+pub(crate) struct Rendered {
+    pub body: Vec<u8>,
+    pub content_type: &'static str,
+    pub filename: String,
+    /// Title, period and key figures, for a message that goes with the file.
+    pub summary: String,
+}
+
+/// Build a report (shared by `GET /api/report` and scheduled reports).
+pub(crate) async fn render(
+    st: &Arc<AppState>,
+    fmt: Fmt,
+    period: Period,
+    host: Option<&str>,
+    from_audit: bool,
+    n: usize,
+) -> Result<Rendered, (StatusCode, String)> {
+    let audit_path = st.audit.path().map(std::path::PathBuf::from);
+    if from_audit && audit_path.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "the audit log is disabled ([audit] path)".into(),
+        ));
+    }
     let now = now_ms();
     let mut rep = match build(st, period, now, host) {
         Ok(r) => r,
-        Err(e) => return err(StatusCode::NOT_FOUND, e),
+        Err(e) => return Err((StatusCode::NOT_FOUND, e.into())),
     };
+    let summary = summary_text(&rep, host);
     let events = (!from_audit).then(|| st.audit.ring_events());
     let redactor = st.audit.redactor().clone();
     let from = rep.from_ms;
@@ -329,10 +364,10 @@ pub async fn report(st: &Arc<AppState>, query: &str) -> Resp {
     .await;
     let body = match r {
         Ok(Ok(b)) => b,
-        Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, &format!("report: {e}")),
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(Err(e)) => return Err((StatusCode::INTERNAL_SERVER_ERROR, format!("report: {e}"))),
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
     };
-    let (ctype, ext) = match fmt {
+    let (content_type, ext) = match fmt {
         Fmt::Xlsx => (
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             "xlsx",
@@ -341,9 +376,6 @@ pub async fn report(st: &Arc<AppState>, query: &str) -> Resp {
         Fmt::Json => ("application/json", "json"),
     };
     let stamp = rfc3339(now)[..16].replace([':', 'T'], "-");
-    let mut resp = Response::new(full(Bytes::from(body)));
-    let h = resp.headers_mut();
-    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(ctype));
     let host_part = host
         .map(|h| {
             let h = crate::audit::host_stats::host_key(h);
@@ -360,11 +392,35 @@ pub async fn report(st: &Arc<AppState>, query: &str) -> Resp {
             format!("{safe}-")
         })
         .unwrap_or_default();
-    if let Ok(v) = HeaderValue::from_str(&format!(
-        "attachment; filename=\"denali-report-{host_part}{}-{stamp}.{ext}\"",
-        period.key()
-    )) {
-        h.insert(header::CONTENT_DISPOSITION, v);
+    Ok(Rendered {
+        body,
+        content_type,
+        filename: format!("denali-report-{host_part}{}-{stamp}.{ext}", period.key()),
+        summary,
+    })
+}
+
+/// Plain-text summary: title, period, host and the key figures.
+fn summary_text(rep: &Report, host: Option<&str>) -> String {
+    let mut s = format!("{} · {}", rep.title, rep.period_label);
+    if let Some(h) = host {
+        s.push_str(&format!(" · {h}"));
     }
-    resp
+    s.push('\n');
+    s.push_str(&format!(
+        "{} – {} UTC\n",
+        rfc3339(rep.from_ms)[..16].replace('T', " "),
+        rfc3339(rep.to_ms)[..16].replace('T', " ")
+    ));
+    for (label, value, note) in &rep.kpis {
+        s.push_str(&format!("• {label}: {value}"));
+        if !note.is_empty() {
+            s.push_str(&format!(" ({note})"));
+        }
+        s.push('\n');
+    }
+    if let Some((cat, n)) = rep.attacks.first() {
+        s.push_str(&format!("Top attack type: {cat} ({})\n", fmt_int(*n)));
+    }
+    s
 }

@@ -132,6 +132,7 @@ struct Req {
     url: String,
     body: Vec<u8>,
     headers: Vec<(String, String)>,
+    content_type: String,
 }
 
 fn secret(
@@ -163,6 +164,7 @@ fn request(ch: &ChannelConfig, f: Option<&Fire>, o: &Origin) -> Result<Req, Stri
                 ),
                 body: serde_json::to_vec(&body).unwrap_or_default(),
                 headers: vec![],
+                content_type: JSON.into(),
             })
         }
         ChannelKind::Slack => {
@@ -175,6 +177,7 @@ fn request(ch: &ChannelConfig, f: Option<&Fire>, o: &Origin) -> Result<Req, Stri
                 url,
                 body: serde_json::to_vec(&json!({ "text": text })).unwrap_or_default(),
                 headers: vec![],
+                content_type: JSON.into(),
             })
         }
         ChannelKind::Webhook => {
@@ -191,9 +194,135 @@ fn request(ch: &ChannelConfig, f: Option<&Fire>, o: &Origin) -> Result<Req, Stri
                     crate::audit::sink::sign(&k, &body),
                 ));
             }
-            Ok(Req { url, body, headers })
+            Ok(Req {
+                url,
+                body,
+                headers,
+                content_type: JSON.into(),
+            })
         }
     }
+}
+
+const JSON: &str = "application/json";
+
+/// A report file for a channel.
+pub struct FileMsg<'a> {
+    /// Schedule name.
+    pub name: &'a str,
+    pub filename: &'a str,
+    pub content_type: &'a str,
+    pub body: &'a [u8],
+    /// Title, period and key figures.
+    pub summary: &'a str,
+}
+
+/// Telegram: the file as a document with the summary as caption. Slack (incoming webhooks cannot
+/// carry files): the summary and a link to the console. Webhook: JSON with the file in base64.
+fn file_request(ch: &ChannelConfig, m: &FileMsg, o: &Origin) -> Result<Req, String> {
+    let head = format!("Denali report {:?} from {}", m.name, o.node);
+    match ch.kind {
+        ChannelKind::Telegram => {
+            let token = secret(&ch.bot_token, &ch.bot_token_file, "bot_token")?
+                .ok_or("telegram bot token is empty")?;
+            let caption = crate::core::truncate(&format!("{head}\n{}", m.summary), 1000);
+            let boundary = format!("denali-{:016x}", rand::random::<u64>());
+            let mut body = Vec::with_capacity(m.body.len() + 2048);
+            let field = |body: &mut Vec<u8>, name: &str, value: &str| {
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            };
+            field(&mut body, "chat_id", ch.chat_id.as_deref().unwrap_or(""));
+            field(&mut body, "caption", &caption);
+            let fname: String = m
+                .filename
+                .chars()
+                .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
+                .collect();
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"document\"; filename=\"{fname}\"\r\nContent-Type: {}\r\n\r\n",
+                    m.content_type
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(m.body);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+            Ok(Req {
+                url: format!(
+                    "{}/bot{token}/sendDocument",
+                    ch.api_url.trim_end_matches('/')
+                ),
+                body,
+                headers: vec![],
+                content_type: format!("multipart/form-data; boundary={boundary}"),
+            })
+        }
+        ChannelKind::Slack => {
+            let url = secret(&ch.url, &ch.url_file, "url")?.ok_or("slack url is empty")?;
+            let mut text = format!("*{head}*\n{}", m.summary);
+            match &o.console_url {
+                Some(u) => text.push_str(&format!(
+                    "\nThe file ({}) is in the console: {}/#reports",
+                    m.filename,
+                    u.trim_end_matches('/')
+                )),
+                None => text.push_str(
+                    "\n(Slack incoming webhooks cannot carry files: download it in the console, Reports.)",
+                ),
+            }
+            Ok(Req {
+                url,
+                body: serde_json::to_vec(&json!({ "text": crate::core::truncate(&text, 3000) }))
+                    .unwrap_or_default(),
+                headers: vec![],
+                content_type: JSON.into(),
+            })
+        }
+        ChannelKind::Webhook => {
+            use base64::Engine as _;
+            let url = secret(&ch.url, &ch.url_file, "url")?.ok_or("webhook url is empty")?;
+            let v = json!({
+                "type": "denali.report",
+                "node": o.node,
+                "name": m.name,
+                "summary": m.summary,
+                "filename": m.filename,
+                "content_type": m.content_type,
+                "size": m.body.len(),
+                "file_base64": base64::engine::general_purpose::STANDARD.encode(m.body),
+            });
+            let body = serde_json::to_vec(&v).unwrap_or_default();
+            let mut headers = vec![];
+            if let Some(k) = secret(&ch.hmac_secret, &ch.hmac_secret_file, "hmac_secret")? {
+                headers.push((
+                    "x-denali-signature".into(),
+                    crate::audit::sink::sign(&k, &body),
+                ));
+            }
+            Ok(Req {
+                url,
+                body,
+                headers,
+                content_type: JSON.into(),
+            })
+        }
+    }
+}
+
+/// Deliver a report file, with retries. Returns the attempts used.
+pub async fn deliver_file(
+    client: &HttpClient,
+    ch: &ChannelConfig,
+    m: &FileMsg<'_>,
+    o: &Origin,
+) -> Result<u32, String> {
+    let req = file_request(ch, m, o)?;
+    send_req(client, ch, &req).await
 }
 
 /// Deliver one message (`f` = None: a test message), with retries. Returns the attempts used.
@@ -204,11 +333,15 @@ pub async fn deliver(
     o: &Origin,
 ) -> Result<u32, String> {
     let req = request(ch, f, o)?;
+    send_req(client, ch, &req).await
+}
+
+async fn send_req(client: &HttpClient, ch: &ChannelConfig, req: &Req) -> Result<u32, String> {
     let attempts = ch.max_attempts.clamp(1, 10);
     let mut wait = Duration::from_secs(1);
     let mut last = String::new();
     for n in 1..=attempts {
-        match post(client, ch, &req).await {
+        match post(client, ch, req).await {
             Ok(()) => return Ok(n),
             Err((msg, retry)) => {
                 last = msg;
@@ -227,7 +360,7 @@ async fn post(client: &HttpClient, ch: &ChannelConfig, r: &Req) -> Result<(), (S
     let mut b = http::Request::builder()
         .method(http::Method::POST)
         .uri(&r.url)
-        .header("content-type", "application/json")
+        .header("content-type", r.content_type.as_str())
         .header("user-agent", concat!("denali/", env!("CARGO_PKG_VERSION")));
     for (k, v) in ch.headers.iter() {
         b = b.header(k.as_str(), v.as_str());

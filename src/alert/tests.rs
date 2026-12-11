@@ -524,3 +524,188 @@ fn event_rules_cap_messages_per_cooldown() {
     );
     assert_eq!(e.status()[0]["suppressed"], 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn scheduled_report_is_sent_once_per_slot() {
+    use base64::Engine as _;
+    let (base, seen) = mock(200).await;
+    let dir = std::env::temp_dir().join(format!("denali-sched-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cfg = crate::config::Config::default();
+    cfg.server.upstream = "http://127.0.0.1:1".into();
+    cfg.audit.path = None;
+    cfg.admin.state_file = Some(
+        dir.join("denali-console.json")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    let report = ReportSchedule {
+        name: "daily".into(),
+        every: Every::Daily,
+        at: "08:00".into(),
+        channels: vec!["tg".into(), "hook".into()],
+        ..Default::default()
+    };
+    cfg.alert = AlertConfig {
+        node_name: Some("waf-1".into()),
+        channels: vec![
+            ChannelConfig {
+                name: "tg".into(),
+                kind: ChannelKind::Telegram,
+                bot_token: Some("123:SECRET".into()),
+                chat_id: Some("-100".into()),
+                api_url: base.clone(),
+                ..Default::default()
+            },
+            ChannelConfig {
+                name: "hook".into(),
+                kind: ChannelKind::Webhook,
+                url: Some(format!("{base}/hook")),
+                hmac_secret: Some("0123456789abcdef".into()),
+                ..Default::default()
+            },
+        ],
+        reports: vec![report.clone()],
+        ..Default::default()
+    };
+    cfg.alert.validate().unwrap();
+    let st = crate::state::AppState::new(cfg.clone(), None).unwrap();
+    for _ in 0..3 {
+        st.audit.record(ev("203.0.113.5", 403, Action::Block));
+    }
+    // Just after today's 08:00 UTC slot: sent once, not again on the next tick.
+    let slot = crate::alert::schedule::last_slot(&report, crate::core::now_ms()).unwrap();
+    crate::admin::schedule::tick(&st, slot + 60_000).await;
+    wait_for(&seen, 2).await;
+    crate::admin::schedule::tick(&st, slot + 120_000).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    let reqs = seen.lock().clone();
+    assert_eq!(
+        reqs.len(),
+        2,
+        "{:?}",
+        reqs.iter().map(|r| &r.0).collect::<Vec<_>>()
+    );
+    let tg = reqs
+        .iter()
+        .find(|r| r.0 == "/bot123:SECRET/sendDocument")
+        .expect("telegram sendDocument");
+    let ct = tg.1["content-type"].to_str().unwrap();
+    assert!(ct.starts_with("multipart/form-data; boundary="), "{ct}");
+    assert!(tg.2.contains("name=\"chat_id\"\r\n\r\n-100\r\n"));
+    assert!(tg.2.contains("Denali report \"daily\" from waf-1"));
+    assert!(tg.2.contains("name=\"document\"; filename=\"denali-report-24h-"));
+    assert!(tg.2.contains("Content-Type: application/pdf\r\n\r\n%PDF-"));
+    let hook = reqs.iter().find(|r| r.0 == "/hook").expect("webhook");
+    assert!(hook.1.contains_key("x-denali-signature"));
+    let j: serde_json::Value = serde_json::from_str(&hook.2).unwrap();
+    assert_eq!(j["type"], "denali.report");
+    assert_eq!(j["name"], "daily");
+    let pdf = base64::engine::general_purpose::STANDARD
+        .decode(j["file_base64"].as_str().unwrap())
+        .unwrap();
+    assert!(pdf.starts_with(b"%PDF-"));
+    assert_eq!(j["size"], pdf.len());
+    assert!(
+        j["summary"].as_str().unwrap().contains("Threats blocked"),
+        "{}",
+        j["summary"]
+    );
+    // The handled slot survives a restart: a new state does not send it again.
+    let v = crate::admin::schedule::status(&st);
+    assert_eq!(v["schedules"][0]["last"]["what"], "sent", "{v}");
+    assert!(dir.join("denali-report-schedule.json").exists());
+    drop(st);
+    let st2 = crate::state::AppState::new(cfg, None).unwrap();
+    crate::admin::schedule::tick(&st2, slot + 180_000).await;
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(seen.lock().len(), 2);
+    // A slot that passed over an hour ago is skipped, not sent late.
+    let next = crate::alert::schedule::next_slot(&report, slot + 1).unwrap();
+    crate::admin::schedule::tick(&st2, next + 2 * 3_600_000).await;
+    assert_eq!(seen.lock().len(), 2);
+    let v = crate::admin::schedule::status(&st2);
+    assert_eq!(v["schedules"][0]["last"]["what"], "missed", "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn report_schedules_are_validated() {
+    let tg = ChannelConfig {
+        name: "tg".into(),
+        kind: ChannelKind::Telegram,
+        bot_token: Some("t".into()),
+        chat_id: Some("1".into()),
+        ..Default::default()
+    };
+    let check = |r: ReportSchedule| {
+        AlertConfig {
+            channels: vec![tg.clone()],
+            reports: vec![r],
+            ..Default::default()
+        }
+        .validate()
+        .map_err(|e| e.to_string())
+    };
+    let ok = ReportSchedule {
+        name: "w".into(),
+        channels: vec!["tg".into()],
+        ..Default::default()
+    };
+    assert!(check(ok.clone()).is_ok());
+    for (r, want) in [
+        (
+            ReportSchedule {
+                at: "25:00".into(),
+                ..ok.clone()
+            },
+            "HH:MM",
+        ),
+        (
+            ReportSchedule {
+                utc_offset: "5".into(),
+                ..ok.clone()
+            },
+            "utc_offset",
+        ),
+        (
+            ReportSchedule {
+                day: Some("funday".into()),
+                ..ok.clone()
+            },
+            "mon, tue",
+        ),
+        (
+            ReportSchedule {
+                every: Every::Monthly,
+                day: Some("31".into()),
+                ..ok.clone()
+            },
+            "1 to 28",
+        ),
+        (
+            ReportSchedule {
+                format: "doc".into(),
+                ..ok.clone()
+            },
+            "pdf or xlsx",
+        ),
+        (
+            ReportSchedule {
+                channels: vec!["nope".into()],
+                ..ok.clone()
+            },
+            "no alert.channel",
+        ),
+        (
+            ReportSchedule {
+                channels: vec![],
+                ..ok.clone()
+            },
+            "needs channels",
+        ),
+    ] {
+        let e = check(r).unwrap_err();
+        assert!(e.contains(want), "{e}");
+    }
+}

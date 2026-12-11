@@ -764,6 +764,47 @@ Alerts look at every inspected request (allowed ones too, so ratios work), on a 
 proxy never waits for them. Muting a rule in the console (1 h, 4 h, 1 day) records its alerts
 without sending them; mutes do not survive a restart.
 
+### `[[alert.report]]`
+
+The security report (the same one as Reports → Download) sent to channels on a schedule:
+
+```toml
+[[alert.report]]
+name = "weekly"
+every = "weekly"            # daily | weekly | monthly
+day = "mon"                 # weekly: mon ... sun; monthly: 1-28
+at = "09:00"
+utc_offset = "+05:00"       # 09:00 in Tashkent = 04:00 UTC
+format = "pdf"              # pdf | xlsx
+channels = ["ops-telegram", "soc-webhook"]
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | Shown in messages and the console. |
+| `every` | `"weekly"` | `daily`, `weekly` or `monthly`. |
+| `day` | `mon` / `1` | weekly: `mon` ... `sun`; monthly: day of the month, 1-28. |
+| `at` | `"08:00"` | Local time of day, `HH:MM`. |
+| `utc_offset` | `"+00:00"` | Offset of that local time from UTC. A fixed offset: no daylight-saving changes. |
+| `period` | by `every` | What the report covers: `24h`, `7d` or `30d` (daily, weekly, monthly). |
+| `format` | `"pdf"` | `pdf` or `xlsx`. |
+| `host` | unset | Only this host: its statistics and events. |
+| `source` | `"memory"` | Event table from `memory` or the `audit` log. |
+| `events` | `100` | Rows in the event table, 1-1000. |
+| `channels` | required | `[[alert.channel]]` names. |
+| `node` | unset | In a cluster, only the node with this name sends it. Unset: every node sends the report of its own traffic. |
+
+Telegram gets the file as a document with the key figures as the caption. Slack incoming webhooks
+cannot carry files: Slack gets the key figures and a link to the console's Reports page
+(`console_url`). Webhooks get JSON `{"type": "denali.report", "name", "node", "summary",
+"filename", "content_type", "size", "file_base64"}`, signed like alerts when `hmac_secret` is set.
+
+Every 30 s each schedule is checked. The slot each schedule last handled is kept in
+`denali-report-schedule.json` next to the console state file, so a restart does not send a report
+twice; a slot that passed more than an hour before the node noticed it (it was down) is skipped and
+shown as missed. The console's Reports page lists the schedules, the next run and the last outcome,
+with a Send now button (`POST /api/reports/schedules/{name}/send`, operator).
+
 ## `[log]`
 
 Operational log (startup, upstream health, reloads, errors); security events go to `[audit]`.

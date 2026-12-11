@@ -8,12 +8,14 @@
 
 pub mod config;
 mod eval;
-mod send;
+pub mod schedule;
+pub(crate) mod send;
 #[cfg(test)]
 mod tests;
 
 pub use config::{
-    AlertConfig, AlertRule, ChannelConfig, ChannelKind, OpsCheck, RuleKind, Severity,
+    AlertConfig, AlertRule, ChannelConfig, ChannelKind, Every, OpsCheck, ReportSchedule, RuleKind,
+    Severity,
 };
 pub use eval::{Fire, FireState, OpsSnapshot};
 
@@ -233,7 +235,8 @@ fn ops_snapshot(st: &AppState, shared: &Shared) -> OpsSnapshot {
     }
 }
 
-fn origin(cfg: &AlertConfig, st: Option<&AppState>) -> send::Origin {
+/// Node name and console address for messages.
+pub(crate) fn origin(cfg: &AlertConfig, st: Option<&AppState>) -> send::Origin {
     let node = cfg
         .node_name
         .clone()

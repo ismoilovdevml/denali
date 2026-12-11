@@ -300,6 +300,13 @@ metrics_public = false
 # name = "audit-drops"
 # kind = "ops"
 # check = "audit_dropped"               # audit_dropped | audit_write_errors | index_dropped | sink_failed | peer_down
+# [[alert.report]]                      # the PDF report every Monday 09:00 (UTC+5) to Telegram
+# name = "weekly"
+# every = "weekly"
+# day = "mon"
+# at = "09:00"
+# utc_offset = "+05:00"
+# channels = ["ops"]
 
 # Custom rules: every condition present must match. action: allow | log | challenge | block
 [[rule]]
