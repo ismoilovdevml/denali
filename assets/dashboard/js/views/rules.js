@@ -560,7 +560,7 @@ action = "block"` }));
         h('button', { class: 'linkbtn mono', type: 'button', title: 'Rate-limited requests in the events explorer', text: foot[1], onclick: () => ctx.explore({ rule: 'bot-rate-limit', ...(foot[2] ? { path: foot[2] } : {}) }) })) : null);
     mount(limits,
       cardL('Every client', [`${rl.global.rps} requests/s sustained, bursts up to ${rl.global.burst}.`, rl.ban_after ? `Banned for ${fmtDur(rl.ban_secs)} after ${rl.ban_after} limited requests in a row.` : 'No automatic ban.'], [rl.mode === 'monitor' ? 'Would have been limited' : 'Limited since start', `${fmtInt(rl.limited)} · ${fmtInt(rl.bans)} bans`]),
-      rl.paths.map((p) => cardL(p.path, [`${p.rps} requests/s, bursts up to ${p.burst}.`, p.methods.length ? `Counts ${p.methods.join(', ')} only.` : 'Counts every method.',
+      rl.paths.map((p) => cardL(p.path, [`${p.rps} requests/s, bursts up to ${p.burst}${p.key && p.key !== 'ip' ? `, per ${p.key.replace(':', ' ')} (requests without it: per IP)` : ', per client IP'}.`, p.methods.length ? `Counts ${p.methods.join(', ')} only.` : 'Counts every method.',
         (rl.path_exempt_networks || []).length ? `Not applied to ${rl.path_exempt_networks.join(', ')}.` : null].filter(Boolean),
         [rl.mode === 'monitor' ? 'Would have been limited' : 'Limited since start', fmtInt(p.limited || 0), p.path.replace(/\*$/, '')])),
       h('p', { class: 'small muted', text: 'Limits come from [bot] rate_rps, rate_burst, path_limits and path_limit_exempt_networks in denali.toml; switch them on or off in AI Bot Shield.' + (rl.mode === 'monitor' ? ' In monitor mode nothing is refused: the counts show what block mode would have limited.' : '') }));

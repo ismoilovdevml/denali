@@ -238,6 +238,7 @@ fn path_rate_limit_case_and_method() {
             rps: 0.1,
             burst: 2.0,
             methods: vec!["post".into()],
+            ..Default::default()
         }];
     });
     let mut r = Req::browser("192.0.2.20", "/login");
@@ -265,6 +266,7 @@ fn path_rate_limit_case_and_method() {
             rps: 0.1,
             burst: 1.0,
             methods: vec![],
+            ..Default::default()
         }],
         ..Default::default()
     });
@@ -945,3 +947,128 @@ fn headless_navigation_is_challenged_empty_ua_only_logged() {
 
 mod hardening;
 mod service;
+
+#[test]
+fn path_limits_by_identity_keep_nat_users_apart() {
+    use crate::core::ReqView;
+    let mut c = BotConfig {
+        rate_rps: 1000.0,
+        rate_burst: 1000.0,
+        ..Default::default()
+    };
+    c.path_limits = vec![PathLimit {
+        path: "/api/*".into(),
+        rps: 0.001,
+        burst: 2.0,
+        methods: vec![],
+        key: "header:x-api-key".into(),
+    }];
+    let g = BotGuard::new(&c);
+    let m = http::Method::GET;
+    let u: http::Uri = "/api/orders".parse().unwrap();
+    let ip: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+    let req = |h: &http::HeaderMap| {
+        g.check(
+            &ReqView {
+                client_ip: ip,
+                method: &m,
+                uri: &u,
+                path: "/api/orders",
+                query: "",
+                headers: h,
+                body: b"",
+                body_truncated: false,
+                tls: None,
+            },
+            1_800_000_000_000,
+        )
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "bot-rate-limit")
+    };
+    let key = |k: &str| {
+        let mut h = http::HeaderMap::new();
+        h.insert(
+            "user-agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+                .parse()
+                .unwrap(),
+        );
+        h.insert("accept", "text/html".parse().unwrap());
+        h.insert("accept-language", "en".parse().unwrap());
+        if !k.is_empty() {
+            h.insert("x-api-key", k.parse().unwrap());
+        }
+        h
+    };
+    // Two users behind one address: each has its own burst of 2.
+    assert!(!req(&key("alice")) && !req(&key("alice")));
+    assert!(req(&key("alice")), "alice's third request is limited");
+    assert!(
+        !req(&key("bob")) && !req(&key("bob")),
+        "bob is not limited by alice"
+    );
+    // Without the key the IP's own bucket applies.
+    assert!(!req(&key("")) && !req(&key("")));
+    assert!(req(&key("")));
+}
+
+#[test]
+fn limit_keys_parse_and_read_identities() {
+    use super::LimitKey;
+    assert_eq!(LimitKey::parse("ip").unwrap(), LimitKey::Ip);
+    assert_eq!(LimitKey::parse("").unwrap(), LimitKey::Ip);
+    assert_eq!(
+        LimitKey::parse("header:X-Api-Key").unwrap(),
+        LimitKey::Header("x-api-key".into())
+    );
+    assert_eq!(
+        LimitKey::parse("cookie:sid").unwrap(),
+        LimitKey::Cookie("sid".into())
+    );
+    assert_eq!(LimitKey::parse("jwt_sub").unwrap(), LimitKey::JwtSub);
+    assert!(LimitKey::parse("header:").is_err());
+    assert!(LimitKey::parse("user").is_err());
+    let e = crate::config::Config::parse("[server]\nupstream = \"http://127.0.0.1:1\"\n[[bot.path_limits]]\npath = \"/x\"\nkey = \"bogus\"\n").unwrap_err().to_string();
+    assert!(e.contains("bogus"), "{e}");
+}
+
+#[test]
+fn limit_keys_read_jwt_sub_and_cookies() {
+    use super::LimitKey;
+    use crate::core::ReqView;
+    use base64::Engine as _;
+    let b64 = |s: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(s);
+    let jwt = format!(
+        "{}.{}.sig",
+        b64(r#"{"alg":"HS256"}"#),
+        b64(r#"{"sub":"user-42","exp":1}"#)
+    );
+    let mut h = http::HeaderMap::new();
+    h.insert("authorization", format!("Bearer {jwt}").parse().unwrap());
+    h.insert("cookie", "theme=dark; sid=abc123".parse().unwrap());
+    let m = http::Method::GET;
+    let u: http::Uri = "/".parse().unwrap();
+    let r = ReqView {
+        client_ip: "192.0.2.1".parse().unwrap(),
+        method: &m,
+        uri: &u,
+        path: "/",
+        query: "",
+        headers: &h,
+        body: b"",
+        body_truncated: false,
+        tls: None,
+    };
+    assert_eq!(LimitKey::JwtSub.identity(&r).as_deref(), Some("user-42"));
+    assert_eq!(
+        LimitKey::Cookie("sid".into()).identity(&r).as_deref(),
+        Some("abc123")
+    );
+    assert_eq!(LimitKey::Cookie("nope".into()).identity(&r), None);
+    assert_eq!(LimitKey::Header("x-api-key".into()).identity(&r), None);
+    let mut bad = http::HeaderMap::new();
+    bad.insert("authorization", "Bearer not-a-jwt".parse().unwrap());
+    let r2 = ReqView { headers: &bad, ..r };
+    assert_eq!(LimitKey::JwtSub.identity(&r2), None, "falls back to the IP");
+}

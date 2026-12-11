@@ -28,7 +28,7 @@ use glob::{GlobSet, is_safe_redirect, normalize_path, query_param};
 use serde::{Deserialize, Serialize};
 pub use service::{ServiceClient, ServiceMatch};
 pub use state::OverflowPolicy;
-use state::{IpTable, Limits, client_key, path_hash};
+use state::{Bucket, IpTable, Limits, client_key, path_hash};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -43,6 +43,12 @@ pub struct PathLimit {
     pub burst: f64,
     /// Only these methods count (empty = all).
     pub methods: Vec<String>,
+    /// Who the limit applies to: `"ip"` (the client address, default), `"header:<name>"` (e.g.
+    /// `header:x-api-key`), `"cookie:<name>"` (a session cookie), `"jwt_sub"` (the `sub` claim of a
+    /// `Bearer` JWT, read without verifying it) or `"ja4"` (the TLS fingerprint). Keys other than
+    /// the IP keep people behind one NAT or office address from sharing a limit; a request without
+    /// the key falls back to its IP, and the per-client `rate_rps` limit still applies to every IP.
+    pub key: String,
 }
 
 impl Default for PathLimit {
@@ -52,7 +58,128 @@ impl Default for PathLimit {
             rps: 0.2,
             burst: 10.0,
             methods: Vec::new(),
+            key: "ip".into(),
         }
+    }
+}
+
+/// What a path limit counts per: see [`PathLimit::key`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LimitKey {
+    Ip,
+    Header(String),
+    Cookie(String),
+    JwtSub,
+    Ja4,
+}
+
+impl LimitKey {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let s = s.trim();
+        let (kind, arg) = s.split_once(':').map_or((s, ""), |(a, b)| (a, b.trim()));
+        match (kind.to_ascii_lowercase().as_str(), arg) {
+            ("" | "ip", "") => Ok(LimitKey::Ip),
+            ("header", n) if !n.is_empty() => Ok(LimitKey::Header(n.to_ascii_lowercase())),
+            ("cookie", n) if !n.is_empty() => Ok(LimitKey::Cookie(n.to_string())),
+            ("jwt_sub", "") => Ok(LimitKey::JwtSub),
+            ("ja4", "") => Ok(LimitKey::Ja4),
+            _ => Err(format!(
+                "{s:?}: key is ip, header:<name>, cookie:<name>, jwt_sub or ja4"
+            )),
+        }
+    }
+
+    /// The identity of a request under this key (None = absent: the IP limit applies).
+    fn identity(&self, req: &ReqView) -> Option<String> {
+        let v = match self {
+            LimitKey::Ip => return None,
+            LimitKey::Header(n) => req.header(n)?.trim().to_string(),
+            LimitKey::Cookie(n) => req
+                .headers
+                .get_all(http::header::COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .flat_map(|c| c.split(';'))
+                .find_map(|kv| {
+                    kv.trim()
+                        .split_once('=')
+                        .filter(|(k, _)| k.trim() == n)
+                        .map(|(_, v)| v.trim().to_string())
+                })?,
+            LimitKey::JwtSub => {
+                let auth = req.header("authorization")?;
+                let tok = auth
+                    .strip_prefix("Bearer ")
+                    .or_else(|| auth.strip_prefix("bearer "))?;
+                let payload = tok.split('.').nth(1)?;
+                use base64::Engine as _;
+                let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(payload.trim_end_matches('='))
+                    .ok()?;
+                let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+                match &v["sub"] {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    _ => return None,
+                }
+            }
+            LimitKey::Ja4 => req.ja4()?.to_string(),
+        };
+        (!v.is_empty() && v.len() <= 4096).then_some(v)
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            LimitKey::Ip => "ip".into(),
+            LimitKey::Header(n) => format!("header {n}"),
+            LimitKey::Cookie(n) => format!("cookie {n}"),
+            LimitKey::JwtSub => "JWT sub".into(),
+            LimitKey::Ja4 => "JA4".into(),
+        }
+    }
+}
+
+/// Buckets of identity-keyed path limits: (limit index, hashed identity) -> bucket and last use.
+/// Bounded: when full, idle entries go; if still full, the request falls back to its IP.
+struct IdBuckets {
+    map: DashMap<(usize, u64), (Bucket, u64)>,
+    seed: u64,
+}
+
+const ID_BUCKETS_MAX: usize = 200_000;
+
+impl IdBuckets {
+    /// Identities are kept hashed with a per-process seed (no API keys or sessions in memory).
+    fn hash(&self, id: &str) -> u64 {
+        use std::hash::Hasher;
+        let mut x = std::collections::hash_map::DefaultHasher::new();
+        x.write_u64(self.seed);
+        x.write(id.as_bytes());
+        x.finish()
+    }
+
+    /// Take a token for `id` under limit `i`; None when the table is full (use the IP limit).
+    fn take(
+        &self,
+        i: usize,
+        id: &str,
+        now_ms: u64,
+        rps: f64,
+        burst: f64,
+        generation: u64,
+    ) -> Option<(bool, u64)> {
+        let key = (i, self.hash(id) ^ generation.rotate_left(32));
+        if !self.map.contains_key(&key) && self.map.len() >= ID_BUCKETS_MAX {
+            self.map
+                .retain(|_, (_, last)| now_ms.saturating_sub(*last) < 600_000);
+            if self.map.len() >= ID_BUCKETS_MAX {
+                return None;
+            }
+        }
+        let mut e = self.map.entry(key).or_default();
+        e.1 = now_ms;
+        let ok = e.0.take(now_ms, rps, burst);
+        Some((ok, e.0.retry_after_secs(rps)))
     }
 }
 
@@ -430,6 +557,7 @@ struct CompiledLimit {
     rps: f64,
     burst: f64,
     methods: Vec<http::Method>,
+    key: LimitKey,
 }
 
 /// Config plus everything derived from it; swapped atomically on reload.
@@ -482,6 +610,7 @@ impl Compiled {
             .filter(|l| !l.path.trim().is_empty())
             .map(|l| CompiledLimit {
                 glob: GlobSet::new([&l.path]),
+                key: LimitKey::parse(&l.key).unwrap_or(LimitKey::Ip),
                 label: l.path.clone(),
                 rps: l.rps,
                 burst: l.burst,
@@ -659,6 +788,7 @@ pub struct BotGuard {
     page: PageAssets,
     used: challenge::UsedTokens,
     keys: Arc<webbotauth::KeyCache>,
+    ids: IdBuckets,
 }
 
 fn finding(
@@ -721,6 +851,10 @@ impl BotGuard {
             page: PageAssets::new(),
             used: challenge::UsedTokens::new(200_000),
             keys: Arc::new(webbotauth::KeyCache::default()),
+            ids: IdBuckets {
+                map: DashMap::new(),
+                seed: rand::random(),
+            },
         }
     }
 
@@ -825,6 +959,27 @@ impl BotGuard {
                     if (l.methods.is_empty() || l.methods.contains(req.method))
                         && l.glob.matches(&norm)
                     {
+                        // Counted per identity (API key, session, JWT subject, JA4) when it has one.
+                        if let Some(id) = l.key.identity(req)
+                            && let Some((ok, retry)) =
+                                self.ids.take(i, &id, now_ms, l.rps, l.burst, c.generation)
+                        {
+                            if !ok {
+                                limited = Some((
+                                    format!(
+                                        "{}: {} rps, burst {} per {}",
+                                        l.label,
+                                        l.rps,
+                                        l.burst,
+                                        l.key.label()
+                                    ),
+                                    retry,
+                                    Some(i),
+                                ));
+                                break;
+                            }
+                            continue;
+                        }
                         if s.path.len() < c.limits.len() {
                             s.path.resize(c.limits.len(), Default::default());
                         }

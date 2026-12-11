@@ -75,6 +75,10 @@ impl Config {
         }
         self.alert.validate()?;
         self.intel.validate()?;
+        for l in &self.bot.path_limits {
+            crate::bot::LimitKey::parse(&l.key)
+                .map_err(|e| anyhow::anyhow!("bot.path_limits {:?}: {e}", l.path))?;
+        }
         for u in self.server.upstream.iter() {
             crate::net::upstream::parse_target(u, self.server.upstream_http2)?;
         }
