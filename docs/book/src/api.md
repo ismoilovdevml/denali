@@ -163,7 +163,7 @@ page), `count`, `offset` and `limit`.
 |---|---|
 | `limit` | events per page (default 100; up to the ring size for memory, 500 for the audit log) |
 | `offset` | matches to skip (up to 20,000) |
-| `source` | `memory` (default): the newest events kept in memory (`[audit] ring_size`). `audit`: the audit log on disk, rotated files included; each request reads the files, and at most two such searches run at once (HTTP 503 otherwise) |
+| `source` | `memory` (default): the newest events kept in memory (`[audit] ring_size`). `index`: the event index (`[audit.index]`), fast over days of events; the answer adds `plan`, `scanned`, `partial` (the search stopped at 2 million events or 8 s, so `total` is a lower bound) and `ms`. `audit`: the audit log on disk, rotated files included; each request reads the files, and at most two such searches run at once (HTTP 503 otherwise) |
 
 ### Facets
 
@@ -175,7 +175,7 @@ page), `count`, `offset` and `limit`.
 | `top` | values per field (default 10, at most 100) |
 | `buckets` | histogram bars (default 60, at most 240) |
 
-The answer has `total`, `by_action` (block, challenge, log, allow, monitored), `first_ms`, `last_ms`,
+With `source=index` the answer also has `plan`, `scanned`, `partial` and `ms`. The answer has `total`, `by_action` (block, challenge, log, allow, monitored), `first_ms`, `last_ms`,
 `max_score`, `avg_waf_us`, `max_waf_us`, `facets.<field>` (`values` with `value`, `count`, `last_ms`
 and, for networks, `label`; `distinct`; `other` counts values past 5,000 distinct ones) and
 `histogram` (`from_ms`, `to_ms`, `step_ms`, `series`, and per bar the count of each series). With

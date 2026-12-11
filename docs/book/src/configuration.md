@@ -19,7 +19,7 @@ and swap: `[waf]`, `[access]`, `[[rule]]`, `[detect]`, `[bot]` (rate limits divi
 node count when `cluster.rate_scale = "divide"`), `[geoip]`, `[[route]]` and `server.upstream`
 targets, `server.trusted_proxies`, `[tls]` and `[cluster]` certificate files (on `SIGHUP` only), and the `[auth]` providers and role maps (sessions are kept; sessions of a removed
 provider end). Everything else needs a **restart**: listener addresses and connection limits in
-`[server]`, `[admin]`, `[audit]` (log file, sinks, redaction, statistics), `[cluster]`, and the
+`[server]`, `[admin]`, `[audit]` (log file, sinks, redaction, statistics, event index), `[cluster]`, and the
 session limits in `[auth]`.
 
 Changes made in the web console (mode and per-host mode, bot and AI policy, console rules and
@@ -333,6 +333,40 @@ well if a ban must never hit them.
 | `stats_path` | unset | Statistics snapshot file. Default: `denali-stats.json` next to the audit log; none without one. |
 | `stats_snapshot_secs` | `60` | Seconds between statistics snapshots. 0 = do not persist statistics. |
 | `sink` | see `[[audit.sink]]` | SIEM streaming sinks (`[[audit.sink]]`). |
+| `index` | see `[audit.index]` | Indexed event store for fast console searches (`[audit.index]`, off by default). |
+
+## `[audit.index]`
+
+An indexed copy of the logged events (the same events the audit log holds) in one file, so the
+console's Events page and dossiers can search days of events in milliseconds instead of re-reading
+the audit log. Off by default. The audit log stays the tamper-evident record: the index can be
+deleted at any time and fills itself again from the audit log at the next start. Changes need a
+restart.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | Keep an indexed copy of the logged events for fast console searches. |
+| `path` | unset | Index file. Default: `denali-index.redb` next to the audit log (or in the working directory). |
+| `retention_days` | `14` | Events older than this many days are deleted. 0 = keep until `max_mb`. |
+| `max_mb` | `2048` | Approximate upper bound for the index file, in MiB; the oldest events go first. About a third of it holds event data, the rest is B-tree structure. The file keeps its largest size and reuses freed pages. 0 = no size limit. |
+| `queue_size` | `65536` | Events waiting to be written; beyond it they are dropped and counted (the audit log keeps them). |
+| `cache_mb` | `64` | Page cache, MiB. |
+| `backfill` | `true` | Fill a new, empty index from the audit log at startup (rotated files included, within `retention_days`). |
+
+How it behaves:
+
+- **Writes never slow requests.** Events go through a bounded queue to one writer thread; a full
+  queue counts a drop (shown under Reports → Audit log). The same event id is stored once, so the
+  backfill and live events can overlap.
+- **Answers equal the other sources.** A search uses the most selective indexed condition (IP,
+  host, rule, country, network, JA4, outcome, category, status, method or event id) to find
+  candidates, then checks each with the full filter, so results match `source=memory` and
+  `source=audit` exactly. Text, path and user-agent conditions alone read the time window.
+- **Limits.** One search reads at most 2 million events or runs 8 s; the console marks a search
+  that stopped there.
+- **Measured** (release build, 16-vCPU lab VM, 1,000,000 events over 7 days, 50,000 client IPs):
+  writes 24,000 to 25,000 events/s; one IP 0.3 ms; `rule=sqli-*` page 101 ms; last 24 hours with
+  facets 459 ms; free text over all 7 days 3.3 s. The data took 886 MiB, the file 2,056 MiB.
 
 ## `[[audit.sink]]`
 

@@ -274,13 +274,14 @@ fn duplicates_retention_and_size_cap() {
         ix.offer(&Arc::new(e.clone()));
     }
     ix.flush_blocking();
+    let cap = 1024 * 1024 / FILE_PER_DATA;
     assert!(
-        store::meta(&ix.db, "bytes") > 1024 * 1024,
+        store::meta(&ix.db, "bytes") > cap,
         "test data must exceed the cap"
     );
     w.housekeep();
     let after = store::meta(&ix.db, "bytes");
-    assert!(after <= 1024 * 1024 / 10 * 9, "{after}");
+    assert!(after <= cap / 10 * 9 && after > cap / 2, "{after}");
     let (n, oldest, newest) = store::span(&ix.db).unwrap();
     assert!(n > 0 && oldest.unwrap() <= newest.unwrap());
     // What remains is the newest.
@@ -371,5 +372,163 @@ fn budget_marks_partial_results() {
     assert!(run.partial);
     assert_eq!(run.scanned, 500);
     assert_eq!(page.total, 500, "a lower bound");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Load and query numbers for the docs. Run on a quiet machine:
+/// `cargo test --release --lib index_bench -- --ignored --nocapture`
+/// (`DENALI_INDEX_BENCH_N` events, default 1,000,000, over 7 days, 50,000 client IPs).
+#[test]
+#[ignore]
+fn index_bench() {
+    let n: usize = std::env::var("DENALI_INDEX_BENCH_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1_000_000);
+    let now = now_ms();
+    let mut evs = events(n, now, 7 * 86_400_000);
+    let mut x: u64 = 42;
+    for e in &mut evs {
+        x = x
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        let k = (x >> 33) % 50_000;
+        e.client_ip = format!("10.{}.{}.{}", k / 65_536, (k / 256) % 256, k % 256)
+            .parse()
+            .unwrap();
+    }
+    let dir = tmp("bench");
+    let mut c = cfg(&dir);
+    c.queue_size = 1 << 20;
+    c.cache_mb = 256;
+    let ix = Index::open(&c, None, None).unwrap();
+    let t = Instant::now();
+    for chunk in evs.chunks(100_000) {
+        for e in chunk {
+            ix.offer(&Arc::new(e.clone()));
+        }
+        ix.flush_blocking();
+    }
+    let secs = t.elapsed().as_secs_f64();
+    let s = ix.status();
+    println!(
+        "insert: {n} events in {secs:.1} s = {:.0} events/s, dropped {}, file {:.0} MiB, stored {:.0} MiB",
+        n as f64 / secs,
+        s["dropped"],
+        s["file_bytes"].as_u64().unwrap() as f64 / 1048576.0,
+        s["stored_bytes"].as_u64().unwrap() as f64 / 1048576.0
+    );
+    let day = now - 86_400_000;
+    let ip = evs[n / 2].client_ip.to_string();
+    let cases: Vec<(&str, String)> = vec![
+        ("page, everything", String::new()),
+        ("page, last 24 h", format!("since_ms={day}")),
+        ("page, one IP", format!("ip={ip}")),
+        ("page, rule prefix", "rule=sqli-*".into()),
+        (
+            "page, status 5xx & not GET, 24 h",
+            format!("status=5xx&not_method=GET&since_ms={day}"),
+        ),
+        (
+            "page, text in path, 24 h",
+            format!("q=/p/3/&since_ms={day}"),
+        ),
+        ("page, text in path, 7 days", "q=/p/3/".into()),
+    ];
+    for (name, q) in &cases {
+        let f = filter(q);
+        let t = Instant::now();
+        let (p, run) = ix.page(&f, 0, 100, Budget::default()).unwrap();
+        println!(
+            "{name:40} {:>7.1} ms  total {:>8}{}  scanned {:>8}  plan {}",
+            t.elapsed().as_secs_f64() * 1e3,
+            p.total,
+            if run.partial { "+" } else { " " },
+            run.scanned,
+            run.plan
+        );
+    }
+    let fields: Vec<String> = [
+        "action", "rule", "category", "ip", "host", "status", "method", "ja4", "ua",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    for (name, q) in [
+        ("facets, one IP", format!("ip={ip}")),
+        (
+            "facets, blocked, last 24 h",
+            format!("action=block&since_ms={day}"),
+        ),
+        ("facets, last 24 h", format!("since_ms={day}")),
+        ("facets, everything (7 days)", String::new()),
+    ] {
+        let f = filter(&q);
+        let t = Instant::now();
+        let (acc, run) = ix
+            .facets(
+                &f,
+                Facets::new(&fields, f.since_ms, None, 60),
+                Budget::default(),
+            )
+            .unwrap();
+        let v = acc.finish(8);
+        println!(
+            "{name:40} {:>7.1} ms  total {:>8}{}  scanned {:>8}  plan {}",
+            t.elapsed().as_secs_f64() * 1e3,
+            v["total"],
+            if run.partial { "+" } else { " " },
+            run.scanned,
+            run.plan
+        );
+    }
+    drop(ix);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// File size against the logical size cap in steady state: fill, trim to a cap, keep writing.
+/// `cargo test --release --lib index_size_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn index_size_bench() {
+    let now = now_ms();
+    let dir = tmp("sizebench");
+    let mut c = cfg(&dir);
+    c.queue_size = 1 << 20;
+    let ix = Index::open(&c, None, None).unwrap();
+    let mb = |v: &serde_json::Value| v.as_u64().unwrap_or(0) as f64 / 1048576.0;
+    let fill = |from: usize, count: usize| {
+        let evs = events(count, now - 1_000 + from as u64, 86_400_000);
+        for (i, mut e) in evs.into_iter().enumerate() {
+            e.id = format!("z{:027x}", from + i);
+            ix.offer(&Arc::new(e));
+        }
+        ix.flush_blocking();
+    };
+    for round in 0..6 {
+        fill(round * 200_000, 200_000);
+        let s = ix.status();
+        // Cap the logical size at 120 MiB after the first round, then keep trimming each round.
+        let mut c2 = c.clone();
+        c2.max_mb = 120;
+        let w = Writer {
+            db: ix.db.clone(),
+            n: ix.n.clone(),
+            cfg: c2,
+            backfill: None,
+            redactor: None,
+        };
+        w.housekeep();
+        let t = ix.status();
+        println!(
+            "round {round}: before trim stored {:.0} MiB file {:.0} MiB · after trim stored {:.0} MiB file {:.0} MiB, {} events",
+            mb(&s["stored_bytes"]),
+            mb(&s["file_bytes"]),
+            mb(&t["stored_bytes"]),
+            mb(&t["file_bytes"]),
+            t["events"]
+        );
+    }
+    drop(ix);
     let _ = std::fs::remove_dir_all(dir);
 }

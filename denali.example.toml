@@ -154,6 +154,13 @@ stats_snapshot_secs = 60                # console statistics survive restarts; 0
 # host_capacity = 128                   # hosts with their own statistics (console host filter, Top hosts);
                                         # further hosts count as "(other)"; ~150 KB each; 0 = off
 
+# Indexed copy of the logged events: the console searches days of them in milliseconds.
+# Rebuildable: delete the file and it fills again from the audit log at the next start.
+# [audit.index]
+# enabled = true
+# retention_days = 14                   # 0 = keep until max_mb
+# max_mb = 2048                         # approximate file size limit; oldest events go first
+
 # SIEM streaming: bounded queue per sink, batched, retried with backoff; never slows requests.
 # [[audit.sink]]
 # type = "webhook"                      # JSON array per batch

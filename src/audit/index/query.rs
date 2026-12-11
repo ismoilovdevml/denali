@@ -390,6 +390,27 @@ pub fn scan(
     // No indexed condition: walk the time range, newest first.
     run.plan = "time".into();
     let no_conditions = !f.has_conditions() && f.exclude.is_none();
+    if no_conditions
+        && since == 0
+        && until == u64::MAX
+        && let Some(want) = count_only_after
+    {
+        // Everything matches: read the page, take the total from the table.
+        use redb::ReadableTableMetadata;
+        for e in events.range::<(u64, u64)>(..)?.rev() {
+            if run.matched >= want {
+                break;
+            }
+            let (_, v) = e?;
+            if !check(&mut run, v.value()) {
+                break;
+            }
+        }
+        run.matched = events.len()?;
+        run.plan = "all".into();
+        run.ms = t0.elapsed().as_millis() as u64;
+        return Ok(run);
+    }
     for e in events.range((since, 0u64)..=(until, u64::MAX))?.rev() {
         let (_, v) = e?;
         if no_conditions && count_only_after.is_some_and(|c| run.matched >= c) {

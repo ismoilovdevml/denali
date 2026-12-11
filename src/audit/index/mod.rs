@@ -38,8 +38,9 @@ pub struct IndexConfig {
     pub path: Option<String>,
     /// Events older than this many days are deleted. 0 = keep until `max_mb`.
     pub retention_days: u64,
-    /// Upper bound for the stored events and their index entries, in MiB; the oldest go first.
-    /// The file itself can be somewhat larger (B-tree pages) and does not shrink on its own.
+    /// Approximate upper bound for the index file, in MiB; the oldest events go first. About a
+    /// third of it holds event data, the rest is B-tree structure (measured 1.8 to 2.9 times the
+    /// data). The file keeps its largest size; freed pages are reused. 0 = no size limit.
     pub max_mb: u64,
     /// Events waiting to be written; beyond it they are dropped and counted (the audit log keeps them).
     pub queue_size: usize,
@@ -120,6 +121,9 @@ const BATCH: usize = 2_000;
 const BATCH_WAIT: Duration = Duration::from_millis(250);
 const HOUSEKEEP_EVERY: Duration = Duration::from_secs(60);
 const DELETE_CHUNK: usize = 10_000;
+/// The file grows to 1.8-2.9 times the event data it holds (benchmark: 1M events = 886 MiB of
+/// data in a 2,056 MiB file); data is capped at a third of `max_mb` so the file stays near it.
+const FILE_PER_DATA: u64 = 3;
 
 impl Index {
     /// Open (or create) the index and start its writer thread. `audit_path` is the audit log for
@@ -299,7 +303,7 @@ impl Writer {
             }
         }
         if self.cfg.max_mb > 0 {
-            let cap = self.cfg.max_mb.saturating_mul(1024 * 1024);
+            let cap = self.cfg.max_mb.saturating_mul(1024 * 1024) / FILE_PER_DATA;
             // Once over the cap, down to 90% of it, so the next rounds have room.
             let target = cap / 10 * 9;
             let mut trimming = store::meta(&self.db, "bytes") > cap;
