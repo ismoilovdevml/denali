@@ -659,6 +659,30 @@ Positive security from an OpenAPI 3 (or Swagger 2) document in JSON (convert YAM
 | `exempt` | `[]` | Path globs never checked (health checks, docs). |
 | `unknown_endpoint` | `"log"` | A path the document does not describe (`api-unknown-endpoint`). Start with `log`, switch to `block` once the log is clean. |
 | `wrong_method` | `"log"` | A described path with a method the document does not list (`api-wrong-method`). `OPTIONS` and `HEAD` on a `GET` path always pass. |
+| `validate_requests` | `true` | Check each request against its operation: parameters and the request body. |
+| `invalid_request` | `"log"` | A request whose parameters or body break the schema. |
+
+**Request validation.** For an operation the document describes, Denali checks:
+
+- **Path and query parameters** (`api-invalid-param`): required ones are present; values are typed
+  by their schema (`integer`, `number`, `boolean`, arrays as repeated `?id=1&id=2`, or `1,2` with
+  `explode: false` / Swagger `collectionFormat: csv`) and validated against it.
+- **The body**: a required body that is missing (`api-missing-body`); a `Content-Type` the
+  operation does not take (`api-wrong-content-type`; `type/*` and `*/*` entries match too); a JSON
+  or `application/x-www-form-urlencoded` body against the schema of that media type
+  (`api-invalid-body`). A body cut off at the inspection limit or sent compressed is not validated.
+
+The validator covers the JSON Schema that OpenAPI 3.0/3.1 and Swagger 2 use: `type` (with
+`nullable` and 3.1 type lists), `enum`, `const`, `required` (a `readOnly` property is never
+required in a request), `properties`, `additionalProperties`, `items`, `minItems` / `maxItems`,
+`uniqueItems`, `minLength` / `maxLength`, `pattern`, `minimum` / `maximum` / `exclusiveMinimum` /
+`exclusiveMaximum` (both forms), `multipleOf`, `minProperties` / `maxProperties`, `allOf`,
+`anyOf`, `oneOf`, `not`, local `$ref`s (`#/components/...`, `#/definitions/...`) and the formats
+`uuid`, `date`, `date-time`, `email`, `ipv4`, `ipv6`, `uri`, `int32`, `int64`. Unknown keywords
+and formats pass. The finding names the first problem with its JSON pointer, e.g.
+`POST /api/orders: the body does not match the schema: /items/0/qty: must be at least 1`. Work is
+bounded per request (3 errors, nesting 64, 200 000 steps), so a hostile body or schema cannot
+stall the proxy.
 
 With a schema, the API catalog marks endpoints **documented** or **shadow** (served but not in the
 schema) and lists schema operations never called as **zombie** candidates.

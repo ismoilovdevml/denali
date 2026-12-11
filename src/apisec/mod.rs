@@ -8,11 +8,17 @@
 //!   document does not describe is `api-unknown-endpoint`; a described path with a method the
 //!   document does not list is `api-wrong-method`. `OPTIONS` (CORS preflight) and `HEAD` on a `GET`
 //!   path always pass. Each has its own action (default `log`: see what would break first).
+//!   With `validate_requests` (default on) the operation's parameters and request body are checked
+//!   too: required query and path parameters and their schemas (`api-invalid-param`), a required
+//!   body (`api-missing-body`), a media type the operation does not take
+//!   (`api-wrong-content-type`), and a JSON or form body against its schema (`api-invalid-body`,
+//!   see [`validate`]); these share `invalid_request`.
 //!
 //! Findings are category `protocol` with these rule ids, so they are searchable, can be excepted
 //! per path like any rule, and count towards the anomaly score of `score`.
 
 pub mod discovery;
+pub mod validate;
 
 use crate::core::{Action, Category, Finding, Location, ReqView};
 use regex::Regex;
@@ -98,6 +104,10 @@ pub struct SchemaConfig {
     pub exempt: Vec<String>,
     pub unknown_endpoint: Action,
     pub wrong_method: Action,
+    /// Check parameters and request bodies against the operation's schemas.
+    pub validate_requests: bool,
+    /// Action for a request whose parameters or body break the schema.
+    pub invalid_request: Action,
 }
 
 impl Default for SchemaConfig {
@@ -110,6 +120,8 @@ impl Default for SchemaConfig {
             exempt: Vec::new(),
             unknown_endpoint: Action::Log,
             wrong_method: Action::Log,
+            validate_requests: true,
+            invalid_request: Action::Log,
         }
     }
 }
@@ -125,6 +137,35 @@ pub struct SchemaRoute {
     pub template: String,
     re: Regex,
     pub methods: Vec<String>,
+    /// Names of the `{params}` in the template, in the order of the regex captures.
+    path_names: Vec<String>,
+    /// Parameters and body per method (upper case).
+    ops: BTreeMap<String, Op>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParamIn {
+    Query,
+    Path,
+}
+
+struct Param {
+    name: String,
+    loc: ParamIn,
+    required: bool,
+    schema: serde_json::Value,
+    /// `style: form, explode: false` (or Swagger 2 `collectionFormat: csv`): `a,b,c`.
+    csv: bool,
+}
+
+/// (media type, its schema) pairs of a request body.
+type Media = Vec<(String, Option<serde_json::Value>)>;
+
+#[derive(Default)]
+struct Op {
+    params: Vec<Param>,
+    /// requestBody: required, and the media types it takes.
+    body: Option<(bool, Media)>,
 }
 
 impl SchemaRoute {
@@ -141,6 +182,7 @@ pub struct Schema {
     exempt: Vec<Regex>,
     pub routes: Vec<SchemaRoute>,
     cfg: SchemaConfig,
+    doc: validate::Doc,
 }
 
 /// Compiled `[api]`.
@@ -216,9 +258,11 @@ pub fn openapi_routes(doc: &serde_json::Value) -> anyhow::Result<Routes> {
     Ok((out, server.filter(|s| !s.is_empty())))
 }
 
-fn template_regex(base: &str, t: &str) -> anyhow::Result<Regex> {
+/// The regex of a path template (one capture per `{param}`) and the parameter names.
+fn template_regex(base: &str, t: &str) -> anyhow::Result<(Regex, Vec<String>)> {
     let mut re = String::from("^");
     re.push_str(&regex::escape(base));
+    let mut names = Vec::new();
     let mut rest = t;
     while let Some(i) = rest.find('{') {
         re.push_str(&regex::escape(&rest[..i]));
@@ -226,12 +270,128 @@ fn template_regex(base: &str, t: &str) -> anyhow::Result<Regex> {
             .find('}')
             .map(|j| i + j)
             .ok_or_else(|| anyhow::anyhow!("unclosed {{ in {t}"))?;
-        re.push_str("[^/]+");
+        names.push(rest[i + 1..j].to_string());
+        re.push_str("([^/]+)");
         rest = &rest[j + 1..];
     }
     re.push_str(&regex::escape(rest));
     re.push_str("/?$");
-    Ok(Regex::new(&re)?)
+    Ok((Regex::new(&re)?, names))
+}
+
+/// Parameters (path and query) and request body of every operation of a path item.
+fn operations(doc: &validate::Doc, item: &serde_json::Value) -> BTreeMap<String, Op> {
+    let consumes = |op: &serde_json::Value| -> Vec<String> {
+        op["consumes"]
+            .as_array()
+            .or_else(|| doc.root["consumes"].as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["application/json".to_string()])
+    };
+    let mut out = BTreeMap::new();
+    let Some(m) = item.as_object() else {
+        return out;
+    };
+    for (method, op) in m.iter().filter(|(k, _)| METHODS.contains(&k.as_str())) {
+        let mut o = Op::default();
+        // Operation parameters override path-item ones with the same name and location.
+        let mut all: Vec<&serde_json::Value> = Vec::new();
+        for list in [&item["parameters"], &op["parameters"]] {
+            for p in list.as_array().into_iter().flatten() {
+                let p = doc.resolve(p);
+                let key = (p["name"].as_str(), p["in"].as_str());
+                all.retain(|q| (q["name"].as_str(), q["in"].as_str()) != key);
+                all.push(p);
+            }
+        }
+        for p in all {
+            let name = p["name"].as_str().unwrap_or("").to_string();
+            match p["in"].as_str() {
+                Some(loc @ ("query" | "path")) => {
+                    // OpenAPI 3: `schema`; Swagger 2: type, format, enum ... on the parameter.
+                    let schema = match p.get("schema") {
+                        Some(s) => s.clone(),
+                        None if p.get("type").is_some() => p.clone(),
+                        None => continue,
+                    };
+                    o.params.push(Param {
+                        name,
+                        loc: if loc == "path" {
+                            ParamIn::Path
+                        } else {
+                            ParamIn::Query
+                        },
+                        required: loc == "path" || p["required"].as_bool() == Some(true),
+                        schema,
+                        csv: p["explode"].as_bool() == Some(false)
+                            || matches!(p["collectionFormat"].as_str(), Some("csv")),
+                    });
+                }
+                // Swagger 2 body parameter.
+                Some("body") => {
+                    let schema = p.get("schema").cloned();
+                    o.body = Some((
+                        p["required"].as_bool() == Some(true),
+                        consumes(op)
+                            .into_iter()
+                            .map(|c| (c, schema.clone()))
+                            .collect(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let rb = doc.resolve(&op["requestBody"]);
+        if let Some(content) = rb["content"].as_object() {
+            o.body = Some((
+                rb["required"].as_bool() == Some(true),
+                content
+                    .iter()
+                    .map(|(k, v)| (k.to_ascii_lowercase(), v.get("schema").cloned()))
+                    .collect(),
+            ));
+        }
+        out.insert(method.to_ascii_uppercase(), o);
+    }
+    out
+}
+
+/// `name=value` pairs of a query string or form body, decoded (`+` is a space).
+fn pairs(s: &str) -> Vec<(String, String)> {
+    let dec = |x: &str| crate::net::path::percent_decode(&x.replace('+', " ")).into_owned();
+    s.split('&')
+        .filter(|kv| !kv.is_empty())
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) => (dec(k), dec(v)),
+            None => (dec(kv), String::new()),
+        })
+        .collect()
+}
+
+/// The schema of a media type that `ct` (the request's Content-Type) selects: exact, then
+/// `type/*`, then `*/*`. `None` = the operation does not take this media type.
+fn media<'a>(
+    list: &'a [(String, Option<serde_json::Value>)],
+    ct: &str,
+) -> Option<&'a (String, Option<serde_json::Value>)> {
+    let ct = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let major = ct.split('/').next().unwrap_or("");
+    list.iter()
+        .find(|(k, _)| *k == ct)
+        .or_else(|| {
+            list.iter()
+                .find(|(k, _)| k.strip_suffix("/*").is_some_and(|m| m == major))
+        })
+        .or_else(|| list.iter().find(|(k, _)| k == "*/*"))
 }
 
 impl ApiSec {
@@ -266,12 +426,21 @@ impl ApiSec {
                 .unwrap_or_default()
                 .trim_end_matches('/')
                 .to_string();
+            let vdoc = validate::Doc::new(doc);
             let mut compiled = Vec::new();
             for (t, methods) in routes {
+                let (re, path_names) = template_regex(&base, &t)?;
+                let ops = if s.validate_requests {
+                    operations(&vdoc, &vdoc.root["paths"][&t])
+                } else {
+                    BTreeMap::new()
+                };
                 compiled.push(SchemaRoute {
-                    re: template_regex(&base, &t)?,
+                    re,
                     template: format!("{base}{t}"),
                     methods,
+                    path_names,
+                    ops,
                 });
             }
             let scope = if s.paths.is_empty() {
@@ -297,6 +466,7 @@ impl ApiSec {
                     .collect::<anyhow::Result<_>>()?,
                 routes: compiled,
                 cfg: s.clone(),
+                doc: vdoc,
             });
         }
         Ok(out)
@@ -359,12 +529,197 @@ impl ApiSec {
                             0,
                         ));
                         act(s.cfg.wrong_method);
+                    } else if let Some(op) = r.ops.get(m) {
+                        let bad = request_findings(s, r, op, req, path);
+                        if !bad.is_empty() {
+                            act(s.cfg.invalid_request);
+                            f.extend(bad);
+                        }
                     }
                 }
             }
         }
         (f, action)
     }
+}
+
+/// Parameters and body of a request against its operation.
+fn request_findings(
+    s: &Schema,
+    r: &SchemaRoute,
+    op: &Op,
+    req: &ReqView,
+    path: &str,
+) -> Vec<Finding> {
+    use serde_json::Value;
+    let mut out = Vec::new();
+    let m = req.method.as_str();
+    let what = |x: &str| format!("{m} {}: {x}", r.template);
+    // Path parameters from the template captures.
+    let caps: Vec<(String, String)> =
+        r.re.captures(path)
+            .map(|c| {
+                r.path_names
+                    .iter()
+                    .zip(c.iter().skip(1))
+                    .filter_map(|(n, v)| v.map(|v| (n.clone(), v.as_str().to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+    let query = pairs(req.query);
+    for p in &op.params {
+        let raw: Vec<&str> = match p.loc {
+            ParamIn::Path => caps
+                .iter()
+                .filter(|(n, _)| *n == p.name)
+                .map(|(_, v)| v.as_str())
+                .collect(),
+            ParamIn::Query => query
+                .iter()
+                .filter(|(n, _)| *n == p.name || n.strip_suffix("[]") == Some(&p.name))
+                .map(|(_, v)| v.as_str())
+                .collect(),
+        };
+        let loc = if p.loc == ParamIn::Path {
+            "path"
+        } else {
+            "query"
+        };
+        if raw.is_empty() {
+            if p.required {
+                out.push(finding(
+                    "api-invalid-param",
+                    &p.name,
+                    what(&format!("missing required {loc} parameter {:?}", p.name)),
+                    0,
+                ));
+            }
+            continue;
+        }
+        let sch = s.doc.resolve(&p.schema);
+        let value = if sch["type"] == "array" {
+            let items = &sch["items"];
+            let parts: Vec<&str> = if p.csv {
+                raw.iter().flat_map(|v| v.split(',')).collect()
+            } else {
+                raw.clone()
+            };
+            Value::Array(
+                parts
+                    .iter()
+                    .map(|v| validate::coerce(&s.doc, items, v))
+                    .collect(),
+            )
+        } else {
+            validate::coerce(&s.doc, &p.schema, raw[0])
+        };
+        if let Some(e) = s.doc.validate(&p.schema, &value).first() {
+            out.push(finding(
+                "api-invalid-param",
+                &format!("{}={}", p.name, raw.join(",")),
+                what(&format!(
+                    "{loc} parameter {:?} {}",
+                    p.name,
+                    e.trim_start_matches("/: ")
+                )),
+                0,
+            ));
+        }
+    }
+    let Some((required, types)) = &op.body else {
+        return out;
+    };
+    if req.body.is_empty() {
+        if *required {
+            out.push(finding(
+                "api-missing-body",
+                m,
+                what("the request body is required"),
+                0,
+            ));
+        }
+        return out;
+    }
+    let ct = req
+        .headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let Some((mt, schema)) = media(types, ct) else {
+        out.push(finding(
+            "api-wrong-content-type",
+            ct,
+            what(&format!(
+                "Content-Type {:?} is not accepted (schema: {})",
+                ct,
+                types
+                    .iter()
+                    .map(|t| t.0.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            0,
+        ));
+        return out;
+    };
+    // A truncated or compressed body cannot be checked here.
+    let encoded = req
+        .headers
+        .get(http::header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|e| !e.trim().eq_ignore_ascii_case("identity"));
+    let Some(schema) = schema else { return out };
+    if req.body_truncated || encoded {
+        return out;
+    }
+    let body = if mt.contains("json") || ct.to_ascii_lowercase().contains("json") {
+        match serde_json::from_slice::<Value>(req.body) {
+            Ok(v) => v,
+            Err(e) => {
+                out.push(finding(
+                    "api-invalid-body",
+                    &String::from_utf8_lossy(&req.body[..req.body.len().min(80)]),
+                    what(&format!("the body is not valid JSON ({e})")),
+                    0,
+                ));
+                return out;
+            }
+        }
+    } else if mt == "application/x-www-form-urlencoded" {
+        // Form fields as an object, typed by the property schemas.
+        let sch = s.doc.resolve(schema);
+        let mut obj = serde_json::Map::new();
+        for (k, v) in pairs(&String::from_utf8_lossy(req.body)) {
+            let ps = sch["properties"].get(&k).map(|x| s.doc.resolve(x));
+            match ps {
+                Some(ps) if ps["type"] == "array" => {
+                    let item = validate::coerce(&s.doc, &ps["items"], &v);
+                    if let Value::Array(a) = obj.entry(k).or_insert_with(|| Value::Array(vec![])) {
+                        a.push(item);
+                    }
+                }
+                Some(ps) => {
+                    obj.insert(k, validate::coerce(&s.doc, ps, &v));
+                }
+                None => {
+                    obj.insert(k, Value::String(v));
+                }
+            }
+        }
+        Value::Object(obj)
+    } else {
+        return out;
+    };
+    let errs = s.doc.validate(schema, &body);
+    if !errs.is_empty() {
+        out.push(finding(
+            "api-invalid-body",
+            &errs.join("; "),
+            what(&format!("the body does not match the schema: {}", errs[0])),
+            0,
+        ));
+    }
+    out
 }
 
 fn finding(id: &str, evidence: &str, message: String, score: u32) -> Finding {
@@ -753,6 +1108,188 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(e.contains("yq"), "{e}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn openapi_parameters_and_bodies_are_validated() {
+        let dir = std::env::temp_dir().join(format!(
+            "denali-oas-v-{}-{}",
+            std::process::id(),
+            crate::core::new_event_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("openapi.json");
+        std::fs::write(&file, r##"{"openapi":"3.0.3","servers":[{"url":"/api"}],
+          "components":{
+            "schemas":{"Order":{"type":"object","required":["sku","qty"],"additionalProperties":false,
+              "properties":{"sku":{"type":"string","maxLength":12},"qty":{"type":"integer","minimum":1},"gift":{"type":"boolean"}}}},
+            "parameters":{"Limit":{"name":"limit","in":"query","schema":{"type":"integer","maximum":100}}},
+            "requestBodies":{"Order":{"required":true,"content":{
+              "application/json":{"schema":{"$ref":"#/components/schemas/Order"}},
+              "application/x-www-form-urlencoded":{"schema":{"$ref":"#/components/schemas/Order"}}}}}},
+          "paths":{
+            "/orders":{"get":{"parameters":[{"$ref":"#/components/parameters/Limit"},
+                {"name":"status","in":"query","required":true,"schema":{"type":"string","enum":["open","paid"]}},
+                {"name":"ids","in":"query","explode":false,"schema":{"type":"array","items":{"type":"integer"}}}]},
+              "post":{"requestBody":{"$ref":"#/components/requestBodies/Order"}}},
+            "/orders/{id}":{"parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"integer","format":"int64"}}],
+              "get":{},"put":{"requestBody":{"content":{"application/json":{"schema":{"type":"object"}}}}}}}}"##).unwrap();
+        let swagger = dir.join("swagger.json");
+        std::fs::write(&swagger, r##"{"swagger":"2.0","basePath":"/v2","consumes":["application/json"],
+          "definitions":{"Pet":{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}},
+          "paths":{"/pets":{"post":{"parameters":[{"in":"body","name":"body","required":true,"schema":{"$ref":"#/definitions/Pet"}}]},
+            "get":{"parameters":[{"in":"query","name":"page","type":"integer","minimum":1}]}}}}"##).unwrap();
+        let api = ApiSec::compile(&ApiConfig {
+            schemas: vec![
+                SchemaConfig {
+                    hosts: vec!["shop.example.com".into()],
+                    file: file.to_string_lossy().into(),
+                    invalid_request: Action::Block,
+                    ..Default::default()
+                },
+                SchemaConfig {
+                    hosts: vec!["pets.example.com".into()],
+                    file: swagger.to_string_lossy().into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let run = |host: &str, m: &str, uri: &str, ct: &str, body: &str| {
+            let mut h = http::HeaderMap::new();
+            h.insert("host", host.parse().unwrap());
+            if !ct.is_empty() {
+                h.insert("content-type", ct.parse().unwrap());
+            }
+            let m = http::Method::from_bytes(m.as_bytes()).unwrap();
+            let u: http::Uri = uri.parse().unwrap();
+            let path = u.path().to_string();
+            let (f, a) = api.check(
+                &view(&m, &u, u.query().unwrap_or(""), &h, body.as_bytes(), &path),
+                &path,
+            );
+            (
+                f.iter().map(|x| x.rule_id.clone()).collect::<Vec<_>>(),
+                f.first().map(|x| x.message.clone()).unwrap_or_default(),
+                a,
+            )
+        };
+        let shop =
+            |m: &str, uri: &str, ct: &str, body: &str| run("shop.example.com", m, uri, ct, body);
+        let ok =
+            |r: (Vec<String>, String, Option<Action>)| assert!(r.0.is_empty(), "{:?} {}", r.0, r.1);
+        // Valid requests.
+        ok(shop(
+            "GET",
+            "/api/orders?status=open&limit=10&ids=1,2,3",
+            "",
+            "",
+        ));
+        ok(shop(
+            "POST",
+            "/api/orders",
+            "application/json; charset=utf-8",
+            r#"{"sku":"A-1","qty":2}"#,
+        ));
+        ok(shop(
+            "POST",
+            "/api/orders",
+            "application/x-www-form-urlencoded",
+            "sku=A-1&qty=3&gift=true",
+        ));
+        ok(shop("GET", "/api/orders/42", "", ""));
+        ok(shop("PUT", "/api/orders/42", "application/json", "{}"));
+        // Parameters.
+        let r = shop("GET", "/api/orders?limit=10", "", "");
+        assert_eq!(r.0, ["api-invalid-param"]);
+        assert!(
+            r.1.contains("missing required query parameter \"status\""),
+            "{}",
+            r.1
+        );
+        assert_eq!(r.2, Some(Action::Block));
+        let r = shop("GET", "/api/orders?status=gone", "", "");
+        assert!(
+            r.1.contains("\"gone\" is not one of the allowed values"),
+            "{}",
+            r.1
+        );
+        let r = shop("GET", "/api/orders?status=open&limit=500", "", "");
+        assert!(
+            r.1.contains("query parameter \"limit\" must be at most 100"),
+            "{}",
+            r.1
+        );
+        let r = shop("GET", "/api/orders?status=open&ids=1,x", "", "");
+        assert!(r.1.contains("/1: expected integer, got string"), "{}", r.1);
+        let r = shop("GET", "/api/orders/abc", "", "");
+        assert!(
+            r.1.contains("path parameter \"id\" expected integer"),
+            "{}",
+            r.1
+        );
+        // Bodies.
+        let r = shop("POST", "/api/orders", "application/json", "");
+        assert_eq!(r.0, ["api-missing-body"]);
+        let r = shop("POST", "/api/orders", "text/plain", "hello");
+        assert_eq!(r.0, ["api-wrong-content-type"]);
+        let r = shop("POST", "/api/orders", "application/json", "{\"sku\":");
+        assert!(r.1.contains("not valid JSON"), "{}", r.1);
+        let r = shop(
+            "POST",
+            "/api/orders",
+            "application/json",
+            r#"{"sku":"A-1","qty":0,"role":"admin"}"#,
+        );
+        assert_eq!(r.0, ["api-invalid-body"]);
+        assert!(r.1.contains("/qty: must be at least 1"), "{}", r.1);
+        let r = shop(
+            "POST",
+            "/api/orders",
+            "application/x-www-form-urlencoded",
+            "sku=A-1&qty=two",
+        );
+        assert!(
+            r.1.contains("/qty: expected integer, got string"),
+            "{}",
+            r.1
+        );
+        // Swagger 2: body parameter, top-level query parameter schema, default action log.
+        let pets =
+            |m: &str, uri: &str, ct: &str, body: &str| run("pets.example.com", m, uri, ct, body);
+        ok(pets(
+            "POST",
+            "/v2/pets",
+            "application/json",
+            r#"{"name":"rex"}"#,
+        ));
+        let r = pets("POST", "/v2/pets", "application/json", r#"{"nick":"rex"}"#);
+        assert_eq!(
+            (r.0.clone(), r.2),
+            (vec!["api-invalid-body".to_string()], Some(Action::Log))
+        );
+        let r = pets("GET", "/v2/pets?page=0", "", "");
+        assert!(r.1.contains("must be at least 1"), "{}", r.1);
+        // validate_requests = false: only endpoints and methods.
+        let api2 = ApiSec::compile(&ApiConfig {
+            schemas: vec![SchemaConfig {
+                file: file.to_string_lossy().into(),
+                validate_requests: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let g = http::Method::GET;
+        let u: http::Uri = "/api/orders".parse().unwrap();
+        let h = http::HeaderMap::new();
+        assert!(
+            api2.check(&view(&g, &u, "", &h, b"", "/api/orders"), "/api/orders")
+                .0
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
