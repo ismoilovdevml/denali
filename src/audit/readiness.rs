@@ -5,9 +5,10 @@
 //! report counts events and distinct clients, splits them into internal (private, CGNAT, loopback),
 //! service-client and external sources, and lists the busiest paths. A row is marked for review
 //! when block mode would hit the operator's own infrastructure (internal or service clients), or
-//! when many different clients trip the same rule on the same path with none of them dominating
-//! and the application answered them normally: that is what ordinary users look like, not an
-//! attack. A host with no such row is ready.
+//! when many different clients trip the same rule with none of them dominating and the
+//! application answered them normally, in a category that misfires on ordinary input (SQL
+//! injection, XSS, protocol, custom rules, limits): that is what ordinary users look like. A host
+//! with no such row is ready.
 
 use super::host_stats::{host_key, route_template};
 use crate::core::Event;
@@ -91,8 +92,15 @@ pub fn report<'a>(events: impl Iterator<Item = &'a Event>, limit: usize) -> Valu
                     if r.service * 2 > r.events {
                         reasons.push("mostly configured service clients");
                     }
-                    let scanner = matches!(r.category.as_str(), "scanner" | "trap" | "ip_reputation");
-                    if !scanner
+                    // Only categories that misfire on ordinary input (quotes and angle brackets in
+                    // text, odd but harmless protocol use, own rules, limits): a Log4Shell lookup or
+                    // a traversal to /etc/passwd from many addresses is a botnet, not users.
+                    let fp_prone = matches!(
+                        r.category.as_str(),
+                        "sqli" | "xss" | "protocol" | "custom" | "rate_limit" | "bot" | "nosqli"
+                            | "prompt_injection"
+                    );
+                    if fp_prone
                         && clients >= SPREAD_CLIENTS
                         && top_client * 5 < r.events
                         && r.served * 2 > r.events
@@ -195,6 +203,18 @@ mod tests {
             e.findings[0].category = crate::core::Category::Trap;
             evs.push(e);
         }
+        // Log4Shell from 40 addresses that the app answered: a botnet, not users.
+        for i in 0..40 {
+            let mut e = mon(
+                &format!("91.{}.0.{}", i / 10, i),
+                "shop.example.uz",
+                "/api",
+                "jndi-001",
+                200,
+            );
+            e.findings[0].category = crate::core::Category::Jndi;
+            evs.push(e);
+        }
         // A real attack from a few addresses on another host.
         for i in 0..10 {
             evs.push(mon(
@@ -208,7 +228,7 @@ mod tests {
         // Not monitored: ignored.
         evs.push(test_event("1.2.3.4", "api.example.uz", "/", Action::Block));
         let v = report(evs.iter(), 10);
-        assert_eq!(v["events"], 105);
+        assert_eq!(v["events"], 145);
         let host = |h: &str| {
             v["hosts"]
                 .as_array()
@@ -237,6 +257,13 @@ mod tests {
             .find(|r| r["rule"] == "bot-trap-path")
             .unwrap();
         assert_eq!(trap["review"], false);
+        let jndi = shop["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rule"] == "jndi-001")
+            .unwrap();
+        assert_eq!(jndi["review"], false, "a botnet is not users");
         assert_eq!(host("api.example.uz")["verdict"], "ready");
     }
 }

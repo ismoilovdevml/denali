@@ -248,7 +248,10 @@ would stop: per rule the events, distinct clients, internal and service-client s
 application served normally (2xx/3xx) and the busiest route templates. A rule is marked `review`
 with its `reasons` when most of its events come from internal addresses (private, CGNAT, loopback)
 or configured service clients, or when 20 or more clients, none above a fifth of the events, trip
-it and the application answered most of them normally. A host without such rules is `ready`.
+it and the application answered most of them normally, in a category that misfires on ordinary
+input (SQL injection, XSS, protocol, NoSQL, prompt injection, custom rules, bot and rate limits). A
+Log4Shell lookup or a traversal to `/etc/passwd` from many addresses is a botnet and stays
+unmarked. A host without such rules is `ready`.
 Settings → "Ready for block mode?" shows it with a Block button for ready hosts.
 
 ## Bot state of one client
