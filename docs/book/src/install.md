@@ -8,7 +8,7 @@ source.
 ```sh
 curl -fsSL https://raw.githubusercontent.com/ismoilovdevml/denali/main/install.sh | sudo sh
 # a specific release:
-curl -fsSL https://raw.githubusercontent.com/ismoilovdevml/denali/main/install.sh | sudo sh -s -- --version v0.1.1
+curl -fsSL https://raw.githubusercontent.com/ismoilovdevml/denali/main/install.sh | sudo sh -s -- --version v0.4.3
 ```
 
 What it does, as root with systemd:
@@ -53,7 +53,7 @@ installer with the previous `--version`.
 ```sh
 docker run -d --name denali -p 8080:8080 -p 127.0.0.1:9090:9090 \
   -v /etc/denali:/etc/denali:ro -v denali-data:/var/lib/denali \
-  ghcr.io/ismoilovdevml/denali:0.1.1
+  ghcr.io/ismoilovdevml/denali:0.4.3
 ```
 
 The image is distroless (`gcr.io/distroless/static-debian12:nonroot`), runs as UID 65532 and starts
@@ -65,7 +65,7 @@ as above.
 Verify the signature (keyless, GitHub OIDC):
 
 ```sh
-cosign verify ghcr.io/ismoilovdevml/denali:0.1.1 \
+cosign verify ghcr.io/ismoilovdevml/denali:0.4.3 \
   --certificate-identity-regexp 'https://github.com/ismoilovdevml/denali/.github/workflows/release.yml@.*' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
@@ -76,13 +76,13 @@ Each release has `denali-vX.Y.Z-<target>.tar.gz`, its `.sha256`, a combined `SHA
 build-provenance attestation:
 
 ```sh
-gh attestation verify denali-v0.1.1-x86_64-unknown-linux-musl.tar.gz -R ismoilovdevml/denali
+gh attestation verify denali-v0.4.3-x86_64-unknown-linux-musl.tar.gz -R ismoilovdevml/denali
 ```
 
 ## Helm
 
 ```sh
-helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.1.1 \
+helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.4.3 \
   --set upstream=http://my-app.my-ns.svc.cluster.local:8080
 ```
 
@@ -93,7 +93,7 @@ See [Kubernetes and Helm](kubernetes.md).
 Rust 1.85 or newer:
 
 ```sh
-cargo install --locked --git https://github.com/ismoilovdevml/denali --tag v0.1.1
+cargo install --locked --git https://github.com/ismoilovdevml/denali --tag v0.4.3
 ```
 
 ## Commands

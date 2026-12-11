@@ -3,8 +3,8 @@ name: denali
 description: Denali, a self-hosted web application firewall (reverse proxy) with AI-bot defense and a tamper-evident audit log
 type: application
 # Chart version = app version; the release workflow sets both from the git tag.
-version: 0.1.1
-appVersion: "0.1.1"
+version: 0.4.3
+appVersion: "0.4.3"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/ismoilovdevml/denali
 sources:

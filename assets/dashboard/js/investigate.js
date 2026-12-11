@@ -142,6 +142,7 @@ export function pivot(key, value, { label, extra, cls = '' } = {}) {
   const f = FKEYS[key] || {};
   const open = () => (f.dossier ? openDossier(key, String(value)) : addFilter(key, String(value)));
   return h('span', { class: 'pv ' + cls },
+    key === 'country' ? flag(String(value)) : null,
     h('button', { class: 'pv-v' + (key === 'category' || key === 'action' ? ' plain' : ''), type: 'button', title: f.dossier ? `Open the ${f.label.toLowerCase()} dossier` : `Show events with this ${(f.label || key).toLowerCase()}`, text, onclick: open }),
     h('button', { class: 'pv-b', type: 'button', title: 'Filter: only this', 'aria-label': `Filter events: ${f.label || key} ${text}`, text: '+', onclick: () => addFilter(key, String(value)) }),
     h('button', { class: 'pv-b', type: 'button', title: 'Exclude this', 'aria-label': `Exclude events: ${f.label || key} ${text}`, text: '−', onclick: () => addFilter(key, String(value), true) }));
@@ -458,7 +459,7 @@ function renderEvent(body, ev) {
     h('section', null, h('h3', { text: `Why · ${(ev.findings || []).length} finding${(ev.findings || []).length === 1 ? '' : 's'}, score ${ev.score}` }), whyBlock(ev)),
     h('section', null, h('h3', { text: 'Source' }), kv([
       ['Client IP', pivot('ip', ev.client_ip)],
-      ev.country ? ['Country', h('span', { class: 'row' }, flag(ev.country), pivot('country', ev.country), ev.loc && ev.loc.city ? h('span', { class: 'muted small', text: ev.loc.city }) : null)] : null,
+      ev.country ? ['Country', h('span', { class: 'row' }, pivot('country', ev.country), ev.loc && ev.loc.city ? h('span', { class: 'muted small', text: ev.loc.city }) : null)] : null,
       ev.asn ? ['Network', pivot('asn', String(ev.asn), { extra: ev.as_org })] : null,
       ['JA4', ev.ja4 ? pivot('ja4', ev.ja4) : h('span', { class: 'muted', title: 'Denali sees the TLS handshake only when it terminates TLS itself; behind a proxy set [server] proxy_tls_headers', text: '— (TLS ends before Denali)' }), true],
       ['User agent', ev.user_agent ? pivot('ua', ev.user_agent) : '—', true],
