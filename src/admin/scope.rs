@@ -66,7 +66,9 @@ pub fn gate(method: &Method, path: &str) -> Gate {
             Gate::Filter
         }
         "/api/stats" | "/api/report" | "/api/discovery" if get => Gate::OneHost,
-        "/api/hosts" | "/api/rules" | "/api/mode" | "/api/system" if get => Gate::Pass,
+        "/api/hosts" | "/api/rules" | "/api/mode" | "/api/system" | "/api/anomalies" if get => {
+            Gate::Pass
+        }
         p if get && p.starts_with("/api/events/") => Gate::Pass,
         // Changes limited to the caller's hosts (checked by the handlers).
         "/api/rules" | "/api/exclusions" if method == Method::POST => Gate::Pass,

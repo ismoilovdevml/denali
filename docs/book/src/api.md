@@ -225,6 +225,20 @@ has `category`, `host`, `route`, `first_ms`, `last_ms`, `events`, `blocked`, `ch
 `monitored`, `ips`, `paths`, `countries`, `top_ips` and `top_rules`; `partial` says the search read
 its limit (100,000 events). The Overview lists the largest of the selected range.
 
+## Anomalies
+
+`GET /api/anomalies` (viewer) says what is unusual now. For all requests and for hostile ones
+(blocked, challenged, would-block), globally and per tracked host, the mean rate of the last
+10 minutes is compared with the last 24 hours: the baseline is the median, the spread the median
+absolute deviation (never below the Poisson noise), so one earlier burst does not move them. Each
+metric has `state` (`spike`, `drop`, `normal`, or `learning` with less than two hours of
+statistics), `now_per_min`, `baseline_per_min`, `change_pct` and the robust `z`. A spike needs
+z ≥ 4, 1.5 times the baseline and at least 20 requests (5 hostile) a minute. `hosts` lists up to 15,
+flagged first, with `share_of_spike_pct`: the host's part of the global rise. A user limited to
+some hosts gets no `global` and only their hosts. The Overview shows flagged items as "Unusual now";
+Analytics shows the full list, and "What changed?" compares the hostile events of the last
+10 minutes with the hour before, by IP, network, country, path, rule and user agent.
+
 ## Console change history
 
 Every change made in the console (or replicated from a cluster peer) is kept as a version: who, what

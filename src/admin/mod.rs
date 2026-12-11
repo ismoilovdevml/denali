@@ -482,6 +482,7 @@ impl Admin {
                     "per-host statistics are off (audit.host_capacity = 0)",
                 ),
             },
+            (&Method::GET, "/api/anomalies") => json_ok(&st.audit.anomalies(host_scope.as_deref())),
             (&Method::GET, "/api/events") => explore::events(st, &query).await,
             (&Method::GET, "/api/events/facets") => explore::facets(st, &query).await,
             (&Method::GET, "/api/campaigns") => explore::campaigns(st, &query).await,

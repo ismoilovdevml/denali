@@ -6,6 +6,7 @@
 //!
 //! On-disk format and threat model: see [`chain`].
 
+pub mod anomaly;
 pub mod campaigns;
 pub mod chain;
 pub mod explore;
@@ -861,6 +862,55 @@ impl Auditor {
     }
 
     /// Tracked hosts, busiest first (`GET /api/hosts`). None when per-host statistics are off.
+    /// What is unusual now (`GET /api/anomalies`): requests and hostile traffic of the last ten
+    /// minutes against the last 24 hours, globally (unless `hosts` limits the view) and per host,
+    /// with each host's share of a global spike. `hosts` = the caller's host scope.
+    pub fn anomalies(&self, hosts: Option<&[String]>) -> serde_json::Value {
+        use anomaly::{judge_series, judged_json};
+        let now = now_ms();
+        let since = self.stats.since_ms();
+        let (g_req, g_bad) = judge_series(&self.stats.m1, now, since);
+        let delta = |j: &anomaly::Judged| j.now_per_min - j.baseline_per_min;
+        let g_delta = delta(&g_req);
+        let mut rows: Vec<(f64, serde_json::Value)> = Vec::new();
+        if let Some(h) = &self.stats.per_host {
+            for (host, e) in h.entries() {
+                if let Some(sc) = hosts
+                    && !host_in_scope(sc, &host)
+                {
+                    continue;
+                }
+                let (r, b) = judge_series(&e.stats.m1, now, e.stats.since_ms().max(since));
+                let flagged = r.state != "normal" && r.state != "learning"
+                    || b.state != "normal" && b.state != "learning";
+                let score = if flagged { 1000.0 } else { 0.0 } + r.z.abs().max(b.z.abs());
+                let share = (g_delta > 0.0 && delta(&r) > 0.0)
+                    .then(|| ((delta(&r) / g_delta) * 1000.0).round() / 10.0);
+                rows.push((
+                    score,
+                    serde_json::json!({
+                        "host": host,
+                        "requests": judged_json(&r),
+                        "hostile": judged_json(&b),
+                        "flagged": flagged,
+                        "share_of_spike_pct": share,
+                    }),
+                ));
+            }
+        }
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        serde_json::json!({
+            "now_ms": now,
+            "window_ms": anomaly::WINDOW_MS,
+            "z_threshold": anomaly::Z_SPIKE,
+            "global": hosts.is_none().then(|| serde_json::json!({
+                "requests": judged_json(&g_req),
+                "hostile": judged_json(&g_bad),
+            })),
+            "hosts": rows.into_iter().take(15).map(|r| r.1).collect::<Vec<_>>(),
+        })
+    }
+
     /// Fill of the per-host table: (tracked, capacity, full). None when per-host statistics are off.
     pub fn host_fill(&self) -> Option<(usize, usize, bool)> {
         self.stats.per_host.as_ref().map(|h| h.fill())

@@ -7,7 +7,7 @@ import {
 } from './lib.js';
 import { hideTip } from './charts.js';
 import { hostPicker, hostParams } from './scopes.js';
-import { bindApp, openEvent, openDossier, closeDrawer, banIps, explore, addFilter, pivot, parseQuery, indexOn, formDialog } from './investigate.js';
+import { bindApp, openEvent, openDossier, openPanel, closeDrawer, banIps, explore, addFilter, pivot, parseQuery, indexOn, formDialog } from './investigate.js';
 
 const VIEWS = {
   overview: { nav: 'Overview', icon: 'overview', load: () => import('./views/overview.js') },
@@ -117,6 +117,7 @@ const ctx = {
   liveEvents,
   openEvent,
   openDossier,
+  openPanel,
   banIp,
   banIps,
   explore,

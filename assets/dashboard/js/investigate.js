@@ -312,7 +312,7 @@ function ensureDrawer() {
   return drawer;
 }
 
-const entryTitle = (e) => (e.type === 'event' ? `Event ${e.ev.id.slice(0, 10)}…` : `${FKEYS[e.kind].label} ${valueLabel(e.kind, e.value)}`);
+const entryTitle = (e) => (e.type === 'event' ? `Event ${e.ev.id.slice(0, 10)}…` : e.type === 'panel' ? e.title : `${FKEYS[e.kind].label} ${valueLabel(e.kind, e.value)}`);
 
 function showEntry(push) {
   const d = ensureDrawer();
@@ -324,13 +324,20 @@ function showEntry(push) {
   d.el.setAttribute('aria-label', entryTitle(cur));
   mount(d.body, h('p', { class: 'muted', text: 'Loading…' }));
   d.body.scrollTop = 0;
-  if (cur.type === 'event') renderEvent(d.body, cur.ev); else renderDossier(d.body, cur.kind, cur.value);
+  if (cur.type === 'event') renderEvent(d.body, cur.ev);
+  else if (cur.type === 'panel') mount(d.body, h('h2', { text: cur.title }), cur.node);
+  else renderDossier(d.body, cur.kind, cur.value);
   close.focus();
 }
 
 // ------------------------------------------------------------------ event detail
 function kv(pairs) {
   return h('dl', { class: 'kv' }, pairs.filter(Boolean).map(([k, v, mono]) => [h('dt', { text: k }), v instanceof Node ? h('dd', null, v) : h('dd', { class: mono ? 'mono' : null, text: v })]));
+}
+
+/** Open any content in the drawer (an analysis, a comparison) under a title. */
+export function openPanel(title, node) {
+  showEntry({ type: 'panel', title, node });
 }
 
 /** Open an event in the drawer (pushes onto the drawer's back stack when it is open). */

@@ -1,7 +1,9 @@
-// Analytics: trend per metric, attack categories, week heatmap, status codes, latency, targeted paths.
+// Analytics: trend per metric, attack categories, anomalies (what is unusual now), status codes,
+// latency, targeted paths.
 import { h, mount, fmtInt, fmtNum, fmtPct, fmtUs, fmtMs, fmtAgo, catLabel, radioGroup, userBusy, applyCoverage, RANGE_OPTIONS, RANGE_LABEL, rangeText, defaultRange, coveredSeries, sharedRange, setSharedRange } from '../lib.js';
 import { areaChart, donut, downsample, CAT_COLORS } from '../charts.js';
 import { topHostsCard } from '../scopes.js';
+import { anomalyPanel } from '../anomaly.js';
 
 const METRICS = [['requests', 'Requests'], ['blocked', 'Blocked'], ['challenged', 'Challenged'], ['logged', 'Logged'], ['monitored', 'Would block']];
 let metric = 'requests', range = '24h', compare = false, rangePicked = false;
@@ -15,8 +17,7 @@ export function render(root, ctx) {
   const totals = h('div', { class: 'row wrap gap16' });
   const cmpWrap = h('label', { class: 'row small muted' });
   const cats = h('div', { class: 'row top wrap gap16' });
-  const heat = h('div', { class: 'col gap12' });
-  const heatSub = h('p', { class: 'card-sub', text: 'Blocked and challenged requests per hour, last 7 days (local time)' });
+  const anomalies = anomalyPanel(ctx);
   const codes = h('div');
   const lat = h('div', { class: 'col gap12' });
   const paths = h('div', { class: 'table-wrap' });
@@ -24,7 +25,6 @@ export function render(root, ctx) {
   const hostsCard = topHostsCard(ctx, { rows: 10, compact: true });
   const expanded = new Set();
   let dispose = () => {};
-  let selCell = null;
 
   const metricSeg = radioGroup(METRICS, metric, (v) => { metric = v; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Metric' });
   const monBtn = metricSeg.querySelector('button[data-v="monitored"]');
@@ -45,7 +45,7 @@ export function render(root, ctx) {
     h('section', { class: 'glass card card-in' }, totals, chart),
     h('div', { class: 'grid g-2-1' },
       h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Attack categories' }), h('p', { class: 'card-sub', text: 'Findings since start, by Denali detection category. Low-signal bot hints are shown apart: they are not attacks.' })), cats),
-      h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'Attack intensity by hour' }), heatSub), heat)),
+      h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'What is unusual now' }), h('p', { class: 'card-sub', text: 'Requests and hostile traffic of the last 10 minutes against the last 24 hours, overall and per host' })), anomalies.el)),
     h('div', { class: 'grid g-3' },
       h('section', { class: 'glass card card-in' }, h('h2', { text: 'Response codes' }), codes),
       h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Added latency' }), h('p', { class: 'card-sub', text: 'Time spent inside the WAF per request, since start' })), lat)),
@@ -120,42 +120,6 @@ export function render(root, ctx) {
         hintRow ? h('div', { class: 'divider' }) : null, hintRow)]
       : [h('p', { class: 'empty', text: 'No attack findings since start.' }), hintRow]);
 
-    // heatmap (7 x 24, local time) from the hourly series
-    // Monitored requests (would have been blocked or challenged) count too: in monitor mode they
-    // are the whole signal.
-    const hs = st.series['1h'];
-    const hmon = hs.monitored || [];
-    const cells = new Map();
-    hs.requests.forEach((_, i) => {
-      const t = hs.start_ms + i * hs.step_ms;
-      const d = new Date(t);
-      cells.set(`${d.getDay()}-${d.getHours()}`, { t, v: hs.blocked[i] + hs.challenged[i] + (hmon[i] || 0), m: hmon[i] || 0, before: t + hs.step_ms <= st.since_ms });
-    });
-    const monInHeat = hmon.some((x) => x > 0);
-    heatSub.textContent = st.mode === 'monitor'
-      ? 'Requests that would have been blocked or challenged (monitor mode), per hour, last 7 days (local time)'
-      : `Blocked and challenged requests${monInHeat ? ', plus would-block requests from monitor mode,' : ''} per hour, last 7 days (local time)`;
-    const hmax = Math.max(1, ...[...cells.values()].map((c) => c.v));
-    const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-    const today = new Date().getDay();
-    const order = [1, 2, 3, 4, 5, 6, 7].map((k) => (today + k) % 7);
-    const info = h('p', { class: 'small', 'aria-live': 'polite', text: selCell || 'Point at a cell for its count; click it for its events.' });
-    const grid = h('div', { class: 'heat', role: 'grid', 'aria-label': 'Hostile requests per hour, last 7 days' },
-      h('span'), Array.from({ length: 24 }, (_, i) => h('span', { class: 'mono', text: i % 3 === 0 ? String(i).padStart(2, '0') : '' })),
-      order.map((d) => [h('span', { text: days[d] }), Array.from({ length: 24 }, (_, hr) => {
-        const c = cells.get(`${d}-${hr}`);
-        if (!c || c.before || c.t > st.now_ms) return h('button', { class: 'na', type: 'button', disabled: true, 'aria-label': `${days[d]} ${hr}:00, no data` });
-        const k = c.v / hmax;
-        const label = `${days[d]} ${String(hr).padStart(2, '0')}:00 · ${c.m && c.m === c.v ? `${fmtInt(c.v)} would block (monitor)` : `${fmtInt(c.v)} blocked or challenged${c.m ? `, ${fmtInt(c.m)} of them would block (monitor)` : ''}`}`;
-        const b = h('button', { type: 'button', 'aria-label': label, title: label, 'aria-pressed': String(selCell === label), style: { background: `color-mix(in srgb, var(--c-block) ${(8 + k * 85).toFixed(0)}%, transparent)` } });
-        b.title = label + ' · click for these events';
-        b.addEventListener('mouseenter', () => { info.textContent = label; });
-        b.addEventListener('focus', () => { info.textContent = label; });
-        b.addEventListener('click', () => { selCell = label; ctx.explore({ from: String(c.t), to: String(c.t + hs.step_ms), action: c.m && c.m === c.v ? 'monitored' : 'block,challenge,monitored' }); });
-        return b;
-      })]));
-    mount(heat, grid, info, h('p', { class: 'small muted', text: 'Dashed cells are before this process started or in the future.' }));
-
     // response codes
     const sc = Object.entries(st.status || {}).filter(([k]) => k !== 'other' || st.status.other > 0);
     const smax = Math.max(1, ...sc.map(([, v]) => v));
@@ -221,5 +185,6 @@ export function render(root, ctx) {
       h('tbody', null, body)));
   }
   const off = ctx.onStats((st) => { if (!userBusy(root)) update(st); });
-  return () => { off(); dispose(); };
+  const anTimer = setInterval(() => { if (!document.hidden && !userBusy(root)) anomalies.update(); }, 30000);
+  return () => { off(); dispose(); clearInterval(anTimer); };
 }

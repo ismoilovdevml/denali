@@ -3,6 +3,7 @@ import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, 
 import { areaChart, sparkline, ring, downsample } from '../charts.js';
 import { setUnderAttack } from '../investigate.js';
 import { worldMap } from '../map.js';
+import { flaggedItems, whatChanged } from '../anomaly.js';
 import { agentBadge, agentInfo, purposeLabel } from '../agents.js';
 import { topHostsCard, internalNetList, netIpFilter } from '../scopes.js';
 
@@ -160,7 +161,19 @@ export function render(root, ctx) {
   const campTimer = setInterval(() => { if (!document.hidden) loadCampaigns(); }, 30000);
   const netEvents = (n) => ctx.navigate('events', { ip: netIpFilter(n) });
 
-  mount(root, toolbar,
+  // "Unusual now": spikes and drops against the last 24 hours, with the hosts driving them.
+  const anomalyBox = h('div', { 'aria-live': 'polite' });
+  const loadAnomalies = () => api('/api/anomalies').then((a) => {
+    const items = flaggedItems(a);
+    mount(anomalyBox, items.length ? h('div', { class: 'notice an-banner', role: 'status' },
+      h('b', { text: 'Unusual now' }),
+      h('div', { class: 'col gap4 grow' }, items.slice(0, 4).map((it) => h('span', null, it.host ? h('button', { class: 'linkbtn mono', type: 'button', text: it.host, title: 'Filter the console to this host', onclick: () => ctx.setHost(it.host) }) : null, it.host ? it.text.slice(it.host.length) : it.text))),
+      h('button', { class: 'btn sm', type: 'button', onclick: () => whatChanged(ctx, {}) }, 'What changed?'),
+      h('a', { class: 'small', href: '#analytics', text: 'Details →' })) : null);
+  }).catch(() => {});
+  loadAnomalies();
+  const anTimer = setInterval(() => { if (!document.hidden) loadAnomalies(); }, 30000);
+  mount(root, toolbar, anomalyBox,
     h('section', { class: 'grid g-kpi', 'aria-label': 'Key metrics' }, parts.k.map((k) => k.el)),
     h('div', { class: 'grid g-2-1' }, traffic, posture),
     h('div', { class: 'grid g-2-1 top' }, mapCard, feedCard),
@@ -434,5 +447,5 @@ export function render(root, ctx) {
     update(st);
     if (first) { first = false; setTimeout(() => root.classList.add('settled'), 2600); }
   });
-  return () => { off(); closeFeed(); clearInterval(geoTimer); if (wmap) wmap.destroy(); clearInterval(ageTimer); clearInterval(botTimer); clearInterval(campTimer); disposeChart(); };
+  return () => { off(); closeFeed(); clearInterval(geoTimer); clearInterval(anTimer); if (wmap) wmap.destroy(); clearInterval(ageTimer); clearInterval(botTimer); clearInterval(campTimer); disposeChart(); };
 }

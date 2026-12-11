@@ -200,6 +200,31 @@ impl Series {
         }
     }
 
+    /// Oldest-first counts ending at the slot containing `now_ms`: (start_ms of the first slot,
+    /// [requests, blocked, challenged, logged, monitored] per slot).
+    pub fn columns(&self, now_ms: u64) -> (u64, Vec<[u64; 5]>) {
+        let n = self.slots.len() as u64;
+        let last = now_ms / self.step_ms;
+        let first = last + 1 - n.min(last + 1);
+        let out = (first..=last)
+            .map(|e| {
+                let s = &self.slots[(e % n) as usize];
+                if s.epoch.load(Relaxed) == e {
+                    [
+                        s.requests.load(Relaxed),
+                        s.blocked.load(Relaxed),
+                        s.challenged.load(Relaxed),
+                        s.logged.load(Relaxed),
+                        s.monitored.load(Relaxed),
+                    ]
+                } else {
+                    [0; 5]
+                }
+            })
+            .collect();
+        (first * self.step_ms, out)
+    }
+
     /// Oldest-first arrays ending at the slot containing `now_ms`.
     pub fn snapshot(&self, now_ms: u64) -> Value {
         let n = self.slots.len() as u64;

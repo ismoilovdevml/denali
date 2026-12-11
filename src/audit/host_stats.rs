@@ -573,6 +573,14 @@ impl HostStats {
         }
     }
 
+    /// Every tracked host with its aggregate (no particular order).
+    pub fn entries(&self) -> Vec<(String, Arc<HostEntry>)> {
+        self.map
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone()))
+            .collect()
+    }
+
     /// (tracked, capacity, a host went to `(other)` because the table was full).
     pub fn fill(&self) -> (usize, usize, bool) {
         (self.map.len(), self.capacity(), self.capped.load(Relaxed))
