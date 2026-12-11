@@ -32,7 +32,7 @@ use state::{Bucket, IpTable, Limits, client_key, path_hash};
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering, Ordering::Relaxed};
 
 /// A stricter rate limit for paths matching `path` (glob, case-insensitive).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -49,6 +49,10 @@ pub struct PathLimit {
     /// the IP keep people behind one NAT or office address from sharing a limit; a request without
     /// the key falls back to its IP, and the per-client `rate_rps` limit still applies to every IP.
     pub key: String,
+    /// With a key other than `ip`: one client address gets at most this many times the limit,
+    /// across every identity it presents. Identities come from the client (a header, a cookie, an
+    /// unverified JWT), so without it a client could send a new one each time. 0 = no ceiling.
+    pub ip_ceiling: f64,
 }
 
 impl Default for PathLimit {
@@ -59,6 +63,7 @@ impl Default for PathLimit {
             burst: 10.0,
             methods: Vec::new(),
             key: "ip".into(),
+            ip_ceiling: 10.0,
         }
     }
 }
@@ -144,7 +149,13 @@ impl LimitKey {
 struct IdBuckets {
     map: DashMap<(usize, u64), (Bucket, u64)>,
     seed: u64,
+    /// Entries in `map` (`DashMap::len` would lock every shard on each request).
+    count: std::sync::atomic::AtomicUsize,
+    /// Last sweep of idle entries: at most one per `ID_SWEEP_MS`, never one per request.
+    swept_ms: AtomicU64,
 }
+
+const ID_SWEEP_MS: u64 = 5_000;
 
 const ID_BUCKETS_MAX: usize = 200_000;
 
@@ -169,14 +180,36 @@ impl IdBuckets {
         generation: u64,
     ) -> Option<(bool, u64)> {
         let key = (i, self.hash(id) ^ generation.rotate_left(32));
-        if !self.map.contains_key(&key) && self.map.len() >= ID_BUCKETS_MAX {
-            self.map
-                .retain(|_, (_, last)| now_ms.saturating_sub(*last) < 600_000);
-            if self.map.len() >= ID_BUCKETS_MAX {
+        if let Some(mut e) = self.map.get_mut(&key) {
+            e.1 = now_ms;
+            let ok = e.0.take(now_ms, rps, burst);
+            return Some((ok, e.0.retry_after_secs(rps)));
+        }
+        if self.count.load(Relaxed) >= ID_BUCKETS_MAX {
+            // Full: sweep idle identities, at most once per ID_SWEEP_MS (a table full of live
+            // ones would otherwise be scanned on every request).
+            let last = self.swept_ms.load(Relaxed);
+            if now_ms.saturating_sub(last) >= ID_SWEEP_MS
+                && self
+                    .swept_ms
+                    .compare_exchange(last, now_ms, Relaxed, Relaxed)
+                    .is_ok()
+            {
+                self.map
+                    .retain(|_, (_, last)| now_ms.saturating_sub(*last) < 600_000);
+                self.count.store(self.map.len(), Relaxed);
+            }
+            if self.count.load(Relaxed) >= ID_BUCKETS_MAX {
                 return None;
             }
         }
-        let mut e = self.map.entry(key).or_default();
+        let mut e = match self.map.entry(key) {
+            dashmap::Entry::Occupied(o) => o.into_ref(),
+            dashmap::Entry::Vacant(v) => {
+                self.count.fetch_add(1, Relaxed);
+                v.insert(Default::default())
+            }
+        };
         e.1 = now_ms;
         let ok = e.0.take(now_ms, rps, burst);
         Some((ok, e.0.retry_after_secs(rps)))
@@ -558,6 +591,7 @@ struct CompiledLimit {
     burst: f64,
     methods: Vec<http::Method>,
     key: LimitKey,
+    ip_ceiling: f64,
 }
 
 /// Config plus everything derived from it; swapped atomically on reload.
@@ -614,6 +648,7 @@ impl Compiled {
                 label: l.path.clone(),
                 rps: l.rps,
                 burst: l.burst,
+                ip_ceiling: l.ip_ceiling.max(0.0),
                 methods: l
                     .methods
                     .iter()
@@ -857,6 +892,8 @@ impl BotGuard {
             ids: IdBuckets {
                 map: DashMap::new(),
                 seed: rand::random(),
+                count: std::sync::atomic::AtomicUsize::new(0),
+                swept_ms: AtomicU64::new(0),
             },
         }
     }
@@ -1008,6 +1045,30 @@ impl BotGuard {
                                     Some(i),
                                 ));
                                 break;
+                            }
+                            // Identities are the client's to choose: one address gets at most
+                            // ip_ceiling times the limit however many it presents.
+                            if l.ip_ceiling > 0.0 {
+                                let (rps, burst) = (l.rps * l.ip_ceiling, l.burst * l.ip_ceiling);
+                                // Its own bucket (not the keyless one): keyed by the address
+                                // in the identity table, so it is bounded like the identities.
+                                let addr = format!("\u{1}addr:{key}");
+                                if let Some((false, retry)) =
+                                    self.ids.take(i, &addr, now_ms, rps, burst, c.generation)
+                                {
+                                    limited = Some((
+                                        format!(
+                                            "{}: {rps} rps, burst {burst} per address across {} identities ({}x the per-{} limit)",
+                                            l.label,
+                                            l.key.label(),
+                                            l.ip_ceiling,
+                                            l.key.label()
+                                        ),
+                                        retry,
+                                        Some(i),
+                                    ));
+                                    break;
+                                }
                             }
                             continue;
                         }

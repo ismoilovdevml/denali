@@ -81,7 +81,8 @@ impl Default for AtoEndpoint {
 
 #[derive(Default)]
 struct Track {
-    /// (ms, hashed value) of recent failures.
+    /// (ms of the latest failure, hashed value): distinct values only, oldest first, at most
+    /// the limit of this kind (counting further than the limit tells nothing more).
     seen: VecDeque<(u64, u64)>,
     blocked_until: u64,
 }
@@ -95,10 +96,18 @@ impl Track {
         {
             self.seen.pop_front();
         }
-        let mut v: Vec<u64> = self.seen.iter().map(|x| x.1).collect();
-        v.sort_unstable();
-        v.dedup();
-        v.len() as u32
+        self.seen.len() as u32
+    }
+
+    /// Record a failure for `val`, keeping one entry per value and at most `cap` of them.
+    fn push(&mut self, now: u64, val: u64, cap: usize) {
+        if let Some(p) = self.seen.iter().position(|x| x.1 == val) {
+            self.seen.remove(p);
+        }
+        self.seen.push_back((now, val));
+        while self.seen.len() > cap {
+            self.seen.pop_front();
+        }
     }
 }
 
@@ -110,7 +119,10 @@ enum Kind {
 }
 
 const MAX_TRACKS: usize = 200_000;
-const MAX_SEEN: usize = 512;
+/// Values kept per track at most (limits above it count as this).
+const MAX_SEEN: usize = 64;
+/// Idle tracks are swept at most this often once the table is full.
+const SWEEP_MS: u64 = 5_000;
 
 /// One login request in flight: which endpoint, whose account.
 pub struct Login {
@@ -122,6 +134,9 @@ pub struct Login {
 pub struct Ato {
     cfg: Vec<(AtoEndpoint, Vec<regex::Regex>)>,
     tracks: DashMap<(usize, Kind, u64), Track>,
+    /// Entries in `tracks` (`DashMap::len` locks every shard).
+    count: std::sync::atomic::AtomicUsize,
+    swept_ms: std::sync::atomic::AtomicU64,
     seed: u64,
 }
 
@@ -150,6 +165,8 @@ impl Ato {
         Ok(Self {
             cfg: out,
             tracks: DashMap::new(),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            swept_ms: std::sync::atomic::AtomicU64::new(0),
             seed: rand::random(),
         })
     }
@@ -228,29 +245,64 @@ impl Ato {
         None
     }
 
-    fn note(&self, ep: usize, k: Kind, key: u64, val: u64, now: u64, window_ms: u64) -> u32 {
-        if self.tracks.len() >= MAX_TRACKS && !self.tracks.contains_key(&(ep, k, key)) {
-            self.tracks.retain(|_, t| {
-                t.blocked_until > now
-                    || t.seen
-                        .back()
-                        .is_some_and(|(x, _)| now.saturating_sub(*x) <= window_ms)
-            });
-            if self.tracks.len() >= MAX_TRACKS {
+    /// Record a failed login for track (ep, k, key) with value `val`; the distinct values within
+    /// the endpoint's window.
+    fn note(&self, ep: usize, k: Kind, key: u64, val: u64, now: u64) -> u32 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let e = &self.cfg[ep].0;
+        let window_ms = e.window_secs.max(10) * 1000;
+        let limit = match k {
+            Kind::User => e.max_ips_per_user,
+            Kind::Ip => e.max_users_per_ip,
+            Kind::Ja4 => e.max_users_per_ja4,
+        };
+        let cap = (limit as usize).clamp(1, MAX_SEEN);
+        if let Some(mut t) = self.tracks.get_mut(&(ep, k, key)) {
+            t.push(now, val, cap);
+            return t.distinct(now, window_ms);
+        }
+        if self.count.load(Relaxed) >= MAX_TRACKS {
+            // Full: sweep stale tracks at most once per SWEEP_MS, never per request.
+            let last = self.swept_ms.load(Relaxed);
+            if now.saturating_sub(last) >= SWEEP_MS
+                && self
+                    .swept_ms
+                    .compare_exchange(last, now, Relaxed, Relaxed)
+                    .is_ok()
+            {
+                self.tracks.retain(|_, t| {
+                    t.blocked_until > now
+                        || t.seen
+                            .back()
+                            .is_some_and(|(x, _)| now.saturating_sub(*x) <= window_ms)
+                });
+                self.count.store(self.tracks.len(), Relaxed);
+            }
+            if self.count.load(Relaxed) >= MAX_TRACKS {
                 return 0;
             }
         }
-        let mut t = self.tracks.entry((ep, k, key)).or_default();
-        t.seen.push_back((now, val));
-        if t.seen.len() > MAX_SEEN {
-            t.seen.pop_front();
-        }
+        let mut t = match self.tracks.entry((ep, k, key)) {
+            dashmap::Entry::Occupied(o) => o.into_ref(),
+            dashmap::Entry::Vacant(v) => {
+                self.count.fetch_add(1, Relaxed);
+                v.insert(Track::default())
+            }
+        };
+        t.push(now, val, cap);
         t.distinct(now, window_ms)
     }
 
     /// Block `key` until `until`; true when it was not blocked already (report once).
     fn block(&self, ep: usize, k: Kind, key: u64, now: u64, until: u64) -> bool {
-        let mut t = self.tracks.entry((ep, k, key)).or_default();
+        let mut t = match self.tracks.entry((ep, k, key)) {
+            dashmap::Entry::Occupied(o) => o.into_ref(),
+            dashmap::Entry::Vacant(v) => {
+                self.count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                v.insert(Track::default())
+            }
+        };
         let fresh = t.blocked_until <= now;
         t.blocked_until = t.blocked_until.max(until);
         fresh
@@ -270,11 +322,10 @@ impl Ato {
         if !e.failure_status.contains(&status) {
             return (Vec::new(), None);
         }
-        let w = e.window_secs.max(10) * 1000;
         let iph = self.hash(&ip.to_string());
         let mut f = Vec::new();
         let mut ban = None;
-        let ips = self.note(l.endpoint, Kind::User, l.user_hash, iph, now, w);
+        let ips = self.note(l.endpoint, Kind::User, l.user_hash, iph, now);
         if e.max_ips_per_user > 0
             && ips >= e.max_ips_per_user
             && self.block(
@@ -294,7 +345,7 @@ impl Ato {
                 ),
             ));
         }
-        let users = self.note(l.endpoint, Kind::Ip, iph, l.user_hash, now, w);
+        let users = self.note(l.endpoint, Kind::Ip, iph, l.user_hash, now);
         if e.max_users_per_ip > 0
             && users >= e.max_users_per_ip
             && self.block(
@@ -316,7 +367,7 @@ impl Ato {
         }
         if let Some(j) = ja4 {
             let jh = self.hash(j);
-            let users = self.note(l.endpoint, Kind::Ja4, jh, l.user_hash, now, w);
+            let users = self.note(l.endpoint, Kind::Ja4, jh, l.user_hash, now);
             if e.max_users_per_ja4 > 0
                 && users >= e.max_users_per_ja4
                 && self.block(l.endpoint, Kind::Ja4, jh, now, now + e.block_secs * 1000)
@@ -480,6 +531,24 @@ mod tests {
             a.login_plain(&req(&g, &u, &h, b"username=bob"), "/auth/login")
                 .is_none(),
             "POST only"
+        );
+    }
+
+    #[test]
+    fn tracks_keep_distinct_values_up_to_the_limit() {
+        let mut t = Track::default();
+        for n in 0..10_000u64 {
+            t.push(n, n % 7, 5);
+        }
+        assert_eq!(t.seen.len(), 5, "bounded by the limit");
+        let mut t = Track::default();
+        for n in 0..100u64 {
+            t.push(n, 42, 5);
+        }
+        assert_eq!(
+            t.distinct(100, 1_000),
+            1,
+            "repeats of one value are one entry"
         );
     }
 }

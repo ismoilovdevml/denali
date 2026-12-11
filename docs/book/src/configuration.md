@@ -299,6 +299,7 @@ Detection exceptions**, and can be copied as TOML into this file.
 | `burst` | `10.0` | Burst size per client on this path. |
 | `methods` | `[]` | Only these methods count (empty = all). |
 | `key` | `"ip"` | Who the limit counts per: `"ip"`, `"header:<name>"` (an API key header), `"cookie:<name>"` (a session cookie), `"jwt_sub"` (the `sub` claim of a `Bearer` JWT, read without verifying it) or `"ja4"`. Keys other than the IP keep people behind one NAT or office address from sharing a limit. A request without the key is counted per IP, and the per-client `rate_rps` limit still applies to every IP, so sending many keys from one address does not get past it. Identities are kept hashed, at most 200,000 per node. |
+| `ip_ceiling` | `10` | With a key other than `ip`: one client address gets at most this many times the limit across every identity it sends (identities come from the client, so a new one per request would otherwise reset the limit). 0 = no ceiling. |
 
 Built-in list (used when the file defines no `[[bot.path_limits]]`): `/login*`, `/signin*`,
 `/api/auth*`, `/api/login*`, `/wp-login.php*` and `/xmlrpc.php*`, each 0.2 requests/s, burst 10,

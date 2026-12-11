@@ -962,6 +962,7 @@ fn path_limits_by_identity_keep_nat_users_apart() {
         burst: 2.0,
         methods: vec![],
         key: "header:x-api-key".into(),
+        ..Default::default()
     }];
     let g = BotGuard::new(&c);
     let m = http::Method::GET;
@@ -1071,4 +1072,61 @@ fn limit_keys_read_jwt_sub_and_cookies() {
     bad.insert("authorization", "Bearer not-a-jwt".parse().unwrap());
     let r2 = ReqView { headers: &bad, ..r };
     assert_eq!(LimitKey::JwtSub.identity(&r2), None, "falls back to the IP");
+}
+
+#[test]
+fn a_new_identity_per_request_still_meets_the_per_address_ceiling() {
+    use crate::core::ReqView;
+    let mut c = BotConfig {
+        rate_rps: 1000.0,
+        rate_burst: 1000.0,
+        ..Default::default()
+    };
+    c.path_limits = vec![PathLimit {
+        path: "/api/login".into(),
+        rps: 0.001,
+        burst: 2.0,
+        key: "header:x-api-key".into(),
+        ip_ceiling: 5.0,
+        ..Default::default()
+    }];
+    let g = BotGuard::new(&c);
+    let m = http::Method::POST;
+    let u: http::Uri = "/api/login".parse().unwrap();
+    let limited = |ip: &str, k: &str| {
+        let mut h = http::HeaderMap::new();
+        h.insert(
+            "user-agent",
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36"
+                .parse()
+                .unwrap(),
+        );
+        h.insert("accept", "text/html".parse().unwrap());
+        h.insert("accept-language", "en".parse().unwrap());
+        h.insert("x-api-key", k.parse().unwrap());
+        g.check(
+            &ReqView {
+                client_ip: ip.parse().unwrap(),
+                method: &m,
+                uri: &u,
+                path: "/api/login",
+                query: "",
+                headers: &h,
+                body: b"",
+                body_truncated: false,
+                tls: None,
+            },
+            1_800_000_000_000,
+        )
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "bot-rate-limit")
+    };
+    // A fresh key each time from one address: 5 x burst 2 = 10 pass, then the ceiling holds.
+    let passed = (0..30)
+        .filter(|n| !limited("198.51.100.9", &format!("k{n}")))
+        .count();
+    assert_eq!(passed, 10);
+    // Another address is not affected.
+    assert!(!limited("198.51.100.10", "k-other"));
 }
