@@ -781,13 +781,40 @@ fn documents(req: &ReqView, body: &DecodedBody) -> (Vec<String>, usize) {
     (docs, n)
 }
 
-/// Shape of a GraphQL document: (max depth, aliases, introspection).
+/// Depth reported for a document whose fragments spread each other in a cycle (or nest past
+/// [`MAX_FRAGMENT_NESTING`]): no finite limit holds for it.
+pub const UNBOUNDED: u32 = u32::MAX;
+const MAX_FRAGMENT_NESTING: usize = 256;
+
+/// One operation or fragment of a document.
+#[derive(Default)]
+struct GqlDef {
+    /// Fragment name (None for an operation).
+    fragment: Option<String>,
+    depth: u32,
+    aliases: u32,
+    /// Fragment spreads: (name, selection depth where it is spread).
+    spreads: Vec<(String, u32)>,
+}
+
+/// Shape of a GraphQL document: (max depth, aliases, introspection), with named fragments
+/// expanded where they are spread: `{ a { ...F } } fragment F on T { b { c } }` is depth 3, and
+/// aliases inside a fragment count once per spread. A fragment cycle is [`UNBOUNDED`].
 pub fn measure(doc: &str) -> (u32, u32, bool) {
     let b = doc.as_bytes();
-    let (mut depth, mut max_depth, mut parens, mut aliases) = (0i32, 0i32, 0i32, 0u32);
+    let (mut depth, mut parens) = (0i32, 0i32);
     let mut introspection = false;
+    let mut defs: Vec<GqlDef> = Vec::new();
+    let mut pending_fragment: Option<String> = None;
+    let mut expect_fragment_name = false;
     let mut i = 0;
     let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
+    let skip_ws = |mut j: usize| {
+        while j < b.len() && matches!(b[j], b' ' | b'\t' | b'\n' | b'\r' | b',') {
+            j += 1;
+        }
+        j
+    };
     while i < b.len() {
         let c = b[i];
         if c == b'#' {
@@ -815,10 +842,36 @@ pub fn measure(doc: &str) -> (u32, u32, bool) {
             }
             continue;
         }
+        if b[i..].starts_with(b"...") {
+            // `...Name` spreads a fragment; `... on T` and `... @dir` are inline fragments.
+            let j = skip_ws(i + 3);
+            let mut k = j;
+            while k < b.len() && ident(b[k]) {
+                k += 1;
+            }
+            let name = &doc[j..k];
+            if depth > 0 && !name.is_empty() && name != "on" {
+                if let Some(d) = defs.last_mut() {
+                    d.spreads.push((name.to_string(), depth.max(0) as u32));
+                }
+                i = k;
+            } else {
+                i += 3;
+            }
+            continue;
+        }
         match c {
             b'{' => {
+                if depth == 0 {
+                    defs.push(GqlDef {
+                        fragment: pending_fragment.take(),
+                        ..Default::default()
+                    });
+                }
                 depth += 1;
-                max_depth = max_depth.max(depth);
+                if let Some(d) = defs.last_mut() {
+                    d.depth = d.depth.max(depth.max(0) as u32);
+                }
             }
             b'}' => depth -= 1,
             b'(' => parens += 1,
@@ -832,19 +885,23 @@ pub fn measure(doc: &str) -> (u32, u32, bool) {
                 if word == "__schema" || word == "__type" {
                     introspection = true;
                 }
-                // `alias: field` in a selection set (not `arg: value` inside parentheses).
-                let mut j = i;
-                while j < b.len()
-                    && (b[j] == b' '
-                        || b[j] == b'\t'
-                        || b[j] == b'\n'
-                        || b[j] == b'\r'
-                        || b[j] == b',')
-                {
-                    j += 1;
+                if depth == 0 {
+                    if expect_fragment_name {
+                        pending_fragment = Some(word.to_string());
+                        expect_fragment_name = false;
+                    } else if word == "fragment" {
+                        expect_fragment_name = true;
+                    }
+                    continue;
                 }
-                if parens == 0 && depth > 0 && j < b.len() && b[j] == b':' {
-                    aliases += 1;
+                // `alias: field` in a selection set (not `arg: value` inside parentheses).
+                let j = skip_ws(i);
+                if parens == 0
+                    && j < b.len()
+                    && b[j] == b':'
+                    && let Some(d) = defs.last_mut()
+                {
+                    d.aliases += 1;
                 }
                 continue;
             }
@@ -852,7 +909,55 @@ pub fn measure(doc: &str) -> (u32, u32, bool) {
         }
         i += 1;
     }
-    (max_depth.max(0) as u32, aliases, introspection)
+    let frags: std::collections::HashMap<&str, usize> = defs
+        .iter()
+        .enumerate()
+        .filter_map(|(n, d)| d.fragment.as_deref().map(|f| (f, n)))
+        .collect();
+    // (expanded depth, expanded aliases) per definition; None while being expanded (a cycle).
+    let mut memo: Vec<Option<Option<(u32, u32)>>> = vec![None; defs.len()];
+    fn expand(
+        n: usize,
+        defs: &[GqlDef],
+        frags: &std::collections::HashMap<&str, usize>,
+        memo: &mut Vec<Option<Option<(u32, u32)>>>,
+        nesting: usize,
+    ) -> (u32, u32) {
+        match memo[n] {
+            Some(Some(v)) => return v,
+            // A cycle: reported once, as unbounded depth.
+            Some(None) => return (UNBOUNDED, 0),
+            None => {}
+        }
+        if nesting > MAX_FRAGMENT_NESTING {
+            return (UNBOUNDED, 0);
+        }
+        memo[n] = Some(None);
+        let d = &defs[n];
+        let (mut depth, mut aliases) = (d.depth, d.aliases);
+        // Saturating arithmetic keeps an unbounded part unbounded.
+        for (name, at) in &d.spreads {
+            // An unknown fragment: the server rejects the document; nothing to add.
+            let Some(&f) = frags.get(name.as_str()) else {
+                continue;
+            };
+            let (fd, fa) = expand(f, defs, frags, memo, nesting + 1);
+            // The fragment's own selection set merges into the one it is spread in.
+            depth = depth.max(at.saturating_add(fd.saturating_sub(1)));
+            aliases = aliases.saturating_add(fa);
+        }
+        memo[n] = Some(Some((depth, aliases)));
+        (depth, aliases)
+    }
+    let (mut max_depth, mut aliases) = (0u32, 0u32);
+    for n in 0..defs.len() {
+        if defs[n].fragment.is_none() {
+            let (d, a) = expand(n, &defs, &frags, &mut memo, 0);
+            max_depth = max_depth.max(d);
+            aliases = aliases.saturating_add(a);
+        }
+    }
+    (max_depth, aliases, introspection)
 }
 
 fn graphql_findings(req: &ReqView, body: &DecodedBody, cfg: &GraphqlConfig) -> Vec<Finding> {
@@ -900,11 +1005,20 @@ fn graphql_findings(req: &ReqView, body: &DecodedBody, cfg: &GraphqlConfig) -> V
             continue;
         }
         let (depth, aliases, intro) = measure(d);
-        if depth > cfg.max_depth {
+        if depth == UNBOUNDED {
+            push(
+                "graphql-depth",
+                "fragment cycle".into(),
+                "fragments spread each other in a cycle: unbounded nesting".into(),
+            );
+        } else if depth > cfg.max_depth {
             push(
                 "graphql-depth",
                 depth.to_string(),
-                format!("nesting depth {depth} (max_depth {})", cfg.max_depth),
+                format!(
+                    "nesting depth {depth} with fragments expanded (max_depth {})",
+                    cfg.max_depth
+                ),
             );
         }
         if aliases > cfg.max_aliases {
@@ -971,6 +1085,42 @@ mod tests {
         assert!(measure("{ __schema { types { name } } }").2);
         assert!(!measure("{ __typename }").2);
         assert_eq!(measure("\"\"\" { { { \"\"\" { a }").0, 1, "block strings");
+        // Named fragments are expanded where they are spread.
+        let chain = "{ a { ...F1 } } fragment F1 on T { b { ...F2 } } fragment F2 on T { c { ...F3 } } \
+                     fragment F3 on T { d { e } }";
+        assert_eq!(
+            measure(chain).0,
+            5,
+            "a b c d e nested through three fragments"
+        );
+        assert_eq!(
+            measure("query Q { ...F } fragment F on Query { a { b } }").0,
+            2
+        );
+        assert_eq!(
+            measure("{ a { ... on T { b { c } } } }").0,
+            4,
+            "inline fragments nest literally"
+        );
+        assert_eq!(measure("{ a { ... @include(if: true) { b } } }").0, 3);
+        // Aliases count once per spread (amplification).
+        assert_eq!(
+            measure("{ x { ...F } y { ...F } z { ...F } } fragment F on T { a1: f a2: f }").1,
+            6
+        );
+        // Cycles and runaway chains are unbounded.
+        assert_eq!(
+            measure("{ ...A } fragment A on T { a { ...B } } fragment B on T { b { ...A } }").0,
+            UNBOUNDED
+        );
+        assert_eq!(measure("{ ...A } fragment A on T { ...A }").0, UNBOUNDED);
+        let mut long = String::from("{ ...F0 } ");
+        for n in 0..400 {
+            long.push_str(&format!("fragment F{n} on T {{ x {{ ...F{} }} }} ", n + 1));
+        }
+        assert_eq!(measure(&long).0, UNBOUNDED);
+        // An unknown fragment adds nothing (the server rejects it).
+        assert_eq!(measure("{ a { ...Missing } }").0, 2);
     }
 
     fn view<'a>(
@@ -1019,6 +1169,16 @@ mod tests {
             (f.into_iter().map(|x| x.rule_id).collect::<Vec<_>>(), a)
         };
         assert_eq!(ids(r#"{"query":"{ a { b } }"}"#), (vec![], None));
+        // Depth hidden in named fragments (literal depth 2) and a fragment cycle.
+        assert_eq!(
+            ids(r#"{"query":"{ a { ...F } } fragment F on T { b { c { d } } }"}"#),
+            (vec!["graphql-depth".to_string()], Some(Action::Block))
+        );
+        assert_eq!(
+            ids(r#"{"query":"{ ...A } fragment A on T { a { ...B } } fragment B on T { ...A }"}"#)
+                .0,
+            vec!["graphql-depth"]
+        );
         assert_eq!(
             ids(r#"{"query":"{ a { b { c { d } } } }"}"#),
             (vec!["graphql-depth".to_string()], Some(Action::Block))
