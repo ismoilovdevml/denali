@@ -348,13 +348,34 @@ impl Default for PageAssets {
 }
 
 pub fn render_page(token: &str, difficulty: u8, redirect: &str) -> String {
+    render_page_with(
+        token,
+        difficulty,
+        redirect,
+        &crate::branding::challenge_texts(None, crate::branding::Lang::En),
+    )
+}
+
+/// The challenge page in a language and with a name (`[[branding]]`).
+pub fn render_page_with(
+    token: &str,
+    difficulty: u8,
+    redirect: &str,
+    t: &crate::branding::ChallengeTexts,
+) -> String {
     format!(
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>Checking your browser</title><style>{STYLE}</style></head><body><main id=\"denali-c\" data-c=\"{}\" data-d=\"{}\" data-r=\"{}\" data-v=\"{}\" data-w=\"{}\"><h1>One moment, please</h1><p id=\"denali-s\">Checking your browser. This takes a second or two and happens once.</p><progress id=\"denali-p\" max=\"100\" value=\"0\"></progress><noscript><p><strong>JavaScript is required.</strong> This site protects itself from automated scraping by asking your browser to solve a small computation. Please enable JavaScript and reload the page.</p></noscript><p><small>Protected by Denali</small></p></main><script>{SCRIPT}</script></body></html>",
+        "<!DOCTYPE html><html lang=\"{}\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"robots\" content=\"noindex,nofollow\"><title>{}</title><style>{STYLE}</style></head><body><main id=\"denali-c\" data-c=\"{}\" data-d=\"{}\" data-r=\"{}\" data-v=\"{}\" data-w=\"{}\"><h1>{}</h1><p id=\"denali-s\">{}</p><progress id=\"denali-p\" max=\"100\" value=\"0\"></progress><noscript><p>{}</p></noscript><p><small>{}</small></p></main><script>{SCRIPT}</script></body></html>",
+        t.lang,
+        t.title,
         html_attr(token),
         difficulty,
         html_attr(redirect),
         VERIFY_PATH,
-        WORKER_PATH
+        WORKER_PATH,
+        t.heading,
+        t.body,
+        t.noscript,
+        t.protected_by
     )
 }
 

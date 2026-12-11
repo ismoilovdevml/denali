@@ -1770,3 +1770,54 @@ unknown_endpoint = "block"
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn block_and_challenge_pages_are_branded() {
+    let (addr, _state) = spawn_denali(
+        r##"
+[[branding]]
+hosts = ["shop.test"]
+name = "Shop UZ"
+language = "uz"
+support_email = "help@shop.test"
+accent = "#10b981"
+[[branding]]
+name = "Example Group"
+[[rule]]
+id = "no-admin"
+action = "block"
+paths = ["/admin*"]
+[[rule]]
+id = "check"
+action = "challenge"
+paths = ["/check*"]
+"##,
+    )
+    .await;
+    let req = |host: &str, path: &str, lang: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0\r\nAccept: text/html\r\nAccept-Language: {lang}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    let (st, body) = send(addr, &req("shop.test", "/admin", "ru")).await;
+    assert_eq!(st, 403);
+    assert!(
+        body.contains("So‘rov bloklandi")
+            && body.contains("Shop UZ")
+            && body.contains("mailto:help@shop.test"),
+        "{body}"
+    );
+    let (_, body) = send(addr, &req("other.test", "/admin", "ru-RU,ru;q=0.9")).await;
+    assert!(
+        body.contains("Запрос заблокирован") && body.contains("Example Group"),
+        "{body}"
+    );
+    let (st, body) = send(addr, &req("other.test", "/check", "ru")).await;
+    assert_eq!(st, 403);
+    assert!(
+        body.contains("Минутку, пожалуйста")
+            && body.contains("Защищено Example Group")
+            && body.contains("lang=\"ru\""),
+        "{body}"
+    );
+}

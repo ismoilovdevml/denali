@@ -714,7 +714,22 @@ impl Proxy {
                 ),
                 (_, Some(m)) => crate::bot::no_js_response(&ev.id, m).map(full),
                 _ if api => blocked_json(&ev.id, &cfg.server.server_header),
-                _ => block_page(&ev.id, &cfg.server.server_header),
+                _ => {
+                    let brand = crate::branding::pick(&cfg.branding, &host);
+                    let lang = crate::branding::lang(
+                        brand,
+                        parts
+                            .headers
+                            .get(header::ACCEPT_LANGUAGE)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                    );
+                    block_page(
+                        &ev.id,
+                        &cfg.server.server_header,
+                        crate::branding::block_html(&ev.id, brand, lang),
+                    )
+                }
             },
             // A JSON client cannot run the browser check: tell it what happened instead of
             // sending an interstitial it cannot show (no token is issued).
@@ -739,7 +754,14 @@ impl Proxy {
                     body_truncated: false,
                     tls: tls.as_deref(),
                 };
-                let mut r = state.bot.challenge_response(&view, now).map(full);
+                let brand = crate::branding::pick(&cfg.branding, &host);
+                let lang =
+                    crate::branding::lang(brand, view.header("accept-language").unwrap_or(""));
+                let texts = crate::branding::challenge_texts(brand, lang);
+                let mut r = state
+                    .bot
+                    .challenge_response_with(&view, now, &texts)
+                    .map(full);
                 if let Ok(v) = HeaderValue::from_str(&ev.id) {
                     r.headers_mut().insert("x-denali-event", v);
                 }
@@ -1557,16 +1579,7 @@ fn busy(event_id: &str, retry_after: Option<u64>, api: bool) -> Response<RespBod
         .unwrap()
 }
 
-fn block_page(event_id: &str, server: &str) -> Response<RespBody> {
-    let html = format!(
-        "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
-<title>403 Forbidden</title><style>body{{font:16px/1.5 system-ui,sans-serif;background:#0f1115;color:#e6e6e6;\
-display:grid;place-items:center;height:100vh;margin:0}}main{{max-width:32rem;padding:2rem}}\
-h1{{font-size:1.4rem;margin:0 0 .5rem}}code{{background:#1c1f26;padding:.15rem .4rem;border-radius:4px}}\
-p{{color:#a0a4ad}}</style></head><body><main><h1>Request blocked</h1>\
-<p>This request was stopped by the web application firewall. If you think this is a mistake, \
-contact the site owner and quote the reference below.</p><p>Reference: <code>{event_id}</code></p></main></body></html>"
-    );
+fn block_page(event_id: &str, server: &str, html: String) -> Response<RespBody> {
     Response::builder()
         .status(StatusCode::FORBIDDEN)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")

@@ -1519,6 +1519,20 @@ impl BotGuard {
 
     /// The interstitial page sent when the action is Challenge.
     pub fn challenge_response(&self, req: &ReqView, now_ms: u64) -> http::Response<Bytes> {
+        self.challenge_response_with(
+            req,
+            now_ms,
+            &crate::branding::challenge_texts(None, crate::branding::Lang::En),
+        )
+    }
+
+    /// The interstitial page in a language and with a name (`[[branding]]`).
+    pub fn challenge_response_with(
+        &self,
+        req: &ReqView,
+        now_ms: u64,
+        texts: &crate::branding::ChallengeTexts,
+    ) -> http::Response<Bytes> {
         let c = self.cfg.load();
         inc(&self.stats.challenges_issued);
         let mut rnd = [0u8; 8];
@@ -1542,7 +1556,7 @@ impl BotGuard {
         let mut r = simple(
             403,
             "text/html; charset=utf-8",
-            challenge::render_page(&token, difficulty, &back),
+            challenge::render_page_with(&token, difficulty, &back, texts),
         );
         let h = r.headers_mut();
         if let Ok(v) = http::HeaderValue::from_str(&self.page.csp) {

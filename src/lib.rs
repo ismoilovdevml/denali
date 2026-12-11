@@ -6,6 +6,7 @@ pub mod apisec;
 pub mod audit;
 pub mod auth;
 pub mod bot;
+pub mod branding;
 pub mod cluster;
 pub mod config;
 pub mod core;

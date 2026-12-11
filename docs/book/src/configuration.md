@@ -630,6 +630,23 @@ Positive security from an OpenAPI 3 (or Swagger 2) document in JSON (convert YAM
 With a schema, the API catalog marks endpoints **documented** or **shadow** (served but not in the
 schema) and lists schema operations never called as **zombie** candidates.
 
+## `[[branding]]`
+
+Branded block and challenge pages, per host. The block page shows the logo, name, accent colour,
+message and support contact (the email link carries the reference number); the challenge page
+keeps its strict content security policy, so it takes the language and the name only. Every value
+is HTML-escaped. A reload applies changes.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `hosts` | `[]` | Hosts (exact or `*.example.com`); empty = every host without its own entry. |
+| `name` | unset | Organisation name ("Protected by …"). |
+| `logo_url` | unset | Logo on the block page: an https URL or a path on the site (`/static/logo.svg`). |
+| `accent` | unset | `#rrggbb`. |
+| `support_email`, `support_url` | unset | Contact shown on the block page. |
+| `message` | unset | Extra sentence on the block page. |
+| `language` | `"auto"` | `"en"`, `"uz"`, `"ru"`, or `"auto"`: the visitor's first supported `Accept-Language` (English otherwise). |
+
 ## `[alert]`
 
 Alerts on this node's traffic and machinery, sent to Telegram, Slack or a webhook. Every node

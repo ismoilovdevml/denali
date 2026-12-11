@@ -28,6 +28,9 @@ pub struct Config {
     pub intel: crate::intel::IntelConfig,
     /// API protection: GraphQL limits, OpenAPI schemas, discovery (`[api]`).
     pub api: crate::apisec::ApiConfig,
+    /// Branded block and challenge pages per host (`[[branding]]`).
+    #[serde(rename = "branding")]
+    pub branding: Vec<crate::branding::BrandingConfig>,
     #[serde(rename = "route")]
     pub routes: Vec<RouteConfig>,
     #[serde(rename = "rule")]
@@ -77,6 +80,7 @@ impl Config {
         }
         self.alert.validate()?;
         self.intel.validate()?;
+        crate::branding::BrandingConfig::validate(&self.branding)?;
         for l in &self.bot.path_limits {
             crate::bot::LimitKey::parse(&l.key)
                 .map_err(|e| anyhow::anyhow!("bot.path_limits {:?}: {e}", l.path))?;
