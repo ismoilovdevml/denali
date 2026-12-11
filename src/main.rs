@@ -288,6 +288,8 @@ async fn run(path: PathBuf, cfg: Config) -> anyhow::Result<()> {
     // The cluster listener and replication drain in the same grace period.
     let _ = tokio::join!(listeners_drained, denali::cluster::shutdown(deadline));
     px.drain_upgrades(deadline).await;
+    // Console sessions (with their last activity) for the next start.
+    state.auth.sessions.save(denali::core::now_ms());
     state.audit.flush().await;
     tracing::info!("stopped");
     Ok(())

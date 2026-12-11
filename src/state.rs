@@ -119,6 +119,25 @@ impl AppState {
             .load(crate::auth::local::UserStore::path_next_to(
                 overrides_path.as_deref(),
             ))?;
+        // Console sessions survive a restart; a local user removed, disabled or given another
+        // role while Denali was down loses them.
+        let now0 = now_ms();
+        let restored = auth.sessions.open(
+            overrides_path
+                .as_deref()
+                .map(|p| p.with_file_name(crate::auth::session::FILE_NAME)),
+            now0,
+        );
+        let dropped = auth.sessions.retain(|s| {
+            s.identity.kind != crate::auth::ProviderKind::Local
+                || auth
+                    .users
+                    .get(&s.identity.username)
+                    .is_some_and(|u| !u.disabled && u.role == s.role)
+        });
+        if restored > 0 {
+            tracing::info!(restored, dropped, "console sessions restored");
+        }
         let geo = geo::Geo::open(&cfg.geoip)?;
         let mode = cfg.waf.mode;
         let bans = Bans::open(&cfg.bot, state_dir.as_deref());

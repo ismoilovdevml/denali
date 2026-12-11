@@ -471,6 +471,7 @@ How it behaves:
 | `public_url` | unset | Base URL of the admin console as browsers reach it, e.g. `https://waf-admin.example.com`. Needed for OIDC (the redirect URI is `{public_url}/auth/oidc/{id}/callback`). |
 | `session_ttl_secs` | `28800` | Absolute session lifetime. |
 | `session_idle_secs` | `3600` | Sign out after this long without a request. |
+| *(sessions file)* | | With a state directory, sessions are saved to `denali-sessions.json` (mode 0600, cookie hashes only) on sign-in and sign-out, at most once a minute for activity, and at shutdown, so a restart or upgrade does not sign anyone out. Break-glass sessions are not saved. A local user removed, disabled or given another role while Denali was down loses their sessions. Delete the file to sign everyone out at the next start. |
 | `max_sessions` | `1000` | Upper bound on live sessions (all users). |
 | `max_sessions_per_user` | `10` | Per user; the oldest session of that user is dropped when exceeded. |
 | `break_glass` | `true` | Keep the `admin.token` login as a break-glass `admin` account. |

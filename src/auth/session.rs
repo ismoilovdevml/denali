@@ -3,6 +3,11 @@
 //! The cookie carries a 256-bit random session id. The store keys sessions by SHA-256 of that
 //! id, so neither a listing nor a memory dump of the map yields a usable cookie. Listings and
 //! revocation use a short public id derived from the same hash.
+//!
+//! **Restarts.** With a state directory the store is saved to `denali-sessions.json` (mode 0600)
+//! when a session is created or removed, at most once a minute for activity, and at shutdown, and
+//! loaded at start: an upgrade or restart no longer signs everyone out. The file holds the hashes,
+//! never a cookie value. Break-glass sessions are not saved: a restart ends them.
 
 use super::roles::Role;
 use crate::audit::chain::ct_eq;
@@ -35,7 +40,7 @@ impl ProviderKind {
 }
 
 /// Who signed in.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     /// Stable, provider-qualified id: `oidc:<provider>:<sub>`, `ldap:<provider>:<dn>`, `break-glass`.
     /// "Sign out everywhere" works on this.
@@ -50,7 +55,7 @@ pub struct Identity {
     /// Groups as the provider returned them (names, paths or DNs).
     pub groups: Vec<String>,
     /// Hosts this user may see and change (from `role_map.hosts`); `None` = every host.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosts: Option<Vec<String>>,
 }
 
@@ -93,6 +98,31 @@ pub struct SessionStore {
     idle_ms: u64,
     max: usize,
     max_per_user: usize,
+    /// `denali-sessions.json`; None = memory only.
+    path: Mutex<Option<std::path::PathBuf>>,
+    /// Last save (ms); activity is saved at most once a minute.
+    saved_ms: std::sync::atomic::AtomicU64,
+}
+
+/// File name of the saved sessions, next to the console state.
+pub const FILE_NAME: &str = "denali-sessions.json";
+/// Activity (last_seen) is written at most this often.
+const SAVE_EVERY_MS: u64 = 60_000;
+
+/// One saved session: the store key (SHA-256 of the cookie, hex) and everything but the cookie.
+#[derive(Serialize, Deserialize)]
+struct Saved {
+    key: String,
+    id: String,
+    identity: Identity,
+    role: Role,
+    csrf: String,
+    created_ms: u64,
+    expires_ms: u64,
+    last_seen_ms: u64,
+    ip: IpAddr,
+    #[serde(default)]
+    user_agent: Option<String>,
 }
 
 /// Returned by [`SessionStore::create`]: the cookie value is only ever in this struct.
@@ -109,7 +139,98 @@ impl SessionStore {
             idle_ms: idle_secs * 1000,
             max,
             max_per_user,
+            path: Mutex::new(None),
+            saved_ms: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Load saved sessions (expired ones and unreadable entries are skipped) and save to `path`
+    /// from now on. None = memory only.
+    pub fn open(&self, path: Option<std::path::PathBuf>, now: u64) -> usize {
+        let mut n = 0;
+        if let Some(p) = &path
+            && let Ok(text) = std::fs::read_to_string(p)
+        {
+            let list: Vec<Saved> = serde_json::from_str(&text).unwrap_or_else(|e| {
+                tracing::warn!(file = %p.display(), error = %e, "saved console sessions unreadable, ignored");
+                Vec::new()
+            });
+            let mut m = self.inner.lock();
+            for s in list {
+                let Ok(raw) = hex::decode(&s.key) else {
+                    continue;
+                };
+                let Ok(key) = <Key>::try_from(raw.as_slice()) else {
+                    continue;
+                };
+                let session = Session {
+                    id: public_id(&key),
+                    identity: s.identity,
+                    role: s.role,
+                    csrf: s.csrf,
+                    created_ms: s.created_ms,
+                    expires_ms: s.expires_ms.min(s.created_ms + self.ttl_ms),
+                    last_seen_ms: s.last_seen_ms,
+                    ip: s.ip,
+                    user_agent: s.user_agent,
+                };
+                if self.live(&session, now)
+                    && session.identity.kind != ProviderKind::BreakGlass
+                    && m.len() < self.max
+                {
+                    m.insert(key, session);
+                    n += 1;
+                }
+            }
+        }
+        *self.path.lock() = path;
+        n
+    }
+
+    /// Write the sessions now (no-op without a path). Errors are logged, never fatal.
+    pub fn save(&self, now: u64) {
+        let Some(p) = self.path.lock().clone() else {
+            return;
+        };
+        self.saved_ms
+            .store(now, std::sync::atomic::Ordering::Relaxed);
+        let list: Vec<Saved> = self
+            .inner
+            .lock()
+            .iter()
+            .filter(|(_, s)| s.identity.kind != ProviderKind::BreakGlass && self.live(s, now))
+            .map(|(k, s)| Saved {
+                key: hex::encode(k),
+                id: s.id.clone(),
+                identity: s.identity.clone(),
+                role: s.role,
+                csrf: s.csrf.clone(),
+                created_ms: s.created_ms,
+                expires_ms: s.expires_ms,
+                last_seen_ms: s.last_seen_ms,
+                ip: s.ip,
+                user_agent: s.user_agent.clone(),
+            })
+            .collect();
+        if let Err(e) = write_private(&p, &list) {
+            tracing::warn!(file = %p.display(), error = %e, "could not save console sessions");
+        }
+    }
+
+    /// Save when activity has not been written for a minute.
+    fn save_soon(&self, now: u64) {
+        let last = self.saved_ms.load(std::sync::atomic::Ordering::Relaxed);
+        if now >= last + SAVE_EVERY_MS && self.path.lock().is_some() {
+            self.save(now);
+        }
+    }
+
+    /// Keep only the sessions `keep` accepts (e.g. local users still enabled after a restart).
+    pub fn retain(&self, keep: impl Fn(&Session) -> bool) -> usize {
+        let mut m = self.inner.lock();
+        let before = m.len();
+        m.retain(|_, s| keep(s));
+        before - m.len()
     }
 
     pub fn ttl_secs(&self) -> u64 {
@@ -160,6 +281,8 @@ impl SessionStore {
             user_agent,
         };
         m.insert(key, session.clone());
+        drop(m);
+        self.save(now);
         Some(NewSession { sid, session })
     }
 
@@ -173,7 +296,10 @@ impl SessionStore {
             return None;
         }
         s.last_seen_ms = now;
-        Some(s.clone())
+        let out = s.clone();
+        drop(m);
+        self.save_soon(now);
+        Some(out)
     }
 
     /// Whether the session still exists (no idle-timer update; for long-lived streams).
@@ -185,38 +311,48 @@ impl SessionStore {
 
     /// Remove by cookie value.
     pub fn remove(&self, sid: &str) -> Option<Session> {
-        self.inner.lock().remove(&hash_sid(sid))
+        let r = self.inner.lock().remove(&hash_sid(sid));
+        self.saved_if(r.is_some());
+        r
     }
 
     /// Remove by public id (admin "revoke").
     pub fn revoke(&self, public: &str) -> Option<Session> {
-        let mut m = self.inner.lock();
-        let k = *m.iter().find(|(_, s)| s.id == public)?.0;
-        m.remove(&k)
+        let r = {
+            let mut m = self.inner.lock();
+            let k = *m.iter().find(|(_, s)| s.id == public)?.0;
+            m.remove(&k)
+        };
+        self.saved_if(r.is_some());
+        r
+    }
+
+    /// Save when something was removed.
+    fn saved_if(&self, changed: bool) {
+        if changed {
+            self.save(crate::core::now_ms());
+        }
     }
 
     /// Remove every session of one subject. Returns how many.
     pub fn remove_subject(&self, subject: &str) -> usize {
-        let mut m = self.inner.lock();
-        let before = m.len();
-        m.retain(|_, s| s.identity.subject != subject);
-        before - m.len()
+        let n = self.retain(|s| s.identity.subject != subject);
+        self.saved_if(n > 0);
+        n
     }
 
     /// Remove every session of one subject but `keep_id` (the caller's). Returns how many.
     pub fn remove_subject_except(&self, subject: &str, keep_id: &str) -> usize {
-        let mut m = self.inner.lock();
-        let before = m.len();
-        m.retain(|_, s| s.identity.subject != subject || s.id == keep_id);
-        before - m.len()
+        let n = self.retain(|s| s.identity.subject != subject || s.id == keep_id);
+        self.saved_if(n > 0);
+        n
     }
 
     /// Remove every session of one provider (e.g. after it is disabled). Returns how many.
     pub fn remove_provider(&self, provider: &str) -> usize {
-        let mut m = self.inner.lock();
-        let before = m.len();
-        m.retain(|_, s| s.identity.provider != provider);
-        before - m.len()
+        let n = self.retain(|s| s.identity.provider != provider);
+        self.saved_if(n > 0);
+        n
     }
 
     /// Live sessions, newest first.
@@ -235,6 +371,27 @@ impl SessionStore {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Write `v` as JSON to `p` through a 0600 temporary file and a rename.
+fn write_private<T: Serialize>(p: &std::path::Path, v: &T) -> anyhow::Result<()> {
+    use std::io::Write;
+    let body = serde_json::to_vec(v)?;
+    let tmp = p.with_extension("json.tmp");
+    {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&tmp)?;
+        f.write_all(&body)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, p)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -304,6 +461,46 @@ mod tests {
         assert!(st.revoke(&b.session.id).is_some());
         assert!(st.get(&b.sid, 2).is_none());
         assert!(st.is_empty());
+    }
+
+    #[test]
+    fn sessions_survive_a_restart() {
+        let dir = std::env::temp_dir().join(format!("denali-sess-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(FILE_NAME);
+        let st = SessionStore::new(1000, 100, 10, 10);
+        st.open(Some(path.clone()), 0);
+        let a = st.create(ident("a"), Role::Admin, IP, None, 1_000).unwrap();
+        let mut bg = ident("bg");
+        bg.kind = ProviderKind::BreakGlass;
+        let g = st.create(bg, Role::Admin, IP, None, 1_000).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains(&a.sid), "the file never holds a cookie");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // A new process: the same cookie works, with the same CSRF token; break-glass does not.
+        let st2 = SessionStore::new(1000, 100, 10, 10);
+        assert_eq!(st2.open(Some(path.clone()), 2_000), 1);
+        let s = st2.get(&a.sid, 2_000).expect("restored");
+        assert_eq!(s.csrf, a.session.csrf);
+        assert_eq!(s.id, a.session.id);
+        assert!(st2.get(&g.sid, 2_000).is_none());
+        // Removal is saved: a third process does not see it.
+        st2.remove(&a.sid);
+        let st3 = SessionStore::new(1000, 100, 10, 10);
+        assert_eq!(st3.open(Some(path.clone()), 3_000), 0);
+        // Expired sessions are not restored.
+        let b = st3
+            .create(ident("b"), Role::Viewer, IP, None, 3_000)
+            .unwrap();
+        let st4 = SessionStore::new(1000, 100, 10, 10);
+        assert_eq!(st4.open(Some(path), 3_000 + 1_000_000), 0);
+        assert!(st4.get(&b.sid, 3_000 + 1_000_000).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
