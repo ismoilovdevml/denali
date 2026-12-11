@@ -367,8 +367,13 @@ pub struct BotConfig {
     pub path_limit_exempt_networks: Vec<String>,
     /// Count GET/HEAD requests for static files (scripts, styles, images, fonts, maps) against the
     /// per-client rate limit. Off by default: a single-page app loads dozens of hashed chunks at
-    /// once, which is a page view, not abuse.
+    /// once, which is a page view, not abuse. They then go to their own bucket instead, of
+    /// `asset_rate_multiplier` times the per-client limit.
     pub rate_limit_assets: bool,
+    /// Size of the static-file bucket as a multiple of `rate_rps` / `rate_burst` (default 5). A
+    /// flood of `GET /x-1.js, /x-2.js, ...` from one address is still limited. 0 = no limit for
+    /// static files.
+    pub asset_rate_multiplier: f64,
     /// Ban after this many consecutive rate-limited requests (0 = never).
     pub rate_ban_after: u32,
     pub rate_ban_secs: u64,
@@ -502,6 +507,7 @@ impl Default for BotConfig {
             path_limits: default_path_limits(),
             path_limit_exempt_networks: Vec::new(),
             rate_limit_assets: false,
+            asset_rate_multiplier: 5.0,
             rate_ban_after: 300,
             rate_ban_secs: 300,
             ai_default_action: Action::Log,
@@ -775,10 +781,11 @@ impl Compiled {
     }
 }
 
-/// Static assets: a burst of 404s on these is a stale deploy, not a scanner.
+/// Static assets: a burst of 404s on these is a stale deploy, not a scanner. Not `.json`: that is
+/// as often a dynamic API answer (`/api/export.json`) as a static file.
 const ASSET_EXTENSIONS: &[&str] = &[
     ".js", ".mjs", ".css", ".map", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg",
-    ".ico", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".webm", ".mp3", ".json",
+    ".ico", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".mp4", ".webm", ".mp3",
 ];
 
 fn is_asset(norm: &str) -> bool {
@@ -980,12 +987,14 @@ impl BotGuard {
         let key = client_key(req.client_ip, cfg.ipv6_prefix);
         let path_exempt = c.path_exempt.iter().any(|n| n.contains(&req.client_ip));
         let dist = self.dist.load_full();
-        // Static files a page loads by the dozen (hashed SPA chunks, images, fonts) are not counted
-        // against the client's rate limit, and service clients matched by network skip it.
+        // Static files a page loads by the dozen (hashed SPA chunks, images, fonts) are counted in
+        // their own, larger bucket instead of the client's rate limit; service clients matched by
+        // network skip the limits.
         let static_get = !cfg.rate_limit_assets
             && matches!(*req.method, http::Method::GET | http::Method::HEAD)
             && is_asset(&norm);
-        let skip_limits = static_get || v.service.as_ref().is_some_and(|m| m.skip_rate_limits);
+        let service_skip = v.service.as_ref().is_some_and(|m| m.skip_rate_limits);
+        let skip_limits = static_get || service_skip;
         let skip_scanner = v.service.as_ref().is_some_and(|m| m.skip_scanner);
         let gate = self.ips.access(key, now_ms, &c.table, |s, overflow| {
             if !overflow && s.scanner_flag {
@@ -993,6 +1002,30 @@ impl BotGuard {
                 if !skip_scanner {
                     return Gate::Scanner;
                 }
+            }
+            if static_get
+                && !service_skip
+                && !overflow
+                && cfg.rate_limit_enabled
+                && cfg.asset_rate_multiplier > 0.0
+            {
+                let m = cfg.asset_rate_multiplier;
+                let (rps, burst) = (cfg.rate_rps * m, cfg.rate_burst * m);
+                if !s.assets.take(now_ms, rps, burst) {
+                    s.denied = s.denied.saturating_add(1);
+                    let ban = cfg.rate_ban_after > 0 && s.denied >= cfg.rate_ban_after;
+                    if ban {
+                        s.denied = 0;
+                    }
+                    return Gate::Limited {
+                        label: format!("static files: {rps} rps, burst {burst}"),
+                        retry: s.assets.retry_after_secs(rps),
+                        ban,
+                        overflow: false,
+                        path: None,
+                    };
+                }
+                return Gate::Pass;
             }
             if (!cfg.rate_limit_enabled || skip_limits) && !overflow {
                 return Gate::Pass;

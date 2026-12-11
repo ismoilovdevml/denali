@@ -684,6 +684,15 @@ pub async fn password_login(
 }
 
 /// A local user's sign-in (the hash check runs on a blocking thread).
+/// Concurrent password hashes: a quarter of the cores, 1 to 4.
+fn hash_permits() -> &'static tokio::sync::Semaphore {
+    static P: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    P.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        tokio::sync::Semaphore::new((cores / 4).clamp(1, 4))
+    })
+}
+
 async fn local_login(
     svc: &AuthService,
     username: &str,
@@ -697,6 +706,19 @@ async fn local_login(
     }
     let (user, pw) = (name.clone(), password.to_string());
     let hash_of = svc.users.get(&name).map(|u| u.hash);
+    // A password check costs ~0.2 s of CPU (PBKDF2, 600,000 rounds): only a few run at once, so a
+    // flood of sign-ins cannot take every core from the proxy. The rest wait briefly, then fail.
+    let _permit =
+        match tokio::time::timeout(std::time::Duration::from_secs(3), hash_permits().acquire())
+            .await
+        {
+            Ok(Ok(p)) => p,
+            _ => {
+                return Err(AuthError::ProviderUnavailable(
+                    "too many sign-ins at once, try again".into(),
+                ));
+            }
+        };
     // Verify against a copy of the hash: the store lock is not held while hashing.
     let ok = tokio::task::spawn_blocking(move || {
         local::verify_password(&pw, hash_of.as_deref().unwrap_or(local::dummy_hash()))

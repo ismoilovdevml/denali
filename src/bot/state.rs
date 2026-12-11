@@ -59,6 +59,8 @@ impl Bucket {
 pub struct IpState {
     pub last_seen: u64,
     pub global: Bucket,
+    /// Static files (scripts, styles, images, fonts): their own, more generous bucket.
+    pub assets: Bucket,
     /// Per path-limit buckets, indexed like `Compiled::path_limits`; reset when the config generation changes.
     pub path: Vec<Bucket>,
     pub path_gen: u64,

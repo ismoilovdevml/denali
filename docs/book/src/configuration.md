@@ -247,7 +247,8 @@ Detection exceptions**, and can be copied as TOML into this file.
 | `rate_rps` | `50.0` | sustained requests per second per client |
 | `rate_burst` | `200.0` | bucket size |
 | `path_limits` | see `[[bot.path_limits]]` | stricter limits per path, `[[bot.path_limits]]` |
-| `rate_limit_assets` | `false` | Count GET/HEAD requests for static files (scripts, styles, images, fonts, source maps) against the per-client rate limit. Off: a single-page app loads dozens of hashed chunks for one page view. |
+| `rate_limit_assets` | `false` | Count GET/HEAD requests for static files (scripts, styles, images, fonts, source maps; not `.json`) against the per-client rate limit. Off: a single-page app loads dozens of hashed chunks for one page view, so they go to their own bucket instead (see `asset_rate_multiplier`). |
+| `asset_rate_multiplier` | `5.0` | Size of the static-file bucket as a multiple of `rate_rps` / `rate_burst`: one address flooding `/x-1.js`, `/x-2.js`, ... is still limited (and banned after `rate_ban_after` denials). `0` = no limit for static files. |
 | `path_limit_exempt_networks` | `[]` | CIDRs exempt from `path_limits` (the per-client `rate_rps` limit still applies): service networks whose backends call login or token endpoints many times a second from one address. |
 | `rate_ban_after` | `300` | Ban after this many consecutive rate-limited requests (0 = never). |
 | `rate_ban_secs` | `300` | length of that ban |
@@ -369,7 +370,7 @@ well if a ban must never hit them.
 | `queue_size` | `65536` | Writer queue capacity; records beyond it are dropped and counted. |
 | `anchor_interval_secs` | `60` | Seconds between chain-head log lines (anchor these externally). 0 = off. |
 | `top_capacity` | `2048` | Max distinct keys tracked per top-N table (IPs, paths, rules, user agents, JA4). |
-| `host_capacity` | `128` | Hosts (Host headers) with their own statistics for the console's host filter and "Top hosts". Further hosts are counted together as `(other)`; exact `[[route]]` hosts are always tracked. About 150 KB each. 0 = off. |
+| `host_capacity` | `1024` | Hosts (Host headers) with their own statistics for the console's host filter and "Top hosts". When the table is full, a new host takes the place of the quietest host idle for 15 minutes (at most one swap a second); otherwise it is counted in `(other)`. Exact `[[route]]` hosts are always tracked. About 80 KB per host seen (one host's day is kept in 5-minute buckets). A reload applies a new value. 0 = off (needs a restart to turn on). |
 | `redact` | `true` | Replace credentials in queries and finding evidence before events are kept anywhere (ring, live feed, disk, sinks, exports). See [`redact`]. |
 | `redact_params` | `[]` | Extra parameter / header / cookie names to redact, on top of [`redact::DEFAULT_PARAMS`]. |
 | `stats_path` | unset | Statistics snapshot file. Default: `denali-stats.json` next to the audit log; none without one. |

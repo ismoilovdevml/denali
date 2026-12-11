@@ -145,7 +145,7 @@ fn static_files_do_not_count_against_the_rate_limit() {
     // A single-page app loads dozens of hashed chunks for one page view.
     let g = guard(|c| {
         c.rate_rps = 1.0;
-        c.rate_burst = 3.0;
+        c.rate_burst = 10.0;
     });
     let mut limited = 0;
     for i in 0..40 {
@@ -177,7 +177,7 @@ fn static_files_do_not_count_against_the_rate_limit() {
             ("accept", "application/json"),
         ],
     );
-    let codes: Vec<Option<u16>> = (0..5).map(|_| g.check(&r.view(), T0).status).collect();
+    let codes: Vec<Option<u16>> = (0..15).map(|_| g.check(&r.view(), T0).status).collect();
     assert!(codes.contains(&Some(429)), "{codes:?}");
     // rate_limit_assets = true counts them again.
     let g = guard(|c| {
@@ -199,6 +199,50 @@ fn static_files_do_not_count_against_the_rate_limit() {
         })
         .count();
     assert!(n > 0);
+}
+
+#[test]
+fn a_flood_of_static_file_requests_is_still_limited() {
+    // Assets get their own bucket (5x the per-client limit), not a free pass: one address asking
+    // for /x-1.js, /x-2.js, ... thousands of times is limited, and .json is not an asset.
+    let g = guard(|c| {
+        c.rate_rps = 1.0;
+        c.rate_burst = 10.0;
+    });
+    let ua = (
+        "user-agent",
+        "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36",
+    );
+    let limited = (0..200)
+        .filter(|i| {
+            let r = Req::get("198.51.100.30", &format!("/x-{i}.js"), &[ua]);
+            g.check(&r.view(), T0).status == Some(429)
+        })
+        .count();
+    assert_eq!(limited, 150, "burst 50 = 5 x 10");
+    let codes: Vec<Option<u16>> = (0..15)
+        .map(|i| {
+            let r = Req::get("198.51.100.31", &format!("/api/export-{i}.json"), &[ua]);
+            g.check(&r.view(), T0).status
+        })
+        .collect();
+    assert!(
+        codes.contains(&Some(429)),
+        ".json counts as a normal request: {codes:?}"
+    );
+    // asset_rate_multiplier = 0: no limit for static files (the old behaviour).
+    let g = guard(|c| {
+        c.rate_rps = 1.0;
+        c.rate_burst = 10.0;
+        c.asset_rate_multiplier = 0.0;
+    });
+    let limited = (0..200)
+        .filter(|i| {
+            let r = Req::get("198.51.100.32", &format!("/x-{i}.js"), &[ua]);
+            g.check(&r.view(), T0).status == Some(429)
+        })
+        .count();
+    assert_eq!(limited, 0);
 }
 
 #[test]
