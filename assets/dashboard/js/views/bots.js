@@ -8,6 +8,14 @@ const POLICIES = [
   ['block', 'Block', 'Refuse every AI crawler and agent that is not explicitly allowed below.'],
 ];
 
+/** Events behind each traffic class and detection layer (rule ids the bot module writes). */
+const CLASS_FILTER = { ai: { rule: 'bot-ai-crawler' }, automation: { category: 'bot' }, scanner: { category: 'scanner,trap' } };
+const LAYER_FILTER = {
+  heuristics_enabled: { rule: 'bot-suspicion' }, ja4: { rule: 'bot-suspicion', q: 'ja4' }, challenge_enabled: { action: 'challenge' },
+  trap_enabled: { rule: 'bot-trap-path' }, scanner_enabled: { rule: 'bot-scanner-behaviour' }, block_scanner_agents: { rule: 'bot-scanner-agent' },
+  rate_limit_enabled: { rule: 'bot-rate-limit' }, prompt: { category: 'prompt_injection' },
+};
+
 export function render(root, ctx) {
   ctx.setHeader('AI Bot Shield', 'Who is visiting, what the bot defences caught, and what each AI agent may do.');
   let data = null;
@@ -69,10 +77,12 @@ export function render(root, ctx) {
       tot ? h('div', { class: 'stack', role: 'img', 'aria-label': cls.map((x) => `${x[1]} ${fmtPct(x[2] / tot, 1)}`).join(', ') },
         cls.filter((x) => x[2] > 0).map((x) => h('div', { class: x[3] + (x[0] === 'ai' ? ' light' : ''), style: { flex: String(x[2]) }, title: `${x[1]}: ${fmtInt(x[2])}` }, x[2] / tot > 0.07 ? fmtPct(x[2] / tot, 0) : '')))
         : h('p', { class: 'empty', text: 'No requests yet.' }),
-      h('div', { class: 'grid g-kpi' }, cls.map((x) => h('div', { class: 'col gap4' },
-        h('span', { class: 'row small', style: { 'font-weight': '700' } }, h('i', { class: 'sw ' + x[3] }), x[1]),
-        h('span', { class: 'mono', style: { 'font-size': '20px', 'font-weight': '700' }, text: fmtNum(x[2]) }),
-        h('span', { class: 'small muted', text: x[4] })))),
+      h('div', { class: 'grid g-kpi' }, cls.map((x) => {
+        const inner = [h('span', { class: 'row small', style: { 'font-weight': '700' } }, h('i', { class: 'sw ' + x[3] }), x[1]),
+          h('span', { class: 'mono', style: { 'font-size': '20px', 'font-weight': '700' }, text: fmtNum(x[2]) }),
+          h('span', { class: 'small muted', text: x[4] })];
+        return CLASS_FILTER[x[0]] ? h('button', { class: 'kpi glass', type: 'button', title: `${x[1]}: open the flagged requests (events in memory)`, onclick: () => ctx.explore(CLASS_FILTER[x[0]]) }, inner) : h('div', { class: 'col gap4' }, inner);
+      })),
       serviceNote(b));
 
     const policyGroup = h('div', { class: 'col', role: 'radiogroup', 'aria-label': 'Default AI policy' });
@@ -110,7 +120,8 @@ export function render(root, ctx) {
           : switchEl({ checked: l.on, label: l.name, disabled: !b.enabled, onchange: (on) => put({ layer: { key: l.key, on } }, `${l.name}: ${on ? 'on' : 'off'}`) })),
       driftMark(`bot.${l.key}`, l.name),
       h('p', { class: 'small muted', text: l.desc }),
-      h('div', { class: 'foot' }, h('span', { class: 'muted', text: `Caught since start · ${l.caught_label}` }), h('span', { class: 'mono', style: { 'font-weight': '700' }, text: fmtInt(l.caught) })))));
+      h('div', { class: 'foot' }, h('span', { class: 'muted', text: `Caught since start · ${l.caught_label}` }),
+        LAYER_FILTER[l.key] ? h('button', { class: 'linkbtn mono', type: 'button', title: `What ${l.name} caught (events in memory)`, text: fmtInt(l.caught), onclick: () => ctx.explore(LAYER_FILTER[l.key]) }) : h('span', { class: 'mono', style: { 'font-weight': '700' }, text: fmtInt(l.caught) })))));
 
     // agents
     const agents = [...b.agents].sort((x, y) => y.requests - x.requests || x.name.localeCompare(y.name));
@@ -128,7 +139,7 @@ export function render(root, ctx) {
     const agentTable = agents.length ? h('div', { class: 'table-wrap' }, h('table', null,
       h('thead', null, h('tr', null, h('th', { text: 'Agent' }), h('th', { class: 'right', text: 'Requests since start' }), h('th', { text: 'Policy' }), h('th', null, h('span', { class: 'sr-only', text: 'Reset' })))),
       h('tbody', null, agents.map((a) => h('tr', null,
-        h('td', null, h('div', { class: 'row' }, h('span', { class: 'bot-ico' }, icon('bot', 16)), h('div', { class: 'col gap4' }, h('b', { text: a.name }),
+        h('td', null, h('div', { class: 'row' }, h('span', { class: 'bot-ico' }, icon('bot', 15)), h('div', { class: 'col gap4' }, h('button', { class: 'linkbtn', type: 'button', title: `Requests from ${a.name} that were flagged (policy other than allow)`, text: a.name, onclick: () => ctx.explore({ rule: 'bot-ai-crawler', q: a.name }) }),
           h('span', { class: 'small muted', text: a.explicit ? (a.console ? 'own policy (console)' : 'own policy (denali.toml)') : 'default policy' })))),
         h('td', { class: 'right num', text: fmtInt(a.requests) }),
         h('td', null, radioGroup(Object.entries(POLICY_LABEL).reverse(), a.policy, (v) => put({ agent: { name: a.name, action: v } }, `${a.name}: ${POLICY_LABEL[v]}`),

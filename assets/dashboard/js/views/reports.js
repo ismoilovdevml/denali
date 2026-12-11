@@ -77,7 +77,7 @@ export function render(root, ctx, params) {
     h('div', { class: 'row wrap' }, action, category, span, host, ip, rule, country, q),
     chips,
     h('div', { class: 'row wrap between' }, h('div', { class: 'row wrap' }, fmtSeg, srcSeg), download),
-    previewInfo, table);
+    h('div', { class: 'row wrap between' }, previewInfo, h('button', { class: 'btn sm', type: 'button', text: 'Open in the events explorer →', onclick: () => ctx.explore({ action: f.action, category: f.category, ip: f.ip, country: f.country.toUpperCase(), q: f.q, host: f.host.trim(), path: f.path, rule: f.rule, id: f.id, ...(f.source === 'audit' ? { source: 'audit', range: f.span === 'all' ? '7d' : f.span || '24h' } : {}) }) })), table);
 
   const auditCard = h('section', { class: 'glass card card-in no-print' });
 

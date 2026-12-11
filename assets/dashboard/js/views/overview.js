@@ -8,10 +8,6 @@ const RANGES = { '1h': { label: 'Last hour', key: '10s', points: 360 }, '24h': {
 let range = '24h';
 let rangePicked = false;
 
-function greeting() {
-  const hr = new Date().getHours();
-  return hr < 5 ? 'Good night' : hr < 12 ? 'Good morning' : hr < 18 ? 'Good afternoon' : 'Good evening';
-}
 
 const sum = (a) => a.reduce((x, y) => x + y, 0);
 
@@ -42,7 +38,7 @@ function delta(cur, prev) {
 }
 
 export function render(root, ctx) {
-  ctx.setHeader(`${greeting()}, Admin`, 'Loading…');
+  ctx.setHeader('Overview', 'Loading…');
   const parts = {};
   let bot = null;
   let disposeChart = () => {};
@@ -70,22 +66,33 @@ export function render(root, ctx) {
     h('div', { class: 'tools' }, uam, h('a', { class: 'btn light', href: '#reports' }, icon('download', 16), 'Export snapshot')));
 
   // ---------------------------------------------------------------- KPIs
-  const kpi = (label) => {
+  const kpi = (label, open) => {
     const val = h('div', { class: 'val', text: '—' });
     const chip = h('span');
     const spark = h('div');
     const note = h('span', { class: 'note' });
     const lbl = h('span', { class: 'lbl', text: label });
-    const el = h('div', { class: 'kpi glass card-in' }, h('div', { class: 'row between' }, lbl, chip), val, spark, note);
+    const el = h('button', { class: 'kpi glass', type: 'button', onclick: () => open() }, h('div', { class: 'row between' }, lbl, chip), val, spark, note);
     return { el, lbl, val, chip, spark, note };
   };
-  parts.k = [kpi('Requests inspected'), kpi('Threats blocked'), kpi('Challenged · AI bots'), kpi('Added latency · p95')];
+  const since = () => ({ range: range === '30d' ? 'all' : range });
+  parts.k = [
+    kpi('Requests inspected', () => ctx.explore(since())),
+    kpi('Threats blocked', () => ctx.explore({ ...since(), action: ctx.stats && ctx.stats.mode === 'monitor' ? 'monitored' : 'block' })),
+    kpi('Challenged · AI bots', () => ctx.explore({ ...since(), action: 'challenge' })),
+    kpi('Added latency · p95', () => { const w = ctx.stats && ctx.stats.latency.waf_us; const p95 = w ? (w.recent.count ? w.recent.p95 : w.p95) : 0; ctx.explore({ min_waf_us: String(Math.max(1, Math.floor(p95))) }); }),
+  ];
+  parts.k[0].el.title = 'Open these requests in the events explorer (events kept in memory)';
+  parts.k[1].el.title = 'Open the blocked requests';
+  parts.k[2].el.title = 'Open the challenged requests';
+  parts.k[3].el.title = 'Open the requests at or above the p95 inspection time (the slow tail)';
+  let hiddenSeries = new Set();
 
   // ---------------------------------------------------------------- traffic + posture
   parts.chart = h('div', { class: 'chart-box stretch' });
   parts.chartSub = h('p', { class: 'card-sub' });
   const traffic = h('section', { class: 'glass card card-in wide' },
-    h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Traffic & mitigations' }), parts.chartSub),
+    h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Traffic & mitigations' }), parts.chartSub, h('p', { class: 'chart-hint', text: 'Click a point or drag a range to open its events.' })),
       parts.legend = h('div', { class: 'legend' })),
     parts.chart, parts.axis = h('div', { class: 'axis-x' }));
   parts.posture = h('div', { class: 'col gap12' });
@@ -96,12 +103,18 @@ export function render(root, ctx) {
   parts.mapSub = h('p', { class: 'card-sub' });
   const mapCard = h('section', { class: 'glass card card-in wide' },
     h('div', { class: 'row wrap between' }, h('div', null, h('h2', { class: 'row' }, 'Live attack map', h('span', { class: 'live' }, h('span', { class: 'dot blink' }), 'LIVE')), parts.mapSub),
-      h('a', { href: '#threatmap', text: 'Open full map →' })), parts.map);
+      h('a', { href: '#threatmap', class: 'small', text: 'Open full map →' })), parts.map);
   parts.feed = h('div', { class: 'feed', 'aria-live': 'off' });
   parts.eps = h('span', { class: 'mono small muted' });
-  const feedCard = h('section', { class: 'glass card card-in' },
-    h('div', { class: 'row between' }, h('h2', { text: 'Event stream' }), parts.eps), parts.feed,
-    h('a', { href: '#reports', class: 'small', text: 'All events →' }));
+  let feedKind = '!allow';
+  let paused = false;
+  const pauseBtn = h('button', { class: 'btn xs', type: 'button', 'aria-pressed': 'false', text: 'Pause', title: 'Stop the stream from moving while you read it' });
+  const liveTag = h('span', { class: 'live' }, h('span', { class: 'dot blink' }), 'LIVE');
+  pauseBtn.addEventListener('click', () => { paused = !paused; pauseBtn.textContent = paused ? 'Resume' : 'Pause'; pauseBtn.setAttribute('aria-pressed', String(paused)); liveTag.classList.toggle('paused', paused); if (!paused) drawFeed(false); });
+  const feedSeg = radioGroup([['!allow', 'All'], ['block', 'Blocked'], ['challenge', 'Challenged'], ['monitored', 'Would block']], feedKind, (v) => { feedKind = v; if (paused) pauseBtn.click(); openFeed(); }, { cls: 'seg', label: 'Event stream filter' });
+  const feedCard = h('section', { class: 'glass card' },
+    h('div', { class: 'row between' }, h('h2', { class: 'row' }, 'Event stream', liveTag), h('div', { class: 'row' }, parts.eps, pauseBtn)), feedSeg, parts.feed,
+    h('button', { class: 'linkbtn', type: 'button', text: 'Open in the events explorer →', onclick: () => ctx.explore({ action: feedKind }) }));
 
   // ---------------------------------------------------------------- bottom row
   parts.types = h('div', { class: 'col gap12' });
@@ -118,14 +131,14 @@ export function render(root, ctx) {
   mount(root, toolbar,
     h('section', { class: 'grid g-kpi', 'aria-label': 'Key metrics' }, parts.k.map((k) => k.el)),
     h('div', { class: 'grid g-2-1' }, traffic, posture),
-    h('div', { class: 'grid g-2-1' }, mapCard, feedCard),
+    h('div', { class: 'grid g-2-1 top' }, mapCard, feedCard),
     h('div', { class: 'grid g-3' },
       h('section', { class: 'glass card card-in' }, h('h2', { text: 'Top attack types' }), parts.types, parts.hints = h('p', { class: 'small muted' })),
       h('section', { class: 'glass card card-in' }, h('div', { class: 'row between' }, h('h2', { text: 'AI agents right now' }), h('a', { href: '#bots', class: 'small', text: 'Bot Shield →' })), parts.bots),
       h('section', { class: 'glass card card-in' }, h('div', { class: 'row wrap between' }, h('h2', { text: 'Top sources' }), geoTabs), parts.geo)),
     hostsCard.el,
     h('section', { class: 'glass card card-in' },
-      h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Top offenders' }), h('p', { class: 'card-sub', text: 'Blocked, challenged or logged requests since start. One click bans an IP for an hour.' })), topTabs),
+      h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Top offenders' }), h('p', { class: 'card-sub', text: 'Blocked, challenged or logged requests since start. Click a value for its dossier.' })), topTabs),
       parts.top));
 
   // ---------------------------------------------------------------- render functions
@@ -139,7 +152,7 @@ export function render(root, ctx) {
     range = applyCoverage(rangeSeg, st, range);
     const t = rangeTotals(st);
     const R = { ...RANGES[range], label: rangeText(st, range) };
-    ctx.setHeader(`${greeting()}, Admin`,
+    ctx.setHeader('Overview',
       [st.host ? `Host ${st.host}` : null, st.mode === 'monitor' ? 'Monitor mode: nothing is blocked' : 'Blocking mode', sys.under_attack ? 'under-attack mode on' : null,
         `${fmtInt(sys.custom_rules || 0)} custom rule${sys.custom_rules === 1 ? '' : 's'}`, sys.geoip ? 'GeoIP on' : 'GeoIP off',
         `up ${fmtDur(st.uptime_secs)}`, st.audit && st.audit.stats_persistence && st.audit.stats_persistence.loaded_ms ? 'statistics restored after restart' : null].filter(Boolean).join(' · '));
@@ -183,8 +196,9 @@ export function render(root, ctx) {
     const showMon = monitor || t.mon > 0;
     const mon = showMon ? dsF(zs.monitored || reqs.map(() => 0)) : null;
     const allowed = reqs.map((v, i) => Math.max(0, v - blk[i] - chl[i] - (mon ? mon[i] : 0)));
-    const sw = (cls, label) => h('span', null, h('i', { class: 'sw ' + cls }), label);
-    mount(parts.legend, sw('c-pri', 'Allowed'), sw('c-acc', 'Blocked'), sw('c-acc2', 'Challenged'), showMon ? sw('c-block', 'Would block (monitor)') : null);
+    const sw = (cls, label) => h('button', { type: 'button', 'aria-pressed': String(!hiddenSeries.has(label)), title: `Show or hide ${label.toLowerCase()}`,
+      onclick: () => { if (hiddenSeries.has(label)) hiddenSeries.delete(label); else hiddenSeries.add(label); update(ctx.stats); } }, h('i', { class: 'sw ' + cls }), label);
+    mount(parts.legend, sw('c-pri', 'Allowed'), sw('c-acc', 'Blocked'), sw('c-acc2', 'Challenged'), showMon ? sw('c-block', 'Would block') : null);
     const step = zs.step_ms * factor;
     parts.chartSub.textContent = `${R.label} · requests per ${step >= 86400e3 ? 'day' : step >= 3600e3 ? 'hour' : step >= 60e3 ? step / 60e3 + ' min' : step / 1e3 + ' s'}`;
     disposeChart();
@@ -194,8 +208,9 @@ export function render(root, ctx) {
         { label: 'Blocked', values: blk, color: 'var(--acc)', area: true },
         { label: 'Challenged', values: chl, color: 'var(--acc2)', dashed: true },
         mon ? { label: 'Would block', values: mon, color: 'var(--c-block)', dashed: true } : null,
-      ].filter(Boolean),
+      ].filter(Boolean).filter((x, _, all) => !hiddenSeries.has(x.label) || all.every((y) => hiddenSeries.has(y.label))),
       startMs: zs.start_ms, stepMs: step, height: 'fill',
+      onRange: (from, to) => ctx.explore({ from: String(from), to: String(to) }),
     });
     const labels = [];
     const spanMs = zs.requests.length * zs.step_ms;
@@ -221,7 +236,8 @@ export function render(root, ctx) {
     const sys = st.system || {};
     const p = sys.posture || { score: 0, items: [] };
     const items = [...p.items].sort((a, b) => Number(a.ok) - Number(b.ok));
-    const check = (it) => h('div', { class: 'check', title: it.hint || it.note || '' },
+    const POSTURE_LINK = { ai: '#bots', bot: '#bots', rules: '#rules', detect: '#rules', rate: '#rules' };
+    const check = (it) => h('a', { class: 'check', href: POSTURE_LINK[it.key] || '#settings', title: (it.hint || it.note || '') + ' · open the setting' },
       s('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', 'stroke-width': 2.4, 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', class: it.ok ? 'ok' : 'no' },
         s('path', { d: it.ok ? 'M5 12l5 5 9-10' : 'M6 6l12 12M18 6L6 18' })),
       h('span', null, h('span', { class: 'sr-only', text: it.ok ? 'On: ' : 'Off: ' }), it.label,
@@ -242,7 +258,10 @@ export function render(root, ctx) {
   function renderTypes(st) {
     const cats = Object.entries(st.categories || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]).slice(0, 6);
     const max = Math.max(1, ...cats.map(([, v]) => v));
-    mount(parts.types, cats.length ? cats.map(([k, v]) => barRow(catLabel(k), v, max, { cls: 'fill hot' }))
+    mount(parts.types, cats.length ? cats.map(([k, v]) => {
+      const row = barRow(catLabel(k), v, max, { cls: 'fill hot' });
+      return h('button', { class: 'barrow', type: 'button', title: `${catLabel(k)}: open its events`, onclick: () => ctx.explore({ category: k }) }, [...row.childNodes]);
+    })
       : h('p', { class: 'empty', text: 'No attacks detected since start.' }));
     const hints = (st.totals && st.totals.hints) || 0;
     parts.hints.textContent = hints ? `Not counted: ${fmtNum(hints)} low-signal bot hints (a missing or library user agent that did not decide the outcome).` : '';
@@ -258,8 +277,8 @@ export function render(root, ctx) {
     };
     mount(parts.bots, ai.map(([name, n]) => {
       const pol = policyOf(name);
-      return h('div', { class: 'list-row row-h' },
-        h('span', { class: 'bot-ico' }, icon('bot', 17)),
+      return h('button', { class: 'list-row row-h', type: 'button', title: `Requests from ${name}`, onclick: () => ctx.explore({ rule: 'bot-ai-crawler', q: name }) },
+        h('span', { class: 'bot-ico' }, icon('bot', 15)),
         h('div', { class: 'col gap4 grow' }, h('b', { class: 'ell', text: name }), h('span', { class: 'small muted', text: `${fmtInt(n)} requests since start` })),
         pol ? badge(pol, POLICY_LABEL[pol]) : null);
     }));
@@ -284,7 +303,7 @@ export function render(root, ctx) {
     }
     const total = rows.reduce((a, r) => a + r.count, 0) || 1;
     const max = rows[0].count || 1;
-    mount(parts.geo, rows.map((r) => h('div', { class: 'cc-row' },
+    mount(parts.geo, rows.map((r) => h('button', { class: 'cc-row country-btn', type: 'button', title: 'Open the dossier', onclick: () => (parts.geoTab === 'countries' ? ctx.openDossier('country', r.key) : ctx.openDossier('asn', String(r.asn))) },
       h('span', { class: 'cc mono', text: parts.geoTab === 'countries' ? r.key : 'AS' }),
       h('div', { class: 'col gap4' }, h('span', { class: 'ell', text: parts.geoTab === 'countries' ? countryName(r.key) : `AS${r.asn}${r.org ? ' · ' + r.org : ''}` }),
         h('div', { class: 'track thin' }, h('div', { class: 'fill', style: { width: (r.count / max * 100).toFixed(1) + '%' } }))),
@@ -298,7 +317,7 @@ export function render(root, ctx) {
     mount(parts.top, h('table', null,
       h('thead', null, h('tr', null, h('th', { text: isIp ? 'Client IP' : 'Path' }), h('th', { class: 'right', text: 'Requests' }), h('th', { text: 'Last seen' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
       h('tbody', null, rows.map((r) => h('tr', null,
-        h('td', { class: 'path' }, h('span', { class: 'mono', text: r.key, title: r.key })),
+        h('td', { class: 'path' }, ctx.pivot(isIp ? 'ip' : 'path', r.key)),
         h('td', { class: 'right num', text: fmtInt(r.count) }),
         h('td', { class: 'muted nowrap', text: fmtAgo(r.last_ms) }),
         h('td', { class: 'right nowrap' },
@@ -328,7 +347,10 @@ export function render(root, ctx) {
       const w = 1 + (c.count / max) * 3;
       if (target) svg.appendChild(s('path', { class: 'arc flow', d: arcPath(p, target), 'stroke-width': w.toFixed(1), style: { stroke: col } }));
       svg.appendChild(s('circle', { class: 'ping', cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: 4, style: { fill: col, 'animation-delay': (i * 0.27).toFixed(2) + 's' } }));
-      svg.appendChild(s('circle', { cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: (3 + (c.count / max) * 4).toFixed(1), style: { fill: col } }, s('title', null, `${countryName(c.key)}: ${fmtInt(c.count)}`)));
+      const dot = s('circle', { class: 'map-dot', tabindex: 0, role: 'button', 'aria-label': `${countryName(c.key)}: ${fmtInt(c.count)} hostile requests, open the dossier`, cx: p.x.toFixed(1), cy: p.y.toFixed(1), r: (3 + (c.count / max) * 4).toFixed(1), style: { fill: col } }, s('title', null, `${countryName(c.key)}: ${fmtInt(c.count)} · click for the dossier`));
+      dot.addEventListener('click', () => ctx.openDossier('country', c.key));
+      dot.addEventListener('keydown', (e) => { if (e.key === 'Enter') ctx.openDossier('country', c.key); });
+      svg.appendChild(dot);
     });
     if (target) {
       svg.appendChild(s('circle', { class: 'ping edge-ping', cx: target.x.toFixed(1), cy: target.y.toFixed(1), r: 7 }));
@@ -342,7 +364,8 @@ export function render(root, ctx) {
   // ---------------------------------------------------------------- event stream
   const feed = [];
   const drawFeed = (fresh) => {
-    if (!fresh && userBusy(parts.feed)) return;
+    // Paused: nothing moves (new events are collected and appear on Resume).
+    if (paused || (!fresh && userBusy(parts.feed))) return;
     // Host + path is the most useful part: it is truncated in the middle, never cut to "GET /…".
     mount(parts.feed, feed.length ? feed.map((e, i) => h('button', { class: 'feed-row row-h' + (fresh && i === 0 ? ' new' : ''), type: 'button', onclick: () => ctx.openEvent(e), 'aria-label': `${eventTitle(e)} from ${e.client_ip} on ${e.host}${e.path}, details` },
       eventBadge(e),
@@ -352,8 +375,17 @@ export function render(root, ctx) {
         h('span', { class: 'd mono ell', text: `${e.client_ip}${e.country ? ' · ' + e.country : ''} · ${e.method}` }))))
       : h('p', { class: 'empty', text: 'No blocked, challenged or logged requests yet. They appear here the moment they happen.' }));
   };
-  api('/api/events?' + qs({ action: '!allow', limit: 7, ...ctx.hostParams() })).then((r) => { feed.splice(0, feed.length, ...r.events); drawFeed(false); }).catch(() => {});
-  const closeFeed = ctx.liveEvents({ action: '!allow', ...ctx.hostParams() }, (ev) => { feed.unshift(ev); feed.length = Math.min(feed.length, 7); drawFeed(true); });
+  const FEED_ROWS = 12;
+  let closeFeed = () => {};
+  function openFeed() {
+    closeFeed();
+    feed.length = 0;
+    drawFeed(false);
+    const kind = feedKind;
+    api('/api/events?' + qs({ action: kind, limit: FEED_ROWS, ...ctx.hostParams() })).then((r) => { if (kind !== feedKind) return; feed.splice(0, feed.length, ...r.events); drawFeed(false); }).catch(() => {});
+    closeFeed = ctx.liveEvents({ action: kind, ...ctx.hostParams() }, (ev) => { feed.unshift(ev); feed.length = Math.min(feed.length, FEED_ROWS); if (!paused) drawFeed(true); });
+  }
+  openFeed();
   const ageTimer = setInterval(() => drawFeed(false), 15000);
 
   const loadBot = () => api('/api/bot').then((b) => { bot = b; if (ctx.stats) renderBots(ctx.stats); }).catch(() => {});

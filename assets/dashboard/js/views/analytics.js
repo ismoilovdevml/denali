@@ -90,7 +90,9 @@ export function render(root, ctx) {
       prevTotal = sum(prev);
     }
     dispose();
-    dispose = areaChart(chart, { series, startMs: ser.start_ms, stepMs: step, height: 260 });
+    const METRIC_ACTION = { blocked: 'block', challenged: 'challenge', logged: 'log', monitored: 'monitored' };
+    dispose = areaChart(chart, { series, startMs: ser.start_ms, stepMs: step, height: 260,
+      onRange: (from, to) => ctx.explore({ from: String(from), to: String(to), ...(METRIC_ACTION[key] ? { action: METRIC_ACTION[key] } : {}) }) });
     const tot = sum(ser[key]);
     const req = sum(ser.requests);
     mount(totals,
@@ -103,15 +105,16 @@ export function render(root, ctx) {
     const entries = Object.entries(st.categories || {}).filter(([, v]) => v > 0).sort((a, b) => b[1] - a[1]);
     const top = entries.slice(0, 7);
     const rest = entries.slice(7).reduce((a, [, v]) => a + v, 0);
-    const partsD = top.map(([k, v], i) => ({ label: catLabel(k), value: v, color: CAT_COLORS[i] }));
-    if (rest) partsD.push({ label: 'Other', value: rest, color: CAT_COLORS[7] });
+    const partsD = top.map(([k, v], i) => ({ key: k, label: catLabel(k), value: v, color: CAT_COLORS[i] }));
+    if (rest) partsD.push({ key: entries.slice(7).map(([k]) => k).join(','), label: 'Other', value: rest, color: CAT_COLORS[7] });
+    const pickCat = (k) => ctx.explore({ category: k });
     // Low-signal bot hints (a missing or library user agent that did not decide the outcome) are not
     // attacks: a separate greyed row, never part of the donut.
     const hints = (st.totals && st.totals.hints) || 0;
     const hintRow = hints ? h('div', { class: 'row between small muted', title: 'A low bot-suspicion score (missing or HTTP-library user agent, header or TLS mismatch) that did not decide the outcome. Not counted as a finding.' },
       h('span', { class: 'row' }, h('i', { class: 'sw', style: { background: 'transparent', border: '2px solid var(--c-other)' } }), 'Low-signal bot hints (not attacks)'), h('span', { class: 'mono', text: fmtNum(hints) })) : null;
-    mount(cats, partsD.length ? [donut(partsD, { label: 'Findings by category' }),
-      h('div', { class: 'col grow' }, partsD.map((p) => h('div', { class: 'row between small' }, h('span', { class: 'row' }, h('i', { class: 'sw', style: { background: p.color } }), p.label), h('span', { class: 'mono', text: fmtNum(p.value) }))),
+    mount(cats, partsD.length ? [donut(partsD, { label: 'Findings by category', onPick: pickCat }),
+      h('div', { class: 'col grow gap4' }, partsD.map((p) => h('button', { class: 'list-row row-h small', type: 'button', title: `${p.label}: open its events`, onclick: () => pickCat(p.key) }, h('span', { class: 'row grow' }, h('i', { class: 'sw', style: { background: p.color } }), p.label), h('span', { class: 'mono', text: fmtNum(p.value) }))),
         hintRow ? h('div', { class: 'divider' }) : null, hintRow)]
       : [h('p', { class: 'empty', text: 'No attack findings since start.' }), hintRow]);
 
@@ -134,7 +137,7 @@ export function render(root, ctx) {
     const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
     const today = new Date().getDay();
     const order = [1, 2, 3, 4, 5, 6, 7].map((k) => (today + k) % 7);
-    const info = h('p', { class: 'small', 'aria-live': 'polite', text: selCell || 'Select a cell for its count.' });
+    const info = h('p', { class: 'small', 'aria-live': 'polite', text: selCell || 'Point at a cell for its count; click it for its events.' });
     const grid = h('div', { class: 'heat', role: 'grid', 'aria-label': 'Hostile requests per hour, last 7 days' },
       h('span'), Array.from({ length: 24 }, (_, i) => h('span', { class: 'mono', text: i % 3 === 0 ? String(i).padStart(2, '0') : '' })),
       order.map((d) => [h('span', { text: days[d] }), Array.from({ length: 24 }, (_, hr) => {
@@ -143,7 +146,10 @@ export function render(root, ctx) {
         const k = c.v / hmax;
         const label = `${days[d]} ${String(hr).padStart(2, '0')}:00 · ${c.m && c.m === c.v ? `${fmtInt(c.v)} would block (monitor)` : `${fmtInt(c.v)} blocked or challenged${c.m ? `, ${fmtInt(c.m)} of them would block (monitor)` : ''}`}`;
         const b = h('button', { type: 'button', 'aria-label': label, title: label, 'aria-pressed': String(selCell === label), style: { background: `color-mix(in srgb, var(--c-block) ${(8 + k * 85).toFixed(0)}%, transparent)` } });
-        b.addEventListener('click', () => { selCell = label; info.textContent = label; for (const x of grid.querySelectorAll('button')) x.setAttribute('aria-pressed', String(x === b)); });
+        b.title = label + ' · click for these events';
+        b.addEventListener('mouseenter', () => { info.textContent = label; });
+        b.addEventListener('focus', () => { info.textContent = label; });
+        b.addEventListener('click', () => { selCell = label; ctx.explore({ from: String(c.t), to: String(c.t + hs.step_ms), action: c.m && c.m === c.v ? 'monitored' : 'block,challenge,monitored' }); });
         return b;
       })]));
     mount(heat, grid, info, h('p', { class: 'small muted', text: 'Dashed cells are before this process started or in the future.' }));
@@ -152,13 +158,14 @@ export function render(root, ctx) {
     const sc = Object.entries(st.status || {}).filter(([k]) => k !== 'other' || st.status.other > 0);
     const smax = Math.max(1, ...sc.map(([, v]) => v));
     mount(codes, h('div', { class: 'bars', role: 'img', 'aria-label': sc.map(([k, v]) => `${k}: ${fmtInt(v)}`).join(', ') },
-      sc.map(([k, v]) => h('div', null, h('span', { class: 'mono', text: fmtNum(v) }), h('div', { class: 'b', style: { height: Math.max(1, (v / smax) * 100).toFixed(0) + '%', background: k === '5xx' ? 'var(--c-block)' : k === '4xx' ? 'var(--acc)' : 'var(--pri)' } }), h('span', { class: 'mono', text: k })))));
+      sc.map(([k, v]) => h(k === 'other' ? 'div' : 'button', k === 'other' ? null : { type: 'button', title: `${k}: ${fmtInt(v)} · click for these events`, onclick: () => ctx.explore({ status: k }) }, h('span', { class: 'mono', text: fmtNum(v) }), h('div', { class: 'b', style: { height: Math.max(1, (v / smax) * 100).toFixed(0) + '%', background: k === '5xx' ? 'var(--c-block)' : k === '4xx' ? 'var(--acc)' : 'var(--pri)' } }), h('span', { class: 'mono', text: k })))));
 
     // latency histogram
     const w = st.latency.waf_us;
     const bk = w.buckets || [];
     const bmax = Math.max(1, ...bk.map((b) => b.count));
     let lo = 0;
+    let prevLe = null;
     mount(lat,
       h('div', { class: 'row wrap gap16' },
         ['p50', 'p95', 'p99'].map((p) => h('div', { class: 'col gap4' }, h('span', { class: 'small muted', text: p }), h('b', { class: 'num', text: w.count ? fmtUs(w[p]) : '—' })))),
@@ -166,7 +173,9 @@ export function render(root, ctx) {
         const label = b.le == null ? `>${fmtUs(lo)}` : `≤${fmtUs(b.le)}`;
         lo = b.le ?? lo;
         const short = b.le == null ? '>' : b.le >= 1000 ? `${b.le / 1000}ms` : String(b.le);
-        return h('div', { title: `${label}: ${fmtInt(b.count)}` }, h('div', { class: 'b', style: { height: Math.max(1, (b.count / bmax) * 100).toFixed(0) + '%' } }), h('span', { class: 'mono', style: { 'font-size': '10px' }, text: short }));
+        const range = { min_waf_us: String(prevLe == null ? 0 : prevLe + 1), ...(b.le != null ? { max_waf_us: String(b.le) } : {}) };
+        prevLe = b.le ?? prevLe;
+        return h('button', { type: 'button', title: `${label}: ${fmtInt(b.count)} · click for these requests (events in memory)`, onclick: () => ctx.explore(range) }, h('div', { class: 'b', style: { height: Math.max(1, (b.count / bmax) * 100).toFixed(0) + '%' } }), h('span', { class: 'mono', style: { 'font-size': '10px' }, text: short }));
       })),
       h('p', { class: 'small muted', text: `Upstream p50 ${fmtMs(st.latency.upstream_ms.p50)} · p95 ${fmtMs(st.latency.upstream_ms.p95)} · ${fmtInt(w.count)} requests` }));
 
@@ -177,10 +186,10 @@ export function render(root, ctx) {
   // Most targeted paths, grouped by host and route template (ids -> {id}); a template expands to
   // its busiest raw paths.
   function renderPaths(st) {
-    pathsSub.textContent = `Blocked, challenged, logged or would-block requests since start, grouped by route (ids shown as {id})${ctx.host ? '' : ', per host'}`;
+    pathsSub.textContent = `Blocked, challenged, logged or would-block requests since start, grouped by route (ids shown as {id})${ctx.host ? '' : ', per host'}. Click a route for its events.`;
     const routes = (st.routes || []).slice(0, 12);
     if (!routes.length) { mount(paths, h('p', { class: 'empty', text: 'No hostile requests yet.' })); return; }
-    const events = (q, host) => ctx.navigate('events', { q, ...(host && !ctx.host ? { host } : {}) });
+    const events = (path, host) => ctx.explore({ path, ...(host && !ctx.host ? { host } : {}) });
     const searchOf = (t) => t.split('{id}')[0] || t;
     const go = (fn) => ({ onclick: fn, onkeydown: (e) => { if (e.key === 'Enter') fn(); } });
     const body = [];

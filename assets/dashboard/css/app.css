@@ -225,6 +225,7 @@ input::placeholder, textarea::placeholder { color: var(--muted); }
 
 /* ---------------------------------------------------------------- layout grids */
 .grid { display: grid; gap: 12px; }
+.grid.top { align-items: start; }
 .g-kpi { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
 .g-2-1 { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
 .g-2-1 > .wide { grid-column: span 2; }

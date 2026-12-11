@@ -1,5 +1,8 @@
 // Threat map: hostile traffic by country / network, 24 h replay, block-country and challenge-ASN rules.
-import { h, s, mount, icon, api, toast, confirmBox, fmtInt, fmtNum, fmtPct, fmtHm, countryName, radioGroup, GROUPS } from '../lib.js';
+import { h, s, mount, icon, api, toast, confirmBox, fmtInt, fmtNum, fmtPct, fmtHm, countryName, radioGroup, GROUPS, CATEGORY, groupOf } from '../lib.js';
+
+/** Detection categories of an attack-mix group (comma list for the explorer's category filter). */
+const catsOf = (g) => Object.keys(CATEGORY).filter((c) => groupOf(c) === g).join(',');
 import { centroid, proj, arcPath } from '../geo.js';
 import { netName, netIpFilter } from '../scopes.js';
 
@@ -236,27 +239,37 @@ export function render(root, ctx, params) {
         h('div', { class: 'row wrap' }, blockCountry,
           topAsn ? h('button', { class: 'btn', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => challengeAsn(topAsn) }, `Challenge AS${topAsn.asn}`) : null,
           h('button', { class: 'btn', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => ctx.navigate('rules', { country: selected }) }, 'Create rule…'),
-          h('button', { class: 'btn', type: 'button', onclick: () => ctx.navigate('events', { q: '' , country: selected }) }, 'Events'))),
+          h('button', { class: 'btn', type: 'button', onclick: () => ctx.explore({ country: selected }) }, 'Events'),
+          h('button', { class: 'btn', type: 'button', onclick: () => ctx.openDossier('country', selected) }, 'Dossier'))),
       h('dl', { class: 'kv' },
         h('dt', { text: 'Hostile requests' }), h('dd', { class: 'num', text: fmtInt(c.hits) }),
         h('dt', { text: 'Unique IPs' }), h('dd', { class: 'num', text: fmtInt(c.unique_ips) + (c.unique_ips_capped ? '+' : '') }),
         h('dt', { text: 'Networks (ASNs)' }), h('dd', { class: 'num', text: fmtInt(c.asn_count) })),
       h('div', { class: 'col gap4' }, h('b', { class: 'small', text: 'Attack mix' }),
         h('div', { class: 'stack thin', role: 'img', 'aria-label': GROUPS.map(([g, l]) => `${l} ${fmtPct((c.groups[g] || 0) / mixTotal, 0)}`).join(', ') },
-          GROUPS.filter(([g]) => c.groups[g]).map(([g]) => h('div', { class: 'g-' + g, style: { flex: String(c.groups[g]) }, title: `${g}: ${fmtInt(c.groups[g])}` }))),
+          GROUPS.filter(([g]) => c.groups[g]).map(([g, l]) => h('button', { type: 'button', class: 'g-' + g, style: { flex: String(c.groups[g]) }, title: `${l}: ${fmtInt(c.groups[g])} · click for these events`, 'aria-label': `${l} from ${name}: ${fmtInt(c.groups[g])}, open the events`, onclick: () => ctx.explore({ country: selected, category: catsOf(g) }) }))),
         h('div', { class: 'legend small' }, GROUPS.filter(([g]) => c.groups[g]).map(([g, l]) => h('span', null, h('i', { class: 'sw g-' + g }), `${l} ${fmtPct(c.groups[g] / mixTotal, 0)}`)))),
       c.top_asns.length ? h('div', { class: 'table-wrap' }, h('table', null,
         h('thead', null, h('tr', null, h('th', { text: 'Network' }), h('th', { class: 'right', text: 'Requests' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
         h('tbody', null, c.top_asns.map((a) => h('tr', null,
-          h('td', { class: 'path' }, h('span', { text: `AS${a.asn}${a.org ? ' · ' + a.org : ''}` })),
+          h('td', { class: 'path' }, ctx.pivot('asn', String(a.asn), { extra: a.org })),
           h('td', { class: 'right num', text: fmtInt(a.count) }),
-          h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_rules' }, text: 'Challenge ASN', 'aria-label': `Challenge AS${a.asn}`, onclick: () => challengeAsn(a) }))))))) : h('p', { class: 'empty', text: 'No network data (add asn_db to [geoip]).' }));
+          h('td', { class: 'right nowrap' },
+            h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events from AS${a.asn}`, onclick: () => ctx.explore({ asn: String(a.asn), country: selected }) }), ' ',
+            h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_rules' }, text: 'Challenge', 'aria-label': `Challenge AS${a.asn}`, onclick: () => challengeAsn(a) }), ' ',
+            h('button', { class: 'btn sm danger', type: 'button', dataset: { need: 'manage_rules' }, text: 'Block', 'aria-label': `Block AS${a.asn}`, onclick: () => blockAsn(a) }))))))) : h('p', { class: 'empty', text: 'No network data (add asn_db to [geoip]).' }));
   }
 
   async function challengeAsn(a) {
     const ok = await confirmBox(`Challenge AS${a.asn}?`, `Creates the rule challenge-as${a.asn}: browsers from ${a.org || 'this network'} must pass the proof-of-work page; scripts and API clients from it that cannot run the page are refused (403).`, 'Create rule');
     if (!ok) return;
     await createRule({ id: `challenge-as${a.asn}`, description: `Challenge AS${a.asn}${a.org ? ' ' + a.org : ''} (from the threat map)`, action: 'challenge', asns: [a.asn] });
+  }
+
+  async function blockAsn(a) {
+    const ok = await confirmBox(`Block AS${a.asn}?`, `Creates the rule block-as${a.asn}: every request from ${a.org || 'this network'} is blocked, people included. Prefer Challenge for networks shared with real users (mobile carriers, ISPs). You can delete it under Rules & Policies.`, 'Block network', true);
+    if (!ok) return;
+    await createRule({ id: `block-as${a.asn}`, description: `Block AS${a.asn}${a.org ? ' ' + a.org : ''} (from the threat map)`, action: 'block', asns: [a.asn] });
   }
 
   async function createRule(rule) {
