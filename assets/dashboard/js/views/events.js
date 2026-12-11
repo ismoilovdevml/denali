@@ -9,7 +9,7 @@ const RANGES = [['15m', '15m', 15 * 60e3], ['1h', '1h', 3600e3], ['6h', '6h', 6 
 const FACETS = ['action', 'rule', 'category', 'intel', 'ip', 'asn', 'country', 'host', 'path', 'status', 'method', 'ja4', 'ua'];
 const COLS = [
   ['time', 'Time', true], ['outcome', 'Outcome', true], ['client', 'Client', true], ['network', 'Network', false], ['method', 'Method', false],
-  ['request', 'Request', true], ['finding', 'Finding', true], ['status', 'Status', true], ['score', 'Score', true], ['waf', 'WAF time', false], ['ja4', 'JA4', false], ['ua', 'User agent', false],
+  ['request', 'Request', true], ['finding', 'Finding', true], ['status', 'Status', true], ['score', 'Score', true], ['waf', 'WAF time', false], ['ja4', 'JA4', false], ['ua', 'User agent', false], ['node', 'Node', false],
 ];
 const COL_KEY = 'denali.events.cols';
 const SIZES = [50, 100, 200];
@@ -31,6 +31,8 @@ export function render(root, ctx, params) {
   const ix = indexInfo();
   const source = params.source === 'audit' ? 'audit' : params.source === 'index' && ix ? 'index' : 'memory';
   const disk = source !== 'memory';
+  const clusterOn = !!(store.system && store.system.cluster && store.system.cluster.enabled);
+  const wide = clusterOn && params.scope === 'cluster';
   const absolute = params.from || params.to ? { from: Number(params.from) || 0, to: Number(params.to) || 0 } : null;
   const range = RANGES.some((r) => r[0] === params.range) ? params.range : disk ? '24h' : 'all';
   let offset = Math.max(0, Number(params.offset) || 0);
@@ -47,13 +49,13 @@ export function render(root, ctx, params) {
 
   const go = (next) => ctx.navigate('events', Object.fromEntries(Object.entries(next).filter(([, v]) => v !== '' && v != null)));
   const srcParam = source === 'memory' ? '' : source;
-  const scope = () => ({ ...(absolute ? { from: absolute.from || '', to: absolute.to || '' } : { range: range === 'all' && source === 'memory' ? '' : range }), source: srcParam });
+  const scope = () => ({ ...(absolute ? { from: absolute.from || '', to: absolute.to || '' } : { range: range === 'all' && source === 'memory' ? '' : range }), source: srcParam, scope: wide ? 'cluster' : '' });
   const window_ = () => {
     if (absolute) return { since_ms: absolute.from || undefined, until_ms: absolute.to || undefined };
     const span = RANGES.find((r) => r[0] === range)[2];
     return span ? { since_ms: Date.now() - span } : {};
   };
-  const apiParams = () => ({ ...cond, ...window_(), ...ctx.hostParams(), ...(srcParam ? { source } : {}) });
+  const apiParams = () => ({ ...cond, ...window_(), ...ctx.hostParams(), ...(srcParam ? { source } : {}), ...(wide ? { scope: 'cluster' } : {}) });
 
   // ---------------------------------------------------------------- query bar
   const input = h('input', { type: 'text', 'aria-label': 'Query: field:value, -field:value to exclude, score>=N, waf_us>=N, or free text. Enter to search.', placeholder: Object.keys(cond).length ? 'Add: field:value · -field:value · score>=5 · text' : 'ip:203.0.113.7  -asn:14061  status:5xx  rule:sqli-*  score>=5  "union select"', spellcheck: 'false', autocomplete: 'off' });
@@ -93,6 +95,8 @@ export function render(root, ctx, params) {
   srcSeg.querySelector('[data-v=memory]').title = 'The newest events kept in memory ([audit] ring_size): instant';
   if (ix) srcSeg.querySelector('[data-v=index]').title = `The event index ([audit.index]): every logged event for ${ix.retention_days ? ix.retention_days + ' days' : 'as long as max_mb allows'}, fast. ${fmtInt(ix.events)} events, ${fmtBytes(ix.stored_bytes)} of ${fmtInt(ix.max_mb)} MiB.`;
   srcSeg.querySelector('[data-v=audit]').title = 'Every logged event in the audit log files on disk: slower, reaches further back';
+  const scopeSeg = clusterOn ? radioGroup([['node', 'This node'], ['cluster', 'Cluster']], wide ? 'cluster' : 'node', (v) => go({ ...cond, ...scope(), scope: v === 'cluster' ? 'cluster' : '' }), { cls: 'seg', label: 'Nodes' }) : null;
+  if (scopeSeg) scopeSeg.querySelector('[data-v=cluster]').title = 'Ask every cluster node and merge the answers';
   const liveBtn = h('button', { class: 'btn sm', type: 'button', 'aria-pressed': 'false', title: 'Stream new matching events into the table as they happen' }, h('span', { class: 'live paused' }, h('span', { class: 'dot' }), 'LIVE'), 'Live tail');
   const exportA = h('a', { class: 'btn sm', dataset: { need: 'export' } }, icon('download', 14), 'Export');
   const viewsBox = h('details', { class: 'small views-menu' });
@@ -133,7 +137,7 @@ export function render(root, ctx, params) {
   const info = h('p', { class: 'small muted', 'aria-live': 'polite' });
   mount(root,
     h('div', { class: 'col gap12' },
-      h('div', { class: 'toolbar' }, h('div', { class: 'tools' }, rangeSeg, custom), h('div', { class: 'tools' }, viewsBox, srcSeg, liveBtn, exportA)),
+      h('div', { class: 'toolbar' }, h('div', { class: 'tools' }, rangeSeg, custom), h('div', { class: 'tools' }, viewsBox, scopeSeg, srcSeg, liveBtn, exportA)),
       qbar,
       h('p', { class: 'qhelp' }, 'Fields: ', ...Object.keys(FKEYS).filter((k) => !FKEYS[k].op).flatMap((k, i) => [i ? ' ' : '', h('code', { text: k + ':' })]), ' · numbers: ', h('code', { text: 'score>=5' }), ' ', h('code', { text: 'waf_us>=1000' }), ' · exclude with ', h('code', { text: '-' }), ' · several values: ', h('code', { text: 'status:4xx,5xx' })),
       qerr),
@@ -191,8 +195,9 @@ export function render(root, ctx, params) {
     if (sort) { const f = SORT[sort[0]]; evs.sort((a, b) => (f(a) - f(b)) * sort[1]); }
     const total = page.total;
     const from = total ? offset + 1 : 0, to = offset + page.count;
-    const where = source === 'audit' ? 'in the audit log' : source === 'index' ? 'in the event index' : `among the ${fmtInt(page.ring_capacity || 0)} newest kept in memory`;
-    const how = source === 'index' && page.ms != null ? ` · ${fmtInt(page.ms)} ms` : '';
+    const where = (page.scope === 'cluster' ? 'across the cluster, ' : '') + (source === 'audit' ? 'in the audit logs' : source === 'index' ? 'in the event index' : page.scope === 'cluster' ? 'among the newest kept in memory' : `among the ${fmtInt(page.ring_capacity || 0)} newest kept in memory`);
+    const how = (source === 'index' && page.ms != null ? ` · ${fmtInt(page.ms)} ms` : '')
+      + (page.nodes ? ` · ${page.nodes.length} nodes${page.nodes.some((n) => !n.ok) ? ` (no answer: ${page.nodes.filter((n) => !n.ok).map((n) => `${n.node}: ${n.error}`).join('; ')})` : ''}` : '');
     info.textContent = `${fmtInt(from)}–${fmtInt(to)} of ${fmtInt(total)}${page.partial ? '+' : ''} matching events ${where}${how}${liveNew ? ` · ${liveNew} new (live)` : ''}.${page.partial ? ' The search stopped at its limit (2 million events or 8 s): narrow it for an exact count.' : ''}`;
     const show = COLS.filter((c) => cols.has(c[0]));
     const th = (k, l) => {
@@ -221,6 +226,7 @@ export function render(root, ctx, params) {
         case 'score': return h('td', { class: 'num right', text: e.score });
         case 'waf': return h('td', { class: 'num right nowrap', text: fmtUs(e.waf_us) });
         case 'ja4': return h('td', { class: 'mono small path' }, h('span', { text: e.ja4 || '—' }));
+        case 'node': return h('td', { class: 'small nowrap', text: (e.forensics && e.forensics.node) || '—' });
         case 'ua': return h('td', { class: 'small path' }, h('span', { title: e.user_agent, text: e.user_agent || '—' }));
         default: return h('td');
       }
@@ -267,7 +273,7 @@ export function render(root, ctx, params) {
     liveBtn.setAttribute('aria-pressed', String(on));
     liveBtn.firstChild.classList.toggle('paused', !on);
     if (!on) { if (live) live(); live = null; return; }
-    if (disk || absolute || offset) {
+    if (disk || absolute || offset || wide) {
       liveBtn.setAttribute('aria-pressed', 'false'); liveBtn.firstChild.classList.add('paused');
       toast('Live tail follows new events in memory: choose Memory, a relative range and the first page.', true);
       return;
@@ -289,5 +295,10 @@ export function render(root, ctx, params) {
   if (disk || absolute) liveBtn.title = 'Live tail shows new events from memory: switch to Memory and a relative range first';
 
   load();
-  return () => { seq++; disposeHist(); if (live) live(); };
+  // The cluster switch needs the system status: draw again once the first statistics arrive.
+  let offStats = null;
+  if (!store.system) {
+    offStats = ctx.onStats(() => { if (offStats) offStats(); offStats = null; if (store.system && store.system.cluster && store.system.cluster.enabled) ctx.navigate('events', params); });
+  }
+  return () => { seq++; disposeHist(); if (live) live(); if (offStats) offStats(); };
 }

@@ -34,7 +34,7 @@ export const FKEYS = {
 };
 const ALIAS = { feed: 'intel', as: 'asn', network: 'asn', code: 'status', outcome: 'action', cat: 'category', agent: 'ua', user_agent: 'ua', text: 'q', event: 'id', cc: 'country' };
 /** Parameters that describe the time window and source, not a match condition. */
-export const SCOPE_KEYS = ['range', 'from', 'to', 'source'];
+export const SCOPE_KEYS = ['range', 'from', 'to', 'source', 'scope'];
 
 /** The condition parameters of a params object (`ip`, `not_asn`, ...), in FKEYS order. */
 export function conditions(params) {

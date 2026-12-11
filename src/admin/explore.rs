@@ -108,6 +108,9 @@ async fn scan_disk(
 /// `GET /api/events`: `{events, count, total, offset, limit, source}`, newest first.
 pub async fn events(st: &Arc<AppState>, query: &str) -> Resp {
     let params = parse_query(query);
+    if param(&params, "scope") == "cluster" {
+        return Box::pin(cluster_events(st, &params)).await;
+    }
     let mut f = filter_from_query(query);
     let offset = f.offset.unwrap_or(0).min(explore::MAX_OFFSET);
     let src = match source(st, &params) {
@@ -197,6 +200,9 @@ pub async fn events(st: &Arc<AppState>, query: &str) -> Resp {
 /// `GET /api/events/facets?<filter>&fields=ip,rule&top=10&buckets=60&source=memory|audit`.
 pub async fn facets(st: &Arc<AppState>, query: &str) -> Resp {
     let params = parse_query(query);
+    if param(&params, "scope") == "cluster" {
+        return Box::pin(cluster_facets(st, &params)).await;
+    }
     let f = filter_from_query(query);
     let fields: Vec<String> = match param(&params, "fields") {
         "" => explore::FIELDS.iter().map(|s| s.to_string()).collect(),
@@ -356,4 +362,238 @@ impl EventFilterExt {
         f.limit = Some(usize::MAX);
         f
     }
+}
+
+// ------------------------------------------------------------------ cluster scope
+
+fn enc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~*!".contains(&b) {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
+}
+
+fn query_of(params: &[(String, String)]) -> String {
+    params
+        .iter()
+        .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+async fn body_json(r: Resp) -> Result<serde_json::Value, String> {
+    use http_body_util::BodyExt as _;
+    let status = r.status();
+    let b = r
+        .into_body()
+        .collect()
+        .await
+        .map(|b| b.to_bytes())
+        .unwrap_or_default();
+    let v: serde_json::Value = serde_json::from_slice(&b).map_err(|e| e.to_string())?;
+    if status.is_success() {
+        Ok(v)
+    } else {
+        Err(v["error"].as_str().unwrap_or("error").to_string())
+    }
+}
+
+/// This node's answer and every peer's, with the node names.
+async fn gather(
+    st: &Arc<AppState>,
+    what: &str,
+    params: Vec<(String, String)>,
+) -> Result<Vec<(String, Result<serde_json::Value, String>)>, Resp> {
+    let Some(c) = st.cluster.get().cloned() else {
+        return Err(err(
+            StatusCode::BAD_REQUEST,
+            "scope=cluster needs [cluster] peers",
+        ));
+    };
+    let q = query_of(&params);
+    let local = match what {
+        "events" => body_json(events(st, &q).await).await,
+        _ => body_json(facets(st, &q).await).await,
+    };
+    let mut out = vec![(c.node().to_string(), local)];
+    out.extend(
+        c.query_peers(&format!("/cluster/v1/query?what={what}&{q}"))
+            .await,
+    );
+    Ok(out)
+}
+
+fn nodes_json(all: &[(String, Result<serde_json::Value, String>)]) -> serde_json::Value {
+    json!(
+        all.iter()
+            .map(|(n, r)| match r {
+                Ok(v) =>
+                    json!({ "node": n, "ok": true, "total": v["total"], "partial": v["partial"] }),
+                Err(e) => json!({ "node": n, "ok": false, "error": e }),
+            })
+            .collect::<Vec<_>>()
+    )
+}
+
+/// `GET /api/events?scope=cluster`: the newest matching events of every node, merged.
+async fn cluster_events(st: &Arc<AppState>, params: &[(String, String)]) -> Resp {
+    let offset: usize = param(params, "offset")
+        .parse()
+        .unwrap_or(0)
+        .min(explore::MAX_OFFSET);
+    let limit: usize = param(params, "limit")
+        .parse()
+        .unwrap_or(100)
+        .clamp(1, explore::MAX_LIMIT);
+    let mut p: Vec<(String, String)> = params
+        .iter()
+        .filter(|(k, _)| !["scope", "offset", "limit"].contains(&k.as_str()))
+        .cloned()
+        .collect();
+    p.push(("offset".into(), "0".into()));
+    p.push(("limit".into(), (offset + limit).min(2000).to_string()));
+    let all = match gather(st, "events", p).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let mut evs: Vec<serde_json::Value> = Vec::new();
+    let mut total = 0u64;
+    for (_, r) in &all {
+        if let Ok(v) = r {
+            total += v["total"].as_u64().unwrap_or(0);
+            if let Some(a) = v["events"].as_array() {
+                evs.extend(a.iter().cloned());
+            }
+        }
+    }
+    evs.sort_by(|a, b| b["ts_ms"].as_u64().cmp(&a["ts_ms"].as_u64()));
+    let page: Vec<serde_json::Value> = evs.into_iter().skip(offset).take(limit).collect();
+    json_ok(&json!({
+        "events": page,
+        "count": page.len(),
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+        "source": if param(params, "source").is_empty() { "memory" } else { param(params, "source") },
+        "scope": "cluster",
+        "nodes": nodes_json(&all),
+    }))
+}
+
+/// `GET /api/events/facets?scope=cluster`: every node's facets over the same window, summed.
+async fn cluster_facets(st: &Arc<AppState>, params: &[(String, String)]) -> Resp {
+    let now = crate::core::now_ms();
+    let mut p: Vec<(String, String)> = params
+        .iter()
+        .filter(|(k, _)| k != "scope")
+        .cloned()
+        .collect();
+    // One fixed window so every node's histogram has the same bars.
+    if param(params, "since_ms").is_empty() {
+        p.push(("since_ms".into(), (now - 86_400_000).to_string()));
+    }
+    if param(params, "until_ms").is_empty() {
+        p.push(("until_ms".into(), now.to_string()));
+    }
+    let top: usize = param(params, "top").parse().unwrap_or(10).clamp(1, 100);
+    let all = match gather(st, "facets", p).await {
+        Ok(a) => a,
+        Err(r) => return r,
+    };
+    let ok: Vec<&serde_json::Value> = all.iter().filter_map(|(_, r)| r.as_ref().ok()).collect();
+    let Some(first) = ok.first() else {
+        return err(StatusCode::BAD_GATEWAY, "no node answered");
+    };
+    let sum = |k: &str| ok.iter().map(|v| v[k].as_u64().unwrap_or(0)).sum::<u64>();
+    let total = sum("total");
+    let mut by_action = serde_json::Map::new();
+    for k in ["block", "challenge", "log", "allow", "monitored"] {
+        by_action.insert(
+            k.into(),
+            json!(
+                ok.iter()
+                    .map(|v| v["by_action"][k].as_u64().unwrap_or(0))
+                    .sum::<u64>()
+            ),
+        );
+    }
+    let mut facets = serde_json::Map::new();
+    if let Some(fields) = first["facets"].as_object() {
+        for field in fields.keys() {
+            let mut merged: std::collections::HashMap<String, (u64, u64, serde_json::Value)> =
+                Default::default();
+            let mut distinct = 0u64;
+            let mut other = 0u64;
+            for v in &ok {
+                let f = &v["facets"][field];
+                distinct = distinct.max(f["distinct"].as_u64().unwrap_or(0));
+                other += f["other"].as_u64().unwrap_or(0);
+                for x in f["values"].as_array().into_iter().flatten() {
+                    let e = merged
+                        .entry(x["value"].as_str().unwrap_or("").to_string())
+                        .or_insert((0, 0, x["label"].clone()));
+                    e.0 += x["count"].as_u64().unwrap_or(0);
+                    e.1 = e.1.max(x["last_ms"].as_u64().unwrap_or(0));
+                }
+            }
+            let mut vals: Vec<(String, (u64, u64, serde_json::Value))> =
+                merged.into_iter().collect();
+            vals.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+            distinct = distinct.max(vals.len() as u64);
+            vals.truncate(top);
+            facets.insert(
+                field.clone(),
+                json!({
+                    "values": vals.into_iter().map(|(v, (c, l, label))| {
+                        let mut o = json!({ "value": v, "count": c, "last_ms": l });
+                        if !label.is_null() { o["label"] = label; }
+                        o
+                    }).collect::<Vec<_>>(),
+                    "distinct": distinct,
+                    "other": other,
+                }),
+            );
+        }
+    }
+    let mut hist = first["histogram"].clone();
+    if let Some(n) = first["histogram"]["buckets"].as_array().map(|a| a.len()) {
+        let mut b = vec![[0u64; 5]; n];
+        for v in &ok {
+            if let Some(a) = v["histogram"]["buckets"]
+                .as_array()
+                .filter(|a| a.len() == n)
+            {
+                for (i, row) in a.iter().enumerate() {
+                    for (j, x) in row.as_array().into_iter().flatten().enumerate().take(5) {
+                        b[i][j] += x.as_u64().unwrap_or(0);
+                    }
+                }
+            }
+        }
+        hist["buckets"] = json!(b);
+    }
+    let waf: u64 = ok
+        .iter()
+        .map(|v| v["avg_waf_us"].as_u64().unwrap_or(0) * v["total"].as_u64().unwrap_or(0))
+        .sum();
+    json_ok(&json!({
+        "total": total,
+        "first_ms": ok.iter().filter_map(|v| v["first_ms"].as_u64()).min(),
+        "last_ms": ok.iter().filter_map(|v| v["last_ms"].as_u64()).max(),
+        "by_action": by_action,
+        "max_score": ok.iter().filter_map(|v| v["max_score"].as_u64()).max(),
+        "max_waf_us": ok.iter().filter_map(|v| v["max_waf_us"].as_u64()).max(),
+        "avg_waf_us": waf.checked_div(total).unwrap_or(0),
+        "facets": facets,
+        "histogram": hist,
+        "partial": ok.iter().any(|v| v["partial"] == true),
+        "ring_capacity": first["ring_capacity"],
+        "scope": "cluster",
+        "nodes": nodes_json(&all),
+    }))
 }

@@ -13,7 +13,7 @@
 mod alerts;
 pub mod assets;
 mod console;
-mod explore;
+pub(crate) mod explore;
 mod export;
 mod history;
 mod http_util;
@@ -1170,6 +1170,11 @@ impl Drop for SseGuard {
     }
 }
 
+/// The parameters of a query string (percent-decoded), for other modules.
+pub(crate) fn parse_query_pub(q: &str) -> Vec<(String, String)> {
+    parse_query(q)
+}
+
 /// The event filter of a query string, for tests outside this module.
 #[cfg(test)]
 pub(crate) fn filter_for_tests(q: &str) -> EventFilter {
@@ -1259,4 +1264,10 @@ fn random_hex(n: usize) -> String {
         *x = rand::random();
     }
     hex::encode(b)
+}
+
+/// The admin response type, for tests in other modules.
+#[cfg(test)]
+pub(crate) mod http_util_pub {
+    pub use super::http_util::Resp;
 }

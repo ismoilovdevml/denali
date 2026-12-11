@@ -107,6 +107,41 @@ impl Cluster {
                 reply(StatusCode::OK, &json!(self.snapshot(buckets)))
             }
             (Method::GET, "/cluster/v1/status") => reply(StatusCode::OK, &json!(self.status())),
+            // Federated console searches: this node's own answer to an events / facets query.
+            (Method::GET, "/cluster/v1/query") => {
+                use http_body_util::BodyExt as _;
+                let params = crate::admin::parse_query_pub(&query);
+                let what = params
+                    .iter()
+                    .find(|(k, _)| k == "what")
+                    .map(|(_, v)| v.clone())
+                    .unwrap_or_default();
+                let rest: String = params
+                    .iter()
+                    .filter(|(k, _)| k != "what" && k != "scope")
+                    .map(|(k, v)| format!("{}={}", urlencode(k), urlencode(v)))
+                    .collect::<Vec<_>>()
+                    .join("&");
+                let r = match what.as_str() {
+                    "events" => crate::admin::explore::events(&self.state, &rest).await,
+                    "facets" => crate::admin::explore::facets(&self.state, &rest).await,
+                    _ => return error(StatusCode::BAD_REQUEST, "what must be events or facets"),
+                };
+                let status = r.status();
+                let body = r
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|b| b.to_bytes())
+                    .unwrap_or_default();
+                let mut resp = Response::new(Full::new(body));
+                *resp.status_mut() = status;
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    http::HeaderValue::from_static("application/json"),
+                );
+                resp
+            }
             (Method::POST, "/cluster/v1/changes") => {
                 let read = Limited::new(req.into_body(), MAX_PUSH_BODY).collect();
                 let body = match tokio::time::timeout(BODY_TIMEOUT, read).await {
@@ -232,6 +267,19 @@ fn parse_buckets(query: &str) -> Result<Option<Vec<usize>>, String> {
         }
     }
     Ok(Some(out))
+}
+
+/// Percent-encode a query component.
+fn urlencode(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~*!".contains(&b) {
+            o.push(b as char);
+        } else {
+            o.push_str(&format!("%{b:02X}"));
+        }
+    }
+    o
 }
 
 #[cfg(test)]

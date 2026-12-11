@@ -630,6 +630,52 @@ impl Cluster {
         &self.node
     }
 
+    /// Ask every peer (not this node) the same console query; `path` is
+    /// `/cluster/v1/query?what=...&...`. Answers in peer order: (node name, JSON or error).
+    pub async fn query_peers(
+        self: &Arc<Self>,
+        path: &str,
+    ) -> Vec<(String, Result<serde_json::Value, String>)> {
+        let peers: Vec<Arc<Peer>> = self
+            .peers
+            .read()
+            .values()
+            .filter(|p| !p.removed.load(Ordering::Relaxed) && p.identified() != Some(true))
+            .cloned()
+            .collect();
+        let mut set = tokio::task::JoinSet::new();
+        for (i, p) in peers.into_iter().enumerate() {
+            let me = self.clone();
+            let path = path.to_string();
+            set.spawn(async move {
+                let name = {
+                    let info = p.info.lock();
+                    if info.name.is_empty() {
+                        p.url.clone()
+                    } else {
+                        info.name.clone()
+                    }
+                };
+                let r = me
+                    .client
+                    .call(&p.addr, ::http::Method::GET, &path, None)
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|b| {
+                        serde_json::from_slice::<serde_json::Value>(&b)
+                            .map_err(|e| format!("bad answer: {e}"))
+                    });
+                (i, name, r)
+            });
+        }
+        let mut out = Vec::new();
+        while let Some(Ok(x)) = set.join_next().await {
+            out.push(x);
+        }
+        out.sort_by_key(|x| x.0);
+        out.into_iter().map(|(_, n, r)| (n, r)).collect()
+    }
+
     pub fn live_nodes(&self) -> usize {
         self.live_nodes.load(Ordering::Relaxed).max(1)
     }

@@ -1141,3 +1141,70 @@ async fn tls_reload_without_tls_is_a_no_op() {
     let (_st, c, _) = listening_node("plain", |_| {}).await;
     assert!(!c.reload_tls().unwrap());
 }
+
+#[tokio::test]
+async fn console_searches_span_the_cluster() {
+    let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (ua, ub) = (
+        format!("http://{}", la.local_addr().unwrap()),
+        format!("http://{}", lb.local_addr().unwrap()),
+    );
+    let a = AppState::new(base_cfg("a", vec![ub.clone()]), None).unwrap();
+    let ca = Cluster::start(a.clone()).await.unwrap().unwrap();
+    let _ = a.cluster.set(ca.clone());
+    tokio::spawn(serve_admin_mount(la, ca.clone()));
+    let b = AppState::new(base_cfg("b", vec![ua.clone()]), None).unwrap();
+    let cb = Cluster::start(b.clone()).await.unwrap().unwrap();
+    let _ = b.cluster.set(cb.clone());
+    tokio::spawn(serve_admin_mount(lb, cb.clone()));
+    eventually("2 live nodes", 10, || {
+        ca.live_nodes() == 2 && cb.live_nodes() == 2
+    })
+    .await;
+    let ev = |ip: &str, action: Action| {
+        let mut e = crate::audit::host_stats::test_event(ip, "shop.test", "/x", action);
+        e.id = crate::core::new_event_id();
+        e
+    };
+    for _ in 0..5 {
+        a.audit.record(ev("198.51.100.1", Action::Block));
+    }
+    for _ in 0..7 {
+        b.audit.record(ev("198.51.100.2", Action::Log));
+    }
+    let json = |r: crate::admin::http_util_pub::Resp| async move {
+        use http_body_util::BodyExt as _;
+        let b = r.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice::<serde_json::Value>(&b).unwrap()
+    };
+    let e = json(crate::admin::explore::events(&a, "scope=cluster&limit=10").await).await;
+    assert_eq!(e["total"], 12, "{e}");
+    assert_eq!(e["count"], 10);
+    assert_eq!(e["nodes"].as_array().unwrap().len(), 2);
+    assert!(
+        e["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["ok"] == true),
+        "{e}"
+    );
+    let f =
+        json(crate::admin::explore::facets(&a, "scope=cluster&fields=ip,action&buckets=10").await)
+            .await;
+    assert_eq!(f["total"], 12, "{f}");
+    assert_eq!(f["by_action"]["block"], 5);
+    assert_eq!(f["by_action"]["log"], 7);
+    assert_eq!(f["facets"]["ip"]["values"][0]["value"], "198.51.100.2");
+    let hist: u64 = f["histogram"]["buckets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|r| r.as_array().unwrap().iter().map(|x| x.as_u64().unwrap()))
+        .sum();
+    assert_eq!(hist, 12);
+    // Without the cluster flag: this node only.
+    let e = json(crate::admin::explore::events(&a, "limit=10").await).await;
+    assert_eq!(e["total"], 5);
+}

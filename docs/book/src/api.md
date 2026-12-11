@@ -166,6 +166,16 @@ page), `count`, `offset` and `limit`.
 | `offset` | matches to skip (up to 20,000) |
 | `source` | `memory` (default): the newest events kept in memory (`[audit] ring_size`). `index`: the event index (`[audit.index]`), fast over days of events; the answer adds `plan`, `scanned`, `partial` (the search stopped at 2 million events or 8 s, so `total` is a lower bound) and `ms`. `audit`: the audit log on disk, rotated files included; each request reads the files, and at most two such searches run at once (HTTP 503 otherwise) |
 
+### Cluster-wide searches
+
+With `[cluster]`, `GET /api/events` and `GET /api/events/facets` take `scope=cluster`: the node asks
+every peer the same question over the cluster channel (`/cluster/v1/query`, cluster token or mutual
+TLS) and merges the answers. Events are merged newest first and paged (a page reaches at most the
+newest 2,000 per node); totals, outcome counts, facet values and histogram bars are summed (without
+`since_ms` / `until_ms` the facets cover the last 24 hours so every node's bars line up). `nodes`
+lists each node with `ok`, its `total`, or the `error` it gave; an unreachable node does not fail the
+search. Every node needs this version.
+
 ### Facets
 
 `GET /api/events/facets` summarises the matching events (same filter and `source`):
