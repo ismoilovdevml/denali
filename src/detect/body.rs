@@ -150,6 +150,12 @@ fn decode_one(
     }
 }
 
+/// Decode one complete content coding (gzip, deflate, br, zstd), at most `limit` bytes of output.
+/// None when the coding is unknown, the data is corrupt or the output is larger than `limit`.
+pub fn decode_bytes(coding: &str, input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    decode_one(coding, input, limit, false).ok()
+}
+
 pub fn decode<'a>(req: &ReqView<'a>, max_out: usize, ratio: u32) -> Body<'a> {
     let raw = Body {
         bytes: Cow::Borrowed(req.body),

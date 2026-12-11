@@ -50,6 +50,33 @@ async fn spawn_upstream() -> SocketAddr {
                         hv("te"),
                         hv("x-forwarded-proto")
                     );
+                    if let Some(kind) = req.uri().path().strip_prefix("/leak/") {
+                        // Responses that leak data, for the DLP tests.
+                        let card = r#"{"name":"A","card":"4111-1111-1111-1111"}"#;
+                        let (body, gz): (Vec<u8>, bool) = match kind {
+                            "card" => (card.as_bytes().to_vec(), false),
+                            "key" => (b"-----BEGIN PRIVATE KEY-----\nMIIEv...".to_vec(), false),
+                            "env" => (b"APP_ENV=prod\nDB_PASSWORD=hunter2\n".to_vec(), false),
+                            "gz" => {
+                                use std::io::Write as _;
+                                let mut e = flate2::write::GzEncoder::new(
+                                    Vec::new(),
+                                    flate2::Compression::default(),
+                                );
+                                e.write_all(card.as_bytes()).unwrap();
+                                (e.finish().unwrap(), true)
+                            }
+                            _ => (b"clean".to_vec(), false),
+                        };
+                        let mut r = hyper::Response::new(Full::new(Bytes::from(body)));
+                        r.headers_mut()
+                            .insert("content-type", "application/json".parse().unwrap());
+                        if gz {
+                            r.headers_mut()
+                                .insert("content-encoding", "gzip".parse().unwrap());
+                        }
+                        return Ok(r);
+                    }
                     if req.uri().path() == "/first" {
                         // Answer after the first body frame: proves the proxy streams the body.
                         let mut b = req.into_body();
@@ -1820,4 +1847,51 @@ paths = ["/check*"]
             && body.contains("lang=\"ru\""),
         "{body}"
     );
+}
+
+#[tokio::test]
+async fn dlp_masks_and_withholds_leaked_data() {
+    let (addr, state) = spawn_denali("[dlp]\nenabled = true\n").await;
+    let (st, body) = send(addr, &get("/leak/card")).await;
+    assert_eq!(st, 200);
+    assert!(
+        body.contains("**** **** **** 1111") && !body.contains("4111-1111"),
+        "{body}"
+    );
+    let (st, body) = send(addr, &get("/leak/gz")).await;
+    assert_eq!(st, 200);
+    assert!(
+        body.contains("**** **** **** 1111"),
+        "decoded, masked and sent plain: {body}"
+    );
+    let (st, body) = send(addr, &get("/leak/env")).await;
+    assert!(
+        body.contains("DB_PASSWORD=[REDACTED]") && body.contains("APP_ENV=prod"),
+        "{st} {body}"
+    );
+    let (st, body) = send(addr, &get("/leak/key")).await;
+    assert_eq!(st, 502);
+    assert!(!body.contains("PRIVATE KEY"), "{body}");
+    let (st, body) = send(addr, &get("/leak/clean")).await;
+    assert_eq!(st, 200);
+    assert!(body.ends_with("clean"));
+    let evs = state.audit.recent(&denali::audit::EventFilter {
+        category: Some("data_leak".into()),
+        ..Default::default()
+    });
+    assert_eq!(
+        evs.len(),
+        4,
+        "{:?}",
+        evs.iter().map(|e| &e.path).collect::<Vec<_>>()
+    );
+    assert!(
+        evs.iter()
+            .all(|e| !serde_json::to_string(&**e).unwrap().contains("4111-1111")),
+        "no card in events"
+    );
+    // Monitor mode: found and logged, sent unchanged.
+    state.set_mode(denali::core::Mode::Monitor);
+    let (_, body) = send(addr, &get("/leak/card")).await;
+    assert!(body.contains("4111-1111-1111-1111"));
 }

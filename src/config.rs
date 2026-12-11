@@ -28,6 +28,8 @@ pub struct Config {
     pub intel: crate::intel::IntelConfig,
     /// API protection: GraphQL limits, OpenAPI schemas, discovery (`[api]`).
     pub api: crate::apisec::ApiConfig,
+    /// Response data-loss prevention (`[dlp]`).
+    pub dlp: crate::dlp::DlpConfig,
     /// Branded block and challenge pages per host (`[[branding]]`).
     #[serde(rename = "branding")]
     pub branding: Vec<crate::branding::BrandingConfig>,

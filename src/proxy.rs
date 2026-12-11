@@ -778,11 +778,23 @@ impl Proxy {
                         peer_trusted,
                         is_tls: tls.is_some(),
                     };
+                    let is_head = parts.method == http::Method::HEAD;
                     let r = self
                         .forward(&d, pool, parts, out_body, fwd, on_upgrade)
                         .await;
                     ev.upstream_ms = Some(t1.elapsed().as_secs_f64() * 1000.0);
-                    r
+                    let dlp = state.dlp.load_full();
+                    let ct = r
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    if !is_head && dlp.wants(&host, &norm_path, &ct) {
+                        apply_dlp(r, &dlp, !monitor, &mut ev).await
+                    } else {
+                        r
+                    }
                 }
             },
         };
@@ -1625,6 +1637,128 @@ fn capture_headers(h: &http::HeaderMap) -> Vec<(String, String)> {
             (name, value)
         })
         .collect()
+}
+
+/// A body that sends `prefix` first, then the rest of the original body.
+struct ChainBody {
+    prefix: Option<Bytes>,
+    rest: RespBody,
+}
+
+impl hyper::body::Body for ChainBody {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        if let Some(p) = self.prefix.take() {
+            return std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(p))));
+        }
+        std::pin::Pin::new(&mut self.rest).poll_frame(cx)
+    }
+}
+
+/// Scan a text response for leaked data (`[dlp]`): mask, withhold or just record it. A response
+/// larger than `max_bytes` (or with a stacked or unknown encoding) is passed on unscanned.
+async fn apply_dlp(
+    resp: Response<RespBody>,
+    dlp: &crate::dlp::Dlp,
+    apply: bool,
+    ev: &mut Event,
+) -> Response<RespBody> {
+    let status = resp.status();
+    if matches!(status.as_u16(), 101 | 204 | 304) {
+        return resp;
+    }
+    let max = dlp.cfg.max_bytes.max(1024);
+    let declared = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|n| n > max) {
+        return resp;
+    }
+    let (mut parts, mut body) = resp.into_parts();
+    let mut buf = bytes::BytesMut::new();
+    loop {
+        match body.frame().await {
+            None => break,
+            Some(Ok(f)) => {
+                if let Ok(d) = f.into_data() {
+                    buf.extend_from_slice(&d);
+                }
+                if buf.len() > max {
+                    // Too large to scan: send what was read, then the rest.
+                    let chained = ChainBody {
+                        prefix: Some(buf.freeze()),
+                        rest: body,
+                    };
+                    return Response::from_parts(parts, chained.boxed());
+                }
+            }
+            Some(Err(e)) => {
+                let chained = ChainBody {
+                    prefix: Some(buf.freeze()),
+                    rest: http_body_util::Empty::new()
+                        .map_err(|e: std::convert::Infallible| match e {})
+                        .boxed(),
+                };
+                tracing::debug!(error = %e, "upstream body failed during the DLP scan");
+                return Response::from_parts(parts, chained.boxed());
+            }
+        }
+    }
+    let raw = buf.freeze();
+    let coding = parts
+        .headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity");
+    let decoded: Option<Vec<u8>> = match &coding {
+        None => None,
+        Some(c) if !c.contains(',') => crate::detect::decode_bytes(c, &raw, max),
+        Some(_) => return Response::from_parts(parts, full(raw)),
+    };
+    if coding.is_some() && decoded.is_none() {
+        return Response::from_parts(parts, full(raw));
+    }
+    let text: &[u8] = decoded.as_deref().unwrap_or(&raw);
+    let out = dlp.scan(text, apply);
+    if out.findings.is_empty() {
+        return Response::from_parts(parts, full(raw));
+    }
+    ev.findings.extend(out.findings);
+    if ev.action == Action::Allow {
+        ev.action = Action::Log;
+    }
+    if out.block {
+        ev.action = Action::Block;
+        let html = format!(
+            "<!doctype html><html><head><meta charset=utf-8><title>502 Response withheld</title></head><body><h1>Response withheld</h1><p>The response contained data that must not leave the site. Reference: <code>{}</code></p></body></html>",
+            ev.id
+        );
+        return Response::builder()
+            .status(StatusCode::BAD_GATEWAY)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header("x-denali-event", ev.id.as_str())
+            .body(full(Bytes::from(html)))
+            .unwrap();
+    }
+    match out.body {
+        Some(masked) => {
+            parts.headers.remove(header::CONTENT_ENCODING);
+            parts.headers.remove(header::ETAG);
+            parts
+                .headers
+                .insert(header::CONTENT_LENGTH, HeaderValue::from(masked.len()));
+            Response::from_parts(parts, full(Bytes::from(masked)))
+        }
+        None => Response::from_parts(parts, full(raw)),
+    }
 }
 
 #[cfg(test)]

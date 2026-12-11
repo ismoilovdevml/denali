@@ -12,6 +12,7 @@ pub mod config;
 pub mod core;
 pub mod ctl;
 pub mod detect;
+pub mod dlp;
 pub mod doctor;
 pub mod geo;
 pub mod intel;

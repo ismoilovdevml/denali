@@ -647,6 +647,29 @@ is HTML-escaped. A reload applies changes.
 | `message` | unset | Extra sentence on the block page. |
 | `language` | `"auto"` | `"en"`, `"uz"`, `"ru"`, or `"auto"`: the visitor's first supported `Accept-Language` (English otherwise). |
 
+## `[dlp]`
+
+Response data-loss prevention, off by default. Text responses (`text/*`, JSON, XML, JavaScript) up to
+`max_bytes` are buffered and scanned; gzip, deflate, br and zstd are decoded, and a masked response is
+sent decoded. Larger responses and other types pass through untouched. In monitor mode nothing is
+changed, only logged. Findings are category `data_leak` with `dlp-*` rule ids; the event's evidence
+is a masked sample, never the data. A withheld response is a 502 with the event reference.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | |
+| `hosts` | `[]` | Only these hosts; empty = every host. |
+| `paths` | `[]` | Only these path globs; empty = every path. |
+| `max_bytes` | `262144` | Largest response scanned. |
+| `cards` | `"mask"` | Payment card numbers (13-19 digits passing the Luhn check); masking keeps the last 4 digits. |
+| `private_keys` | `"block"` | PEM private keys. |
+| `secrets` | `"mask"` | AWS, GitHub, Slack, Google and Stripe keys, and secret `.env` lines (`*_PASSWORD=`, `*_TOKEN=`, `DATABASE_URL=`…; the value is masked). |
+| `errors` | `"log"` | Database errors and stack traces (SQL syntax errors, ORA-, SQLSTATE, Java / Python / .NET / PHP / Node traces). |
+
+Each mode is `"off"`, `"log"`, `"mask"` or `"block"`. Add your own with `[[dlp.pattern]]`:
+`name` (rule `dlp-<name>`), `regex`, `mode`, e.g. Uzbek passport numbers
+`regex = '\b[A-Z]{2}\d{7}\b'`.
+
 ## `[alert]`
 
 Alerts on this node's traffic and machinery, sent to Telegram, Slack or a webhook. Every node

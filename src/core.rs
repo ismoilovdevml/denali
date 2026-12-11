@@ -56,6 +56,8 @@ pub enum Category {
     Trap,
     IpReputation,
     Custom,
+    /// Sensitive data in a response (card numbers, keys, error traces): see `dlp`.
+    DataLeak,
 }
 
 impl Category {
@@ -79,6 +81,7 @@ impl Category {
             Category::Trap => "trap",
             Category::IpReputation => "ip_reputation",
             Category::Custom => "custom",
+            Category::DataLeak => "data_leak",
         }
     }
 }

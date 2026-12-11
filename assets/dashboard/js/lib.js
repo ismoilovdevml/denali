@@ -164,10 +164,10 @@ export const CATEGORY = {
   ssrf: 'SSRF', ssti: 'Template injection', jndi: 'JNDI / Log4Shell', xxe: 'XXE', nosqli: 'NoSQL injection',
   protocol: 'Protocol violation', scanner: 'Scanner', bot: 'Automation', ai_crawler: 'AI crawler',
   prompt_injection: 'Prompt injection', rate_limit: 'Rate limit', trap: 'Trap path', ip_reputation: 'Banned / deny list',
-  custom: 'Custom rule',
+  custom: 'Custom rule', data_leak: 'Data leak (response)',
 };
 export const catLabel = (c) => CATEGORY[c] || String(c || 'Other').replace(/_/g, ' ');
-const GROUP_OF = { sqli: 'exploit', xss: 'exploit', rce: 'exploit', lfi: 'exploit', ssrf: 'exploit', ssti: 'exploit', jndi: 'exploit', xxe: 'exploit', nosqli: 'exploit', protocol: 'exploit', prompt_injection: 'exploit', ai_crawler: 'ai', bot: 'automation', rate_limit: 'automation', scanner: 'scanner', trap: 'scanner', ip_reputation: 'other', custom: 'other' };
+const GROUP_OF = { sqli: 'exploit', xss: 'exploit', rce: 'exploit', lfi: 'exploit', ssrf: 'exploit', ssti: 'exploit', jndi: 'exploit', xxe: 'exploit', nosqli: 'exploit', protocol: 'exploit', prompt_injection: 'exploit', ai_crawler: 'ai', bot: 'automation', rate_limit: 'automation', scanner: 'scanner', trap: 'scanner', ip_reputation: 'other', custom: 'other', data_leak: 'other' };
 export const groupOf = (c) => GROUP_OF[c] || 'other';
 export const GROUPS = [['exploit', 'Exploits'], ['ai', 'AI crawlers'], ['automation', 'Automation'], ['scanner', 'Scanners'], ['other', 'Other']];
 export const ACTION_LABEL = { block: 'Blocked', challenge: 'Challenged', log: 'Logged', allow: 'Allowed' };

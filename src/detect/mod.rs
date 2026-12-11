@@ -7,6 +7,7 @@
 
 mod b64;
 mod body;
+pub use body::decode_bytes;
 mod extract;
 mod lfi;
 mod misc;

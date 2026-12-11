@@ -43,6 +43,8 @@ pub struct AppState {
     pub intel: Arc<crate::intel::Intel>,
     /// GraphQL limits and OpenAPI schemas (`[api]`).
     pub apisec: ArcSwap<crate::apisec::ApiSec>,
+    /// Response data-loss prevention (`[dlp]`).
+    pub dlp: ArcSwap<crate::dlp::Dlp>,
     /// Endpoints seen in the traffic (`[api] discovery`).
     pub apis: crate::apisec::discovery::Catalog,
     /// Every version of the console overrides, oldest first (see [`OverridesVersion`]).
@@ -100,6 +102,7 @@ impl AppState {
         let detect = detect::Engine::new(&cfg.detect);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let apisec = crate::apisec::ApiSec::compile(&cfg.api)?;
+        let dlp = crate::dlp::Dlp::compile(&cfg.dlp)?;
         let state_dir = crate::persist::state_dir(&cfg);
         let bot = bot::BotGuard::with_state_dir(&cfg.bot, state_dir.as_deref());
         let audit = audit::Auditor::new(&cfg.audit)?;
@@ -155,6 +158,7 @@ impl AppState {
             me: std::sync::OnceLock::new(),
             intel: Arc::new(crate::intel::Intel::default()),
             apisec: ArcSwap::from_pointee(apisec),
+            dlp: ArcSwap::from_pointee(dlp),
             apis: crate::apisec::discovery::Catalog::default(),
             history_lines: AtomicUsize::new(
                 hist_path
@@ -283,6 +287,7 @@ impl AppState {
         self.overrides.lock().apply(&mut cfg);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let apisec = crate::apisec::ApiSec::compile(&cfg.api)?;
+        let dlp = crate::dlp::Dlp::compile(&cfg.dlp)?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         // Validate the sign-in providers before anything is swapped.
         let token = cfg.admin.resolve_token()?;
@@ -293,6 +298,7 @@ impl AppState {
             .store(Arc::new(detect::Engine::new(&cfg.detect)));
         self.rules.store(Arc::new(rules));
         self.apisec.store(Arc::new(apisec));
+        self.dlp.store(Arc::new(dlp));
         self.apis.set_capacity(if cfg.api.discovery {
             cfg.api.discovery_capacity
         } else {

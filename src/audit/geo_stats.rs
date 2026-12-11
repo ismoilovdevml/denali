@@ -38,7 +38,7 @@ pub fn category_group(c: Category) -> usize {
         Category::AiCrawler => 1,
         Category::Bot | Category::RateLimit => 2,
         Category::Scanner | Category::Trap => 3,
-        Category::IpReputation | Category::Custom => 4,
+        Category::IpReputation | Category::Custom | Category::DataLeak => 4,
     }
 }
 
