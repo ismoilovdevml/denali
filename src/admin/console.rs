@@ -43,6 +43,7 @@ pub fn posture(st: &AppState) -> Value {
     let hmac = st.audit.audit_info()["alg"] == "hmac-sha256";
     let geo = st.geo.load().enabled();
     let mode_block = st.mode() == crate::core::Mode::Block;
+    let (h_tracked, h_cap, h_capped) = st.audit.host_fill().unwrap_or((0, 0, false));
     let tls_upstream = cfg.tls.is_none()
         && !cfg.server.trusted_proxies.is_empty()
         && st.upstream_tls_seen_ms().is_some();
@@ -124,6 +125,22 @@ pub fn posture(st: &AppState) -> Value {
             geo,
             5,
             "Add [geoip] country_db / asn_db to denali.toml.",
+        ),
+        // Not scored: a full host table loses per-host detail, not protection.
+        (
+            "hosts",
+            if h_cap == 0 {
+                "Per-host statistics are off (audit.host_capacity = 0)".to_string()
+            } else if h_capped {
+                format!(
+                    "Host table full ({h_tracked} of {h_cap}): further hosts are counted as (other)"
+                )
+            } else {
+                format!("Per-host statistics: {h_tracked} of {h_cap} hosts")
+            },
+            !h_capped,
+            0,
+            "Raise [audit] host_capacity (about 80 KB per host) and reload.",
         ),
         if tls_upstream {
             (

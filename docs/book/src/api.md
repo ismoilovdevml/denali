@@ -316,7 +316,8 @@ would block or challenge) and `would_let_through` (flagged requests an allow rul
 ## Filtering by host
 
 Statistics are also kept per host (Host header, port and case ignored; `audit.host_capacity`, default
-128 hosts, further hosts in one `(other)` aggregate). Every read endpoint takes the same `host`
+1,024 hosts; when the table is full a host idle for 15 minutes makes room, else further hosts go to
+one `(other)` aggregate). Every read endpoint takes the same `host`
 parameter the console's host filter uses:
 
 | Endpoint | With `host=app.example.com` |

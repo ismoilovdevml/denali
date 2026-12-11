@@ -21,9 +21,10 @@ function rangeTotals(st) {
   const span = { '1h': 3600e3, '24h': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 }[range];
   const covered = st.now_ms - st.since_ms >= 2 * span;
   if (covered && range === '1h') {
+    // The previous hour from the day series (1-minute buckets, 5-minute ones for one host).
     const m = st.series['1m'];
-    const n = m.requests.length;
-    prev = { req: sum(m.requests.slice(n - 120, n - 60)), blk: sum(m.blocked.slice(n - 120, n - 60)), mon: sum((m.monitored || []).slice(n - 120, n - 60)) };
+    const n = m.requests.length, per = Math.max(1, Math.round(3600e3 / m.step_ms));
+    prev = { req: sum(m.requests.slice(n - 2 * per, n - per)), blk: sum(m.blocked.slice(n - 2 * per, n - per)), mon: sum((m.monitored || []).slice(n - 2 * per, n - per)) };
   } else if (covered && range === '24h') {
     const m = st.series['1h'];
     const n = m.requests.length;
@@ -261,8 +262,10 @@ export function render(root, ctx) {
     renderTop(st);
     renderMap(st);
     hostsCard.update(st);
-    const s10 = st.series['10s'].requests;
-    parts.eps.textContent = `${(s10.length > 1 ? s10[s10.length - 2] / 10 : 0).toFixed(1)} req/s`;
+    // The last full bucket of the hour series (10 s; 30 s for one host).
+    const s10 = st.series['10s'];
+    const r = s10.requests;
+    parts.eps.textContent = `${(r.length > 1 ? r[r.length - 2] / (s10.step_ms / 1000) : 0).toFixed(1)} req/s`;
   }
 
   function renderPosture(st) {

@@ -400,9 +400,11 @@ impl Default for GeoStats {
     fn default() -> Self {
         Self {
             countries: (0..CC_SLOTS).map(|_| OnceLock::new()).collect(),
-            points: DashMap::new(),
+            // Few shards: located points and ASN names are written on hostile events only, and
+            // every per-host aggregate carries a GeoStats (the default shard count costs ~8 KB each).
+            points: DashMap::with_shard_amount(16),
             category_names: std::array::from_fn(|_| OnceLock::new()),
-            asn_names: DashMap::new(),
+            asn_names: DashMap::with_shard_amount(16),
             dropped: AtomicU64::new(0),
         }
     }

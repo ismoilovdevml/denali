@@ -4,9 +4,11 @@
 //! "which site?". Every request is also counted in a per-host [`Stats`] (totals, categories, status
 //! classes, series, top-N tables, latency) so the console can show a "Top hosts" table and filter
 //! every page by host. Memory is bounded: at most `audit.host_capacity` hosts are tracked one by
-//! one (exact `[[route]]` host names are admitted past the cap); traffic for any further host, for
-//! a Host header that is not a host name, is counted in one `(other)` aggregate. Each tracked host
-//! costs roughly 150 KB (mostly the time series), allocated when the host is first seen.
+//! one (exact `[[route]]` host names are admitted past the cap). When the table is full, a new host
+//! takes the place of the quietest host idle for [`IDLE_EVICT_MS`] (at most one swap a second, so
+//! random Host headers cannot turn every request into a table scan); when none is idle, the new
+//! host and Host headers that are not host names are counted in one `(other)` aggregate. Each
+//! tracked host costs roughly 80 KB (mostly the time series), allocated when it is first seen.
 //!
 //! **Route templates.** REST paths carry ids (`/api/v1/items/796`, `/api/v1/items/877`, ...). For
 //! "Most targeted paths" they are grouped by [`route_template`] (`/api/v1/items/{id}`) per host, and
@@ -21,15 +23,19 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 /// Aggregate for hosts beyond the cap and Host headers that are not host names.
 pub const OTHER_HOST: &str = "(other)";
 /// Requests without a Host header (HTTP/1.0).
 pub const NO_HOST: &str = "(none)";
-/// Default `audit.host_capacity`.
-pub const DEFAULT_HOST_CAPACITY: usize = 128;
+/// Default `audit.host_capacity`: about 80 MB when every slot is used.
+pub const DEFAULT_HOST_CAPACITY: usize = 1024;
+/// A tracked host idle this long can make room for a new one when the table is full.
+pub const IDLE_EVICT_MS: u64 = 15 * 60 * 1000;
+/// At most one eviction per this interval.
+const EVICT_EVERY_MS: u64 = 1000;
 /// Top-N table capacity inside one host's aggregate.
 pub const HOST_TOP_CAP: usize = 128;
 /// Hosts not seen for this long are dropped when statistics are reloaded.
@@ -316,10 +322,12 @@ pub struct HostEntry {
 }
 
 impl HostEntry {
-    fn new() -> Self {
+    /// `now_ms` counts as the last sighting, so a host that was just added is never the idle one
+    /// evicted before its first request is counted.
+    fn new(now_ms: u64) -> Self {
         Self {
             stats: Stats::scoped(HOST_TOP_CAP),
-            last_ms: AtomicU64::new(0),
+            last_ms: AtomicU64::new(now_ms),
         }
     }
 
@@ -338,28 +346,77 @@ pub struct HostSnap {
 
 /// Bounded per-host aggregates.
 pub struct HostStats {
-    cap: usize,
+    cap: AtomicUsize,
     map: DashMap<String, Arc<HostEntry>>,
     other: OnceLock<Arc<HostEntry>>,
     /// Exact host names from `[[route]] hosts`: tracked even when the table is full.
     reserved: ArcSwap<Vec<String>>,
     /// A host had to be counted in `(other)` because the table was full.
     capped: AtomicBool,
+    /// Hosts counted in `(other)` because the table was full (requests).
+    overflow: AtomicU64,
+    /// Hosts that gave their place to a new one.
+    evicted: AtomicU64,
+    last_evict_ms: AtomicU64,
 }
 
 impl HostStats {
     pub fn new(cap: usize) -> Self {
         Self {
-            cap,
+            cap: AtomicUsize::new(cap),
             map: DashMap::new(),
             other: OnceLock::new(),
             reserved: ArcSwap::from_pointee(Vec::new()),
             capped: AtomicBool::new(false),
+            overflow: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+            last_evict_ms: AtomicU64::new(0),
         }
     }
 
     pub fn capacity(&self) -> usize {
-        self.cap
+        self.cap.load(Relaxed)
+    }
+
+    /// New limit (reload). A lower one is reached by evicting idle hosts as new ones arrive.
+    pub fn set_capacity(&self, cap: usize) {
+        if self.cap.swap(cap, Relaxed) != cap {
+            self.capped.store(false, Relaxed);
+        }
+    }
+
+    /// Drop the quietest host idle for [`IDLE_EVICT_MS`] (not a `[[route]]` host) to make room.
+    /// At most once per [`EVICT_EVERY_MS`]; false when nothing was dropped.
+    fn evict_idle(&self, now_ms: u64) -> bool {
+        let last = self.last_evict_ms.load(Relaxed);
+        if now_ms < last + EVICT_EVERY_MS
+            || self
+                .last_evict_ms
+                .compare_exchange(last, now_ms, Relaxed, Relaxed)
+                .is_err()
+        {
+            return false;
+        }
+        let reserved = self.reserved.load();
+        let victim = self
+            .map
+            .iter()
+            .filter(|e| e.value().last_ms() + IDLE_EVICT_MS <= now_ms)
+            .filter(|e| {
+                reserved
+                    .binary_search_by(|h| h.as_str().cmp(e.key()))
+                    .is_err()
+            })
+            .min_by_key(|e| (e.value().stats.total(), e.value().last_ms()))
+            .map(|e| e.key().clone());
+        match victim {
+            Some(k) => {
+                self.map.remove(&k);
+                self.evicted.fetch_add(1, Relaxed);
+                true
+            }
+            None => false,
+        }
     }
 
     pub fn tracked(&self) -> usize {
@@ -380,30 +437,36 @@ impl HostStats {
     }
 
     fn other(&self) -> &Arc<HostEntry> {
-        self.other.get_or_init(|| Arc::new(HostEntry::new()))
+        self.other.get_or_init(|| Arc::new(HostEntry::new(0)))
     }
 
     /// The aggregate `key` is counted in (inserting it when there is room).
     fn entry(&self, key: &str) -> Arc<HostEntry> {
+        self.entry_at(key, crate::core::now_ms(), true)
+    }
+
+    fn entry_at(&self, key: &str, now_ms: u64, may_evict: bool) -> Arc<HostEntry> {
         if key == OTHER_HOST {
             return self.other().clone();
         }
         if let Some(e) = self.map.get(key) {
             return e.clone();
         }
-        if self.map.len() >= self.cap
+        if self.map.len() >= self.capacity()
             && self
                 .reserved
                 .load()
                 .binary_search_by(|h| h.as_str().cmp(key))
                 .is_err()
+            && !(may_evict && self.evict_idle(now_ms))
         {
             self.capped.store(true, Relaxed);
+            self.overflow.fetch_add(1, Relaxed);
             return self.other().clone();
         }
         self.map
             .entry(key.to_string())
-            .or_insert_with(|| Arc::new(HostEntry::new()))
+            .or_insert_with(|| Arc::new(HostEntry::new(now_ms)))
             .clone()
     }
 
@@ -438,6 +501,11 @@ impl HostStats {
         })
     }
 
+    /// (tracked, capacity, a host went to `(other)` because the table was full).
+    pub fn fill(&self) -> (usize, usize, bool) {
+        (self.map.len(), self.capacity(), self.capped.load(Relaxed))
+    }
+
     /// Tracked hosts, busiest first (at most `n`), and the `(other)` aggregate.
     pub fn json(&self, n: usize) -> Value {
         let mut rows: Vec<(u64, String, Value)> = self
@@ -457,8 +525,10 @@ impl HostStats {
         json!({
             "hosts": rows.into_iter().take(n).map(|r| r.2).collect::<Vec<_>>(),
             "tracked": self.map.len(),
-            "capacity": self.cap,
+            "capacity": self.capacity(),
             "capped": self.capped.load(Relaxed),
+            "overflow_requests": self.overflow.load(Relaxed),
+            "evicted": self.evicted.load(Relaxed),
             "other": other,
         })
     }
@@ -493,7 +563,8 @@ impl HostStats {
         // Busiest first, so the cap keeps the hosts that matter.
         v.sort_by_key(|s| std::cmp::Reverse(s.stats.actions.iter().sum::<u64>()));
         for s in v {
-            let e = self.entry(host_key(&s.host).as_ref());
+            // No evictions while restoring: the busiest hosts come first and keep their places.
+            let e = self.entry_at(host_key(&s.host).as_ref(), s.last_ms, false);
             e.stats.restore(&s.stats, now_ms);
             e.last_ms.fetch_max(s.last_ms, Relaxed);
         }
@@ -543,6 +614,49 @@ pub(crate) fn test_event(ip: &str, host: &str, path: &str, action: Action) -> Ev
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_table_swaps_out_an_idle_host() {
+        let h = HostStats::new(2);
+        let t0 = 10_000_000u64;
+        let busy = h.entry_at("busy.example.com", t0, true);
+        for _ in 0..5 {
+            busy.stats.observe(&test_event(
+                "10.0.0.1",
+                "busy.example.com",
+                "/",
+                Action::Allow,
+            ));
+        }
+        let quiet = h.entry_at("quiet.example.com", t0, true);
+        quiet.stats.observe(&test_event(
+            "10.0.0.1",
+            "quiet.example.com",
+            "/",
+            Action::Allow,
+        ));
+        // Full, nobody idle yet: the newcomer goes to (other).
+        let e = h.entry_at("new1.example.com", t0 + 1000, true);
+        assert!(Arc::ptr_eq(&e, h.other()));
+        assert_eq!(h.json(10)["capped"], true);
+        // 15 minutes later both are idle: the quieter one makes room.
+        let later = t0 + IDLE_EVICT_MS + 5_000;
+        let e = h.entry_at("new2.example.com", later, true);
+        assert!(!Arc::ptr_eq(&e, h.other()));
+        assert!(h.map.contains_key("busy.example.com"));
+        assert!(!h.map.contains_key("quiet.example.com"));
+        // At most one swap a second.
+        let e = h.entry_at("new3.example.com", later + 10, true);
+        assert!(Arc::ptr_eq(&e, h.other()));
+        let j = h.json(10);
+        assert_eq!(j["evicted"], 1);
+        assert_eq!(j["overflow_requests"], 2);
+        // A reload can raise the limit.
+        h.set_capacity(3);
+        let e = h.entry_at("new3.example.com", later + 20, true);
+        assert!(!Arc::ptr_eq(&e, h.other()));
+        assert_eq!(h.json(10)["capacity"], 3);
+    }
 
     #[test]
     fn hosts_are_bounded_with_other() {

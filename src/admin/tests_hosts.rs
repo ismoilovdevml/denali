@@ -149,7 +149,10 @@ async fn stats_events_export_and_report_filter_by_host() {
     // /api/hosts lists every tracked host for the picker (viewer role is enough).
     let hs = get(format!("{base}/api/hosts")).await.json();
     assert_eq!(hs["hosts"].as_array().unwrap().len(), 2);
-    assert_eq!(hs["capacity"], 128);
+    assert_eq!(
+        hs["capacity"],
+        crate::audit::host_stats::DEFAULT_HOST_CAPACITY
+    );
     assert_eq!(
         crate::auth::required_action("GET", "/api/hosts"),
         crate::auth::Action::Read

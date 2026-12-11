@@ -63,7 +63,9 @@ pub struct AuditConfig {
     /// Max distinct keys tracked per top-N table (IPs, paths, rules, user agents, JA4).
     pub top_capacity: usize,
     /// Hosts (Host headers) with their own statistics for the console's host filter and "Top
-    /// hosts". Further hosts are counted together as `(other)`. About 150 KB each. 0 = off.
+    /// hosts". When the table is full, a host idle for 15 minutes makes room for a new one; else
+    /// the new host is counted in `(other)`. About 80 KB each once seen. 0 = off. Changing it
+    /// takes effect on reload (raising and lowering; a lower limit evicts idle hosts over time).
     pub host_capacity: usize,
     /// Replace credentials in queries and finding evidence before events are kept anywhere
     /// (ring, live feed, disk, sinks, exports). See [`redact`].
@@ -841,10 +843,18 @@ impl Auditor {
         if let Some(h) = &self.stats.per_host {
             let hosts: Vec<String> = cfg.routes.iter().flat_map(|r| r.hosts.clone()).collect();
             h.set_reserved(&hosts);
+            if cfg.audit.host_capacity > 0 {
+                h.set_capacity(cfg.audit.host_capacity);
+            }
         }
     }
 
     /// Tracked hosts, busiest first (`GET /api/hosts`). None when per-host statistics are off.
+    /// Fill of the per-host table: (tracked, capacity, full). None when per-host statistics are off.
+    pub fn host_fill(&self) -> Option<(usize, usize, bool)> {
+        self.stats.per_host.as_ref().map(|h| h.fill())
+    }
+
     pub fn hosts_json(&self, limit: usize) -> Option<serde_json::Value> {
         self.stats.per_host.as_ref().map(|h| h.json(limit))
     }

@@ -34,6 +34,7 @@ export function hostPicker({ onChange }) {
   const sel = h('select', { class: 'hostpick-sel', 'aria-label': 'Host filter: show data for one host or all hosts' });
   const el = h('label', { class: 'hostpick glass-dark' }, icon('map', 16), sel);
   let hosts = [];
+  let full = null;
   let off = false;
   let view = null;
 
@@ -42,10 +43,16 @@ export function hostPicker({ onChange }) {
     const all = sc ? `My hosts (${sc.join(', ')})` : hosts.length ? `All hosts (${fmtNum(hosts.length)})` : 'All hosts';
     const opts = [h('option', { value: '', text: all })];
     const names = new Set();
-    for (const r of hosts) {
-      names.add(r.host);
-      opts.push(h('option', { value: r.host, text: `${r.host} · ${fmtNum(r.requests)}` }));
+    const opt = (r) => h('option', { value: r.host, text: `${r.host} · ${fmtNum(r.requests)}` });
+    if (hosts.length > 20) {
+      // Many hosts: the busiest first, then every host A to Z (type to jump).
+      opts.push(h('optgroup', { label: 'Busiest' }, hosts.slice(0, 12).map(opt)));
+      opts.push(h('optgroup', { label: `All ${fmtNum(hosts.length)} hosts, A to Z` }, [...hosts].sort((a, b) => a.host.localeCompare(b.host)).map(opt)));
+      for (const r of hosts) names.add(r.host);
+    } else {
+      for (const r of hosts) { names.add(r.host); opts.push(opt(r)); }
     }
+    if (full) opts.push(h('option', { disabled: true, text: `⚠ Host table full (${fmtNum(full.capacity)}): raise [audit] host_capacity` }));
     // Keep a saved choice visible even before the host has traffic again (after a restart).
     if (store.host && !names.has(store.host)) opts.push(h('option', { value: store.host, text: `${store.host} · no data` }));
     sel.replaceChildren(...opts);
@@ -57,6 +64,7 @@ export function hostPicker({ onChange }) {
     try {
       const r = await api('/api/hosts');
       hosts = (r.hosts || []).filter((x) => x.host !== '(none)' || x.requests > 0);
+      full = r.capped ? r : null;
       off = false;
     } catch (e) {
       if (e.status === 404) { off = true; hosts = []; }
@@ -171,6 +179,8 @@ export function topHostsCard(ctx, { rows = 8, compact = false } = {}) {
     const more = sum.tracked > list.length ? `${fmtInt(sum.tracked)} hosts tracked, top ${list.length} shown` : `${fmtInt(sum.tracked)} host${sum.tracked === 1 ? '' : 's'} tracked`;
     const other = sum.other ? ` · ${fmtNum(sum.other.requests)} requests to further hosts or invalid Host headers are counted as "(other)"` : '';
     foot.textContent = more + (sum.capped ? ` (limit ${fmtInt(sum.capacity)}, [audit] host_capacity)` : '') + other + '.';
+    foot.classList.toggle('warn-t', !!sum.capped);
+    if (sum.capped) foot.textContent += ' The host table is full: raise [audit] host_capacity (about 80 KB per host) and reload.';
   }
   return { el, update };
 }

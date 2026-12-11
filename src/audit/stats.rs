@@ -152,6 +152,34 @@ impl Series {
         }
     }
 
+    /// Put back slots exported from a series with another step (`from_step` ms): each old slot is
+    /// added to the slot its start falls in. Used when a series' resolution changes across versions.
+    pub fn import_from_step(&self, slots: &[(u64, [u64; 4])], from_step: u64, now_ms: u64) {
+        if from_step == self.step_ms || from_step == 0 {
+            return self.import(slots, now_ms);
+        }
+        let mut merged: std::collections::BTreeMap<u64, [u64; 4]> = Default::default();
+        for (e, v) in slots {
+            let m = merged.entry(e * from_step / self.step_ms).or_default();
+            for i in 0..4 {
+                m[i] += v[i];
+            }
+        }
+        self.import(&merged.into_iter().collect::<Vec<_>>(), now_ms);
+    }
+
+    /// Like [`Self::import_from_step`] for the monitored counts.
+    pub fn import_monitored_from_step(&self, slots: &[(u64, u64)], from_step: u64, now_ms: u64) {
+        if from_step == self.step_ms || from_step == 0 {
+            return self.import_monitored(slots, now_ms);
+        }
+        let mut merged: std::collections::BTreeMap<u64, u64> = Default::default();
+        for (e, m) in slots {
+            *merged.entry(e * from_step / self.step_ms).or_default() += m;
+        }
+        self.import_monitored(&merged.into_iter().collect::<Vec<_>>(), now_ms);
+    }
+
     /// Put exported slots back (only those still inside the window ending at `now_ms`).
     pub fn import(&self, slots: &[(u64, [u64; 4])], now_ms: u64) {
         let n = self.slots.len() as u64;
@@ -267,7 +295,9 @@ pub struct Histogram {
     sum: AtomicU64,
     max: AtomicU64,
     life: Fine,
-    window: [Fine; 2],
+    /// Two 5-minute generations for recent percentiles; None in a light histogram (per host),
+    /// which then reports its lifetime percentiles as recent ones.
+    window: Option<Box<[Fine; 2]>>,
 }
 
 pub struct Quantiles {
@@ -287,7 +317,15 @@ impl Histogram {
             sum: AtomicU64::new(0),
             max: AtomicU64::new(0),
             life: Fine::new(),
-            window: [Fine::new(), Fine::new()],
+            window: Some(Box::new([Fine::new(), Fine::new()])),
+        }
+    }
+
+    /// Without the recent window: a third of the memory, for per-host aggregates.
+    pub fn light(bounds: &'static [f64], scale: f64) -> Self {
+        Self {
+            window: None,
+            ..Self::new(bounds, scale)
         }
     }
 
@@ -306,8 +344,11 @@ impl Histogram {
         self.max.fetch_max(internal, Relaxed);
         let fi = fine_index(internal);
         self.life.buckets[fi].fetch_add(1, Relaxed);
+        let Some(window) = &self.window else {
+            return;
+        };
         let gen_ = now_ms / WINDOW_MS + 1; // +1 so epoch 0 means "never used"
-        let w = &self.window[(gen_ % 2) as usize];
+        let w = &window[(gen_ % 2) as usize];
         let cur = w.epoch.load(Relaxed);
         if cur != gen_
             && cur < gen_
@@ -357,9 +398,12 @@ impl Histogram {
     }
 
     pub fn recent(&self, now_ms: u64) -> Quantiles {
+        let Some(window) = &self.window else {
+            return self.lifetime();
+        };
         let g = now_ms / WINDOW_MS + 1;
         let mut c = vec![0u64; FINE_BUCKETS];
-        for w in &self.window {
+        for w in window.iter() {
             let e = w.epoch.load(Relaxed);
             if e == g || e + 1 == g {
                 for (i, b) in w.buckets.iter().enumerate() {
@@ -663,6 +707,20 @@ pub const UPSTREAM_BOUNDS: &[f64] = &[
     1.0, 2.5, 5.0, 10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0,
 ];
 
+/// Step of a saved series by name, for snapshots that predate `series_steps`.
+fn default_step(name: &str) -> u64 {
+    match name {
+        "10s" => 10_000,
+        "1m" => 60_000,
+        "1h" => 3_600_000,
+        "1d" => 86_400_000,
+        _ => 0,
+    }
+}
+
+/// Bucket of the 24-hour series inside a per-host aggregate.
+pub const HOST_DAY_STEP_MS: u64 = 300_000;
+
 pub struct Stats {
     /// Start of the data: process start, or the first start recorded in a loaded snapshot.
     started_ms: AtomicU64,
@@ -752,7 +810,7 @@ impl Stats {
             low_signal: AtomicU64::new(0),
             hints: AtomicU64::new(0),
             service: AtomicU64::new(0),
-            services: TopK::new(256),
+            services: topk(256),
             actions: Default::default(),
             monitored: AtomicU64::new(0),
             findings: AtomicU64::new(0),
@@ -760,8 +818,19 @@ impl Stats {
             category_names: std::array::from_fn(|_| OnceLock::new()),
             status: Default::default(),
             bytes_in: AtomicU64::new(0),
-            s10: Series::new(10_000, 360),
-            m1: Series::new(60_000, 1440),
+            // One host's last hour is kept in 30-second buckets (120 instead of 360).
+            s10: if scoped {
+                Series::new(30_000, 120)
+            } else {
+                Series::new(10_000, 360)
+            },
+            // One host's day is kept in 5-minute buckets (288 instead of 1,440): a tracked host then
+            // costs about half the memory, so many more hosts fit.
+            m1: if scoped {
+                Series::new(HOST_DAY_STEP_MS, (86_400_000 / HOST_DAY_STEP_MS) as usize)
+            } else {
+                Series::new(60_000, 1440)
+            },
             h1: Series::new(3_600_000, 168),
             d1: Series::new(86_400_000, 30),
             ips: topk(top_cap),
@@ -773,8 +842,16 @@ impl Stats {
             countries: topk(top_cap.min(512)),
             asns: topk(top_cap),
             geo: Default::default(),
-            waf: Histogram::new(WAF_BOUNDS, 1.0),
-            upstream: Histogram::new(UPSTREAM_BOUNDS, 1000.0),
+            waf: if scoped {
+                Histogram::light(WAF_BOUNDS, 1.0)
+            } else {
+                Histogram::new(WAF_BOUNDS, 1.0)
+            },
+            upstream: if scoped {
+                Histogram::light(UPSTREAM_BOUNDS, 1000.0)
+            } else {
+                Histogram::new(UPSTREAM_BOUNDS, 1000.0)
+            },
             per_host: None,
             routes: None,
             networks: None,
@@ -1049,6 +1126,8 @@ pub struct StatsSnap {
     pub bytes_in: u64,
     /// Series by step: "10s", "1m", "1h", "1d" -> (epoch, [requests, blocked, challenged, logged]).
     pub series: std::collections::BTreeMap<String, Vec<(u64, [u64; 4])>>,
+    /// Bucket length (ms) of each saved series; missing in older snapshots (then the name's step).
+    pub series_steps: std::collections::BTreeMap<String, u64>,
     /// Top-N tables by name -> (key, count, last_ms).
     pub top: std::collections::BTreeMap<String, Vec<(String, u64, u64)>>,
     pub waf: HistSnap,
@@ -1112,6 +1191,11 @@ impl Stats {
                 .iter()
                 .map(|(k, s)| (k.to_string(), s.export(now_ms)))
                 .collect(),
+            series_steps: self
+                .series_all()
+                .iter()
+                .map(|(k, s)| (k.to_string(), s.step_ms()))
+                .collect(),
             top: self
                 .tables()
                 .iter()
@@ -1169,11 +1253,16 @@ impl Stats {
         }
         self.bytes_in.fetch_add(s.bytes_in, Relaxed);
         for (k, series) in self.series_all() {
+            let from_step = s
+                .series_steps
+                .get(k)
+                .copied()
+                .unwrap_or_else(|| default_step(k));
             if let Some(v) = s.series.get(k) {
-                series.import(v, now_ms);
+                series.import_from_step(v, from_step, now_ms);
             }
             if let Some(v) = s.series_monitored.get(k) {
-                series.import_monitored(v, now_ms);
+                series.import_monitored_from_step(v, from_step, now_ms);
             }
         }
         for (k, t) in self.tables() {
