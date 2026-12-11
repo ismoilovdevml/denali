@@ -140,7 +140,7 @@ it follows the largest `inspect_body_bytes` here, so compressed bodies get the s
 | `score` | `0` | Added to the anomaly score when the rule matches. |
 | `enabled` | unset | `false` disables the rule |
 | `methods` | `[]` | HTTP methods |
-| `hosts` | `[]` | host names (`*.` wildcards) |
+| `hosts` | `[]` | host names; `*` is one or more characters anywhere (`*.example.uz`, `stage-*`) |
 | `paths` | `[]` | Glob patterns on the normalised path; `*` matches any run of characters. |
 | `case_insensitive` | `false` | Match `paths` and `path_regex` ignoring ASCII case. |
 | `path_regex` | unset | regex on the decoded path |
@@ -153,6 +153,13 @@ it follows the largest `inspect_body_bytes` here, so compressed bodies get the s
 | `countries` | `[]` | ISO country codes (needs [geoip]); unknown country never matches. |
 | `asns` | `[]` | Autonomous system numbers (needs [geoip] asn_db). |
 | `feeds` | `[]` | Threat feeds (`[[intel.feed]]` names) that must list the client IP; any one matches. |
+| `not_methods` | `[]` | the rule does not match these methods |
+| `not_hosts` | `[]` | ...nor these hosts (patterns as in `hosts`) |
+| `not_paths` | `[]` | ...nor these paths (globs as in `paths`) |
+| `not_countries` | `[]` | matches only when the country is known and **not** one of these: `paths = ["/admin*"]`, `not_countries = ["UZ"]` blocks the admin panel from abroad without catching internal clients that have no location |
+| `not_asns` | `[]` | matches only when the ASN is known and not one of these |
+| `not_feeds` | `[]` | does not match when any of these threat feeds lists the client |
+| `headers_missing` | `[]` | headers that must be absent, e.g. `methods = ["POST"]`, `headers_missing = ["origin", "referer"]` |
 | `staged_until_ms` | unset | Staged rollout: until this time (Unix ms) the rule's block or challenge, and its score, apply only to `staged_percent` of clients; for the others the match is logged with score 0 and the message starts with `[staged, logged only]`. Afterwards the rule applies to everyone. |
 | `staged_percent` | `0` | Share of clients (0-100) the action applies to while staged, chosen by a hash of the rule id and client IP, so a client gets the same outcome every time and on every node. 0 = log only. |
 

@@ -60,6 +60,24 @@ pub struct RuleConfig {
     pub asns: Vec<u32>,
     /// Threat feeds (`[[intel.feed]]` names) that must list the client IP; any one matches.
     pub feeds: Vec<String>,
+    /// Exceptions: the rule does not match these methods, hosts, paths (globs), known countries,
+    /// ASNs or feeds. A request whose country (or ASN) is unknown never matches `not_countries`
+    /// (`not_asns`): "admin from outside UZ" must not catch internal clients without a location.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_methods: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_hosts: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_paths: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_countries: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_asns: Vec<u32>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_feeds: Vec<String>,
+    /// Headers that must be absent (e.g. a POST without `origin` and `referer`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub headers_missing: Vec<String>,
     /// Staged rollout: until this time (Unix ms) the rule's block or challenge applies only to
     /// `staged_percent` of clients (chosen by IP, so a client sees the same outcome every time);
     /// for the others the match is only logged, with score 0. Afterwards the rule applies fully.
@@ -92,8 +110,24 @@ struct Rule {
     countries: Vec<String>,
     asns: Vec<u32>,
     feeds: Vec<String>,
+    not_methods: Vec<String>,
+    not_hosts: Vec<String>,
+    not_paths: Vec<Regex>,
+    not_countries: Vec<String>,
+    not_asns: Vec<u32>,
+    not_feeds: Vec<String>,
+    headers_missing: Vec<String>,
     staged_until_ms: Option<u64>,
     staged_percent: u8,
+}
+
+/// A rule's host entry: exact, or a pattern with `*` (see [`crate::config::host_glob_matches`]).
+fn host_entry_matches(entry: &str, host: &str) -> bool {
+    if entry.contains('*') {
+        crate::config::host_glob_matches(entry, host)
+    } else {
+        entry == host
+    }
 }
 
 /// Stable 0-99 bucket of a client for a rule's staged rollout.
@@ -234,6 +268,33 @@ impl RuleSet {
                 countries: r.countries.iter().map(|c| c.to_ascii_uppercase()).collect(),
                 asns: r.asns.clone(),
                 feeds: r.feeds.iter().map(|f| f.to_ascii_lowercase()).collect(),
+                not_methods: r
+                    .not_methods
+                    .iter()
+                    .map(|m| m.to_ascii_uppercase())
+                    .collect(),
+                not_hosts: r
+                    .not_hosts
+                    .iter()
+                    .map(|h| crate::net::host::normalized_host(h))
+                    .collect(),
+                not_paths: r
+                    .not_paths
+                    .iter()
+                    .map(|g| glob_to_regex(g, r.case_insensitive))
+                    .collect::<anyhow::Result<_>>()?,
+                not_countries: r
+                    .not_countries
+                    .iter()
+                    .map(|c| c.to_ascii_uppercase())
+                    .collect(),
+                not_asns: r.not_asns.clone(),
+                not_feeds: r.not_feeds.iter().map(|f| f.to_ascii_lowercase()).collect(),
+                headers_missing: r
+                    .headers_missing
+                    .iter()
+                    .map(|h| h.to_ascii_lowercase())
+                    .collect(),
                 staged_until_ms: r.staged_until_ms,
                 staged_percent: r.staged_percent.min(100),
                 id,
@@ -320,13 +381,25 @@ impl Rule {
         if !self.methods.is_empty() && !self.methods.iter().any(|m| m == req.method.as_str()) {
             return false;
         }
-        if !self.hosts.is_empty() {
+        if self.not_methods.iter().any(|m| m == req.method.as_str()) {
+            return false;
+        }
+        if !self.hosts.is_empty() || !self.not_hosts.is_empty() {
             let host = crate::net::host::normalized_host(req.host());
-            if !self.hosts.contains(&host) {
+            if !self.hosts.is_empty() && !self.hosts.iter().any(|e| host_entry_matches(e, &host)) {
+                return false;
+            }
+            if self.not_hosts.iter().any(|e| host_entry_matches(e, &host)) {
                 return false;
             }
         }
         if !self.paths.is_empty() && !self.paths.iter().any(|p| p.is_match(path)) {
+            return false;
+        }
+        if self.not_paths.iter().any(|p| p.is_match(path)) {
+            return false;
+        }
+        if self.headers_missing.iter().any(|h| req.header(h).is_some()) {
             return false;
         }
         if let Some(re) = &self.path_regex
@@ -362,6 +435,25 @@ impl Rule {
                 Some(c) if self.countries.contains(c) => {}
                 _ => return false,
             }
+        }
+        if !self.not_countries.is_empty() {
+            match &geo.country {
+                Some(c) if !self.not_countries.contains(c) => {}
+                _ => return false,
+            }
+        }
+        if !self.not_asns.is_empty() {
+            match geo.asn {
+                Some(a) if !self.not_asns.contains(&a) => {}
+                _ => return false,
+            }
+        }
+        if geo
+            .intel
+            .iter()
+            .any(|t| self.not_feeds.iter().any(|f| f.eq_ignore_ascii_case(t)))
+        {
+            return false;
         }
         if !self.feeds.is_empty()
             && !geo
@@ -441,6 +533,108 @@ mod tests {
             &GeoInfo::default(),
         );
         assert_eq!(out.action, None);
+    }
+
+    #[test]
+    fn exceptions_narrow_a_rule() {
+        let cfg: Vec<RuleConfig> = toml::from_str::<toml::Table>(
+            r#"
+            [[rule]]
+            id = "admin-abroad"
+            action = "block"
+            paths = ["/admin*", "/bitrix/admin*"]
+            not_paths = ["/admin/health"]
+            not_countries = ["uz"]
+            not_hosts = ["stage-*"]
+            not_methods = ["options"]
+            [[rule]]
+            id = "post-no-origin"
+            action = "log"
+            methods = ["POST"]
+            hosts = ["*.example.uz"]
+            headers_missing = ["Origin", "referer"]
+            "#,
+        )
+        .unwrap()["rule"]
+            .clone()
+            .try_into()
+            .unwrap();
+        let rs = RuleSet::compile(&cfg, &AccessConfig::default()).unwrap();
+        let geo = |cc: Option<&str>| GeoInfo {
+            country: cc.map(str::to_string),
+            ..Default::default()
+        };
+        let run =
+            |method: &str, host: &str, path: &str, cc: Option<&str>, hdrs: &[(&str, &str)]| {
+                let m: http::Method = method.parse().unwrap();
+                let u: http::Uri = path.parse().unwrap();
+                let mut h = http::HeaderMap::new();
+                h.insert("host", host.parse().unwrap());
+                for (k, v) in hdrs {
+                    h.insert(
+                        http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                        v.parse().unwrap(),
+                    );
+                }
+                rs.evaluate(&view("8.8.8.8", &m, &u, &h), path, &geo(cc))
+                    .action
+            };
+        assert_eq!(
+            run("GET", "app.example.uz", "/admin/users", Some("DE"), &[]),
+            Some(Action::Block)
+        );
+        assert_eq!(
+            run("GET", "app.example.uz", "/bitrix/admin/", Some("DE"), &[]),
+            Some(Action::Block)
+        );
+        // Each exception lifts it.
+        assert_eq!(
+            run("GET", "app.example.uz", "/admin/users", Some("UZ"), &[]),
+            None
+        );
+        assert_eq!(
+            run("GET", "app.example.uz", "/admin/users", None, &[]),
+            None,
+            "unknown country is not 'outside UZ'"
+        );
+        assert_eq!(
+            run("GET", "app.example.uz", "/admin/health", Some("DE"), &[]),
+            None
+        );
+        assert_eq!(
+            run(
+                "GET",
+                "stage-app.example.uz",
+                "/admin/users",
+                Some("DE"),
+                &[]
+            ),
+            None
+        );
+        assert_eq!(
+            run("OPTIONS", "app.example.uz", "/admin/users", Some("DE"), &[]),
+            None
+        );
+        // headers_missing and host patterns.
+        assert_eq!(
+            run("POST", "pay.example.uz", "/api/transfer", Some("UZ"), &[]),
+            Some(Action::Log)
+        );
+        assert_eq!(
+            run(
+                "POST",
+                "pay.example.uz",
+                "/api/transfer",
+                Some("UZ"),
+                &[("origin", "https://pay.example.uz")]
+            ),
+            None
+        );
+        assert_eq!(
+            run("POST", "example.uz", "/api/transfer", Some("UZ"), &[]),
+            None,
+            "*.example.uz is subdomains only"
+        );
     }
 
     #[test]
