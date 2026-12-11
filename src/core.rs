@@ -212,6 +212,9 @@ pub struct Forensics {
     pub resp_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resp_type: Option<String>,
+    /// Threat feeds that list the client IP (`[[intel.feed]]` names).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub intel: Vec<String>,
     /// Request headers in arrival order, as `[name, value]`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub headers: Vec<(String, String)>,

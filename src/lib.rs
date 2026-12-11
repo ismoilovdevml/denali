@@ -12,6 +12,7 @@ pub mod ctl;
 pub mod detect;
 pub mod doctor;
 pub mod geo;
+pub mod intel;
 pub mod logging;
 pub mod metrics;
 pub mod net;

@@ -6,7 +6,7 @@ import { histChart } from '../charts.js';
 import { FKEYS, SCOPE_KEYS, conditions, parseQuery, toQuery, valueLabel, facetBox, outcomeStrip, banIps } from '../investigate.js';
 
 const RANGES = [['15m', '15m', 15 * 60e3], ['1h', '1h', 3600e3], ['6h', '6h', 6 * 3600e3], ['24h', '24h', 86400e3], ['7d', '7d', 7 * 86400e3], ['all', 'All', 0]];
-const FACETS = ['action', 'rule', 'category', 'ip', 'asn', 'country', 'host', 'path', 'status', 'method', 'ja4', 'ua'];
+const FACETS = ['action', 'rule', 'category', 'intel', 'ip', 'asn', 'country', 'host', 'path', 'status', 'method', 'ja4', 'ua'];
 const COLS = [
   ['time', 'Time', true], ['outcome', 'Outcome', true], ['client', 'Client', true], ['network', 'Network', false], ['method', 'Method', false],
   ['request', 'Request', true], ['finding', 'Finding', true], ['status', 'Status', true], ['score', 'Score', true], ['waf', 'WAF time', false], ['ja4', 'JA4', false], ['ua', 'User agent', false],

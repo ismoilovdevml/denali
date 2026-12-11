@@ -1631,3 +1631,59 @@ fn get_path(p: &str) -> String {
         "GET {p} HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nAccept-Language: en\r\nConnection: close\r\n\r\n"
     )
 }
+
+#[tokio::test]
+async fn threat_feeds_tag_block_and_feed_rules() {
+    let dir = std::env::temp_dir().join(format!("denali-e2e-intel-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tor = dir.join("tor.txt");
+    let cloud = dir.join("cloud.json");
+    std::fs::write(&tor, "# exit nodes\n127.0.0.1\n").unwrap();
+    std::fs::write(&cloud, r#"{"prefixes":[{"ip_prefix":"127.0.0.0/8"}]}"#).unwrap();
+    let conf = format!(
+        r#"
+[[intel.feed]]
+name = "tor"
+path = "{}"
+action = "challenge"
+[[intel.feed]]
+name = "cloud"
+path = "{}"
+[[rule]]
+id = "no-cloud-admin"
+action = "block"
+paths = ["/admin*"]
+feeds = ["cloud"]
+"#,
+        tor.display(),
+        cloud.display()
+    );
+    let (addr, state) = spawn_denali(&conf).await;
+    // A browser from a "tor" IP gets the challenge page.
+    let (st, _) = send(addr, &get("/page")).await;
+    assert_eq!(st, 403, "challenged");
+    let ev = state.audit.recent(&denali::audit::EventFilter::default())[0].clone();
+    assert_eq!(ev.action, denali::core::Action::Challenge);
+    assert!(ev.findings.iter().any(|f| f.rule_id == "intel-tor"));
+    assert_eq!(
+        ev.forensics.as_ref().unwrap().intel,
+        vec!["tor".to_string(), "cloud".to_string()]
+    );
+    // The feed condition of a custom rule.
+    send(addr, &get("/admin/x")).await;
+    let f = denali::audit::EventFilter {
+        rule: Some("no-cloud-admin".into()),
+        ..Default::default()
+    };
+    assert_eq!(state.audit.recent(&f).len(), 1);
+    // Searchable by feed.
+    let f = denali::audit::EventFilter {
+        intel: Some("TOR".into()),
+        ..Default::default()
+    };
+    assert_eq!(state.audit.recent(&f).len(), 2);
+    let s = state.intel.status();
+    assert_eq!(s["feeds"][0]["entries"], 1);
+    assert!(s["hits"].as_u64().unwrap() >= 2);
+    let _ = std::fs::remove_dir_all(dir);
+}

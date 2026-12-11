@@ -39,6 +39,8 @@ pub struct AppState {
     upstream_tls_ms: AtomicU64,
     /// This state, for background parts started later (the alert engine on a reload).
     me: std::sync::OnceLock<std::sync::Weak<AppState>>,
+    /// Threat-intelligence feeds (`[[intel.feed]]`).
+    pub intel: Arc<crate::intel::Intel>,
     /// Every version of the console overrides, oldest first (see [`OverridesVersion`]).
     pub history: parking_lot::Mutex<std::collections::VecDeque<OverridesVersion>>,
     history_path: Option<PathBuf>,
@@ -146,6 +148,7 @@ impl AppState {
             cluster: std::sync::OnceLock::new(),
             upstream_tls_ms: AtomicU64::new(0),
             me: std::sync::OnceLock::new(),
+            intel: Arc::new(crate::intel::Intel::default()),
             history_lines: AtomicUsize::new(
                 hist_path
                     .as_deref()
@@ -158,6 +161,11 @@ impl AppState {
         let _ = st.me.set(Arc::downgrade(&st));
         st.start_alerts(&st.cfg.load())?;
         st.schedule_under_attack_end();
+        {
+            let cfg = st.cfg.load();
+            st.intel
+                .configure(&cfg.intel, crate::persist::state_dir(&cfg).as_deref());
+        }
         Ok(st)
     }
 
@@ -275,6 +283,10 @@ impl AppState {
         self.bans.configure(&cfg.bot);
         self.set_mode(cfg.waf.mode);
         self.start_alerts(&cfg)?;
+        if cfg.intel != self.cfg.load().intel {
+            self.intel
+                .configure(&cfg.intel, crate::persist::state_dir(&cfg).as_deref());
+        }
         self.cfg.store(Arc::new(cfg));
         self.base_cfg.store(Arc::new(base));
         Ok(())

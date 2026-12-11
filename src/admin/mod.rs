@@ -429,6 +429,28 @@ impl Admin {
                     ),
                 }
             }
+            (&Method::GET, "/api/intel") => json_ok(&st.intel.status()),
+            (&Method::POST, "/api/intel/refresh") => {
+                #[derive(Deserialize, Default)]
+                struct B {
+                    #[serde(default)]
+                    name: Option<String>,
+                }
+                let b: B = read_json(req).await.unwrap_or_default();
+                match st.intel.refresh_now(b.name.as_deref()).await {
+                    Ok(n) => {
+                        st.audit
+                            .record_admin(
+                                &actor,
+                                "intel_refresh",
+                                json!({ "feed": b.name, "feeds": n }),
+                            )
+                            .await;
+                        json_ok(&st.intel.status())
+                    }
+                    Err(e) => err(StatusCode::BAD_REQUEST, &e),
+                }
+            }
             (&Method::GET, "/api/alerts") => alerts::status(st),
             (&Method::POST, "/api/alerts/test") => alerts::test(st, req, &actor).await,
             (&Method::POST, "/api/alerts/mute") => alerts::mute(st, req, &actor).await,
@@ -1184,6 +1206,7 @@ fn set_condition(f: &mut EventFilter, k: &str, v: Option<String>) {
         "status" => f.status = v,
         "method" => f.method = v,
         "ua" => f.ua = v,
+        "intel" => f.intel = v,
         "min_score" => f.min_score = v.and_then(|x| x.parse().ok()),
         "min_waf_us" => f.min_waf_us = v.and_then(|x| x.parse().ok()),
         "max_waf_us" => f.max_waf_us = v.and_then(|x| x.parse().ok()),

@@ -151,6 +151,7 @@ it follows the largest `inspect_body_bytes` here, so compressed bodies get the s
 | `ja4` | `[]` | JA4 TLS fingerprints (TLS listener only) |
 | `countries` | `[]` | ISO country codes (needs [geoip]); unknown country never matches. |
 | `asns` | `[]` | Autonomous system numbers (needs [geoip] asn_db). |
+| `feeds` | `[]` | Threat feeds (`[[intel.feed]]` names) that must list the client IP; any one matches. |
 
 ## `[detect]`
 
@@ -547,6 +548,43 @@ Personal API tokens (`dnl_...`) bound to an account; see [Admin API and API toke
 | `max_clock_skew_secs` | `60` | Changes stamped further than this in the future are rejected. |
 | `state_file` | unset | Replicated state. Default: `denali-cluster.json` next to the console state file. |
 | `rate_scale` | `"none"` | "none" or "divide" (each node enforces limit / live nodes). See `rate`. |
+
+## `[intel]`
+
+Threat-intelligence IP feeds, downloaded (or read from a file) and refreshed in the background. A
+client IP on a feed is tagged with the feed's name: the tag is in the event
+(`forensics.intel`), searchable (`intel=tor`), usable in custom rules (`feeds = ["tor"]`), and a feed
+can log, challenge or block by itself. The lookup is a binary search over merged ranges. The last
+good copy of every downloaded feed is cached and loaded at startup; a failed refresh keeps the
+previous list. A reload applies new feeds.
+
+Formats are detected: a JSON document contributes every string that is an IP or CIDR anywhere in it
+(the AWS, Google Cloud, Azure, Cloudflare and Fastly range files work as they are); anything else is
+read line by line, the first IP or CIDR of each line, `#` and `;` starting comments (Spamhaus DROP,
+FireHOL `.netset`, the Tor bulk exit list, plain lists).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `cache_dir` | unset | Where downloaded feeds are cached. Default: `intel/` in the state directory. |
+
+### `[[intel.feed]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | Tag and rule name: 1-40 letters, digits, `-`, `_`, `.`. |
+| `url` | unset | Download from here (http or https; up to 5 redirects)... |
+| `path` | unset | ...or read this local file (re-read every refresh). |
+| `refresh_secs` | `86400` | Seconds between refreshes (at least 300). |
+| `action` | unset | Unset = tag only; `"log"`, `"challenge"` or `"block"`. An `[access] allow` entry or an allow rule wins. |
+| `score` | `0` | Anomaly score added to requests from listed IPs. |
+| `max_entries` | `2000000` | Entries read at most (protects memory from a broken download). |
+| `max_mb` | `64` | Largest download, MiB. |
+| `timeout_secs` | `60` | Download timeout. |
+| `ca_file` | unset | PEM file with extra CA certificates for the download. |
+| `enabled` | `true` | |
+
+Check each list's terms of use (Spamhaus DROP and the Tor exit list are free to use; AbuseIPDB and
+most commercial feeds need an API key in the URL, which the console does not show).
 
 ## `[alert]`
 

@@ -19,7 +19,7 @@ pub const MAX_DISTINCT: usize = 5_000;
 /// Fields `facets` can group by.
 pub const FIELDS: &[&str] = &[
     "action", "ip", "country", "asn", "ja4", "host", "path", "rule", "category", "status",
-    "method", "ua",
+    "method", "ua", "intel",
 ];
 
 /// One page of matching events, newest first.
@@ -267,6 +267,13 @@ impl Facets {
                 "status" => c.add(&ev.status.to_string(), ts),
                 "method" => c.add(&ev.method, ts),
                 "ua" => c.add(&crate::core::truncate(&ev.user_agent, 300), ts),
+                "intel" => {
+                    if let Some(fx) = &ev.forensics {
+                        for t in &fx.intel {
+                            c.add(t, ts)
+                        }
+                    }
+                }
                 _ => {}
             }
         }

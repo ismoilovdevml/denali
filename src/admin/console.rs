@@ -772,6 +772,16 @@ fn with_event_view<T>(ev: &Event, f: impl FnOnce(&ReqView, &str, &GeoInfo) -> T)
         country: ev.country.clone(),
         asn: ev.asn,
         as_org: ev.as_org.clone(),
+        intel: ev
+            .forensics
+            .as_ref()
+            .map(|f| {
+                f.intel
+                    .iter()
+                    .map(|s| std::sync::Arc::from(s.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     let norm = crate::net::path::normalize_path(&ev.path);
     f(&view, &norm, &geo)
@@ -960,7 +970,8 @@ pub async fn inspect(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
             body_truncated: limit < b.body.len(),
             tls: None,
         };
-        let geo = st2.geo.load().lookup(client_ip);
+        let mut geo = st2.geo.load().lookup(client_ip);
+        geo.intel = st2.intel.set.load().lookup(client_ip);
         // Same path normalisation and the same decision as the proxy.
         let norm = crate::net::path::normalize_path(&path);
         let t = std::time::Instant::now();

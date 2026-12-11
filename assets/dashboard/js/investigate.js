@@ -25,13 +25,14 @@ export const FKEYS = {
   status: { label: 'Status' },
   method: { label: 'Method' },
   ua: { label: 'User agent' },
+  intel: { label: 'Threat feed' },
   id: { label: 'Event' },
   q: { label: 'Text' },
   min_score: { label: 'Score ≥', op: '>=', word: 'score' },
   min_waf_us: { label: 'WAF µs ≥', op: '>=', word: 'waf_us' },
   max_waf_us: { label: 'WAF µs ≤', op: '<=', word: 'waf_us' },
 };
-const ALIAS = { as: 'asn', network: 'asn', code: 'status', outcome: 'action', cat: 'category', agent: 'ua', user_agent: 'ua', text: 'q', event: 'id', cc: 'country' };
+const ALIAS = { feed: 'intel', as: 'asn', network: 'asn', code: 'status', outcome: 'action', cat: 'category', agent: 'ua', user_agent: 'ua', text: 'q', event: 'id', cc: 'country' };
 /** Parameters that describe the time window and source, not a match condition. */
 export const SCOPE_KEYS = ['range', 'from', 'to', 'source'];
 
@@ -370,6 +371,7 @@ function renderEvent(body, ev) {
       ['JA4', ev.ja4 ? pivot('ja4', ev.ja4) : '—', true],
       ['User agent', ev.user_agent ? pivot('ua', ev.user_agent) : '—', true],
       ev.service ? ['Client class', `Internal service · ${ev.service}`] : null,
+      ev.forensics && (ev.forensics.intel || []).length ? ['Threat feeds', h('span', { class: 'row wrap' }, ev.forensics.intel.map((t) => pivot('intel', t)))] : null,
     ])),
     h('section', null, h('h3', { text: 'Request' }), kv([
       ['Time', `${fmtTime(ev.ts_ms, true)} (${fmtAgo(ev.ts_ms)})`],
@@ -410,7 +412,7 @@ function renderEvent(body, ev) {
 
 // ------------------------------------------------------------------ dossiers
 const DOSSIER_FIELDS = {
-  ip: ['host', 'path', 'rule', 'ja4', 'ua', 'status', 'method'],
+  ip: ['host', 'path', 'rule', 'ja4', 'ua', 'status', 'method', 'intel'],
   asn: ['ip', 'country', 'host', 'path', 'rule', 'ja4', 'ua'],
   country: ['ip', 'asn', 'host', 'path', 'rule', 'ja4'],
   ja4: ['ip', 'asn', 'ua', 'host', 'path', 'rule'],
@@ -418,7 +420,7 @@ const DOSSIER_FIELDS = {
   host: ['ip', 'path', 'rule', 'asn', 'status', 'ja4'],
   path: ['ip', 'host', 'rule', 'asn', 'ua', 'status'],
 };
-const FACET_TITLE = { ip: 'Client IPs', asn: 'Networks', country: 'Countries', ja4: 'JA4 fingerprints', ua: 'User agents', host: 'Hosts', path: 'Paths', rule: 'Rules', status: 'Status codes', method: 'Methods', category: 'Categories', action: 'Outcomes' };
+const FACET_TITLE = { intel: 'Threat feeds', ip: 'Client IPs', asn: 'Networks', country: 'Countries', ja4: 'JA4 fingerprints', ua: 'User agents', host: 'Hosts', path: 'Paths', rule: 'Rules', status: 'Status codes', method: 'Methods', category: 'Categories', action: 'Outcomes' };
 
 /** Open the dossier of an IP, network, country, JA4, host, path or rule. */
 export function openDossier(kind, value) {

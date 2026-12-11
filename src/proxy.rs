@@ -354,7 +354,12 @@ impl Proxy {
         let query = uri.query().unwrap_or("").to_string();
         let norm_path = crate::net::path::normalize_path(&path);
         let now = now_ms();
-        let geo = state.geo.load().lookup(client_ip);
+        let mut geo = state.geo.load().lookup(client_ip);
+        let intel = state.intel.set.load_full();
+        geo.intel = intel.lookup(client_ip);
+        if !geo.intel.is_empty() {
+            state.intel.hits.fetch_add(1, Relaxed);
+        }
         let mut v = Verdict::default();
 
         // Phase 1: everything that needs no body.
@@ -394,6 +399,26 @@ impl Proxy {
                 v.bypass = ro.bypass;
                 v.forced = ro.action;
                 v.findings.extend(ro.findings);
+                // Threat feeds that act by themselves (an allow rule or list wins).
+                if !v.bypass {
+                    for name in &geo.intel {
+                        let Some(fd) = intel.get(name) else { continue };
+                        if fd.action.is_none() && fd.score == 0 {
+                            continue;
+                        }
+                        v.findings.push(Finding {
+                            rule_id: format!("intel-{name}"),
+                            category: Category::IpReputation,
+                            score: fd.score,
+                            location: Location::Connection,
+                            evidence: client_ip.to_string(),
+                            message: format!("IP is on the threat feed {name}"),
+                        });
+                        if let Some(a) = fd.action {
+                            v.forced = Some(v.forced.map_or(a, |cur| cur.max(a)));
+                        }
+                    }
+                }
                 if !v.bypass && v.forced != Some(Action::Block) {
                     let bv = state.bot.check(&view, now);
                     v.findings.extend(bv.findings);
@@ -639,6 +664,7 @@ impl Proxy {
             route: cfg.route_for(&host).map(|i| cfg.routes[i].hosts.join(",")),
             resp_bytes: None,
             resp_type: None,
+            intel: geo.intel.iter().map(|s| s.to_string()).collect(),
             headers: if cfg.audit.capture_headers && (action != Action::Allow || monitored) {
                 capture_headers(&parts.headers)
             } else {

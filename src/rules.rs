@@ -58,6 +58,8 @@ pub struct RuleConfig {
     pub countries: Vec<String>,
     /// Autonomous system numbers (needs [geoip] asn_db).
     pub asns: Vec<u32>,
+    /// Threat feeds (`[[intel.feed]]` names) that must list the client IP; any one matches.
+    pub feeds: Vec<String>,
 }
 
 struct Rule {
@@ -77,6 +79,7 @@ struct Rule {
     ja4: Vec<String>,
     countries: Vec<String>,
     asns: Vec<u32>,
+    feeds: Vec<String>,
 }
 
 #[derive(Debug, Default)]
@@ -201,6 +204,7 @@ impl RuleSet {
                 ja4: r.ja4.clone(),
                 countries: r.countries.iter().map(|c| c.to_ascii_uppercase()).collect(),
                 asns: r.asns.clone(),
+                feeds: r.feeds.iter().map(|f| f.to_ascii_lowercase()).collect(),
                 id,
             });
         }
@@ -319,6 +323,14 @@ impl Rule {
                 _ => return false,
             }
         }
+        if !self.feeds.is_empty()
+            && !geo
+                .intel
+                .iter()
+                .any(|t| self.feeds.iter().any(|f| f.eq_ignore_ascii_case(t)))
+        {
+            return false;
+        }
         if !self.asns.is_empty() {
             match geo.asn {
                 Some(a) if self.asns.contains(&a) => {}
@@ -408,11 +420,13 @@ mod tests {
             country: Some("XX".into()),
             asn: Some(64500),
             as_org: None,
+            intel: vec![],
         };
         let wrong_asn = GeoInfo {
             country: Some("XX".into()),
             asn: Some(1),
             as_org: None,
+            intel: vec![],
         };
         assert_eq!(
             rs.evaluate(&view("8.8.8.8", &m, &u, &h), "/", &hit).action,

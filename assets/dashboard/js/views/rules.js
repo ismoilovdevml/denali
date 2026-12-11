@@ -16,6 +16,7 @@ const FIELDS = [
   ['countries', 'Country', 'is one of', 'list', 'DE, NL'],
   ['asns', 'Network (ASN)', 'is one of', 'list', '64496, 64497'],
   ['ja4', 'JA4 fingerprint', 'is one of', 'list', 't13d1516h2_8daaf6152771_02713d6af862'],
+  ['feeds', 'Threat feed', 'lists the IP', 'list', 'tor, spamhaus-drop'],
 ];
 const fieldOf = (k) => FIELDS.find((f) => f[0] === k);
 
@@ -68,6 +69,7 @@ export function render(root, ctx, params) {
   let lastDry = null; // { key, d } of the last rule dry run, for the two-step confirm
 
   const catalogBox = h('div', { class: 'col gap12' });
+  const intelBox = h('div', { class: 'col gap12' });
   const listBox = h('div', { class: 'col' });
   const exclBox = h('div', { class: 'col gap12' });
   const editor = h('div', { class: 'col gap16' });
@@ -84,6 +86,7 @@ export function render(root, ctx, params) {
     h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Detection exceptions' }), h('p', { class: 'card-sub', text: 'Detection rules skipped on some paths (and hosts), instead of switching a rule off everywhere: [[detect.exclusion]] in denali.toml plus the ones made here. Create one from an event with “Create exception…”.' })), exclBox),
     h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Test a request' }), h('p', { class: 'card-sub', text: 'Runs your custom rules and the detection engine on a request you write. Nothing is sent to the upstream.' })), tester),
     h('section', { class: 'glass card card-in' }, catalogBox),
+    h('section', { class: 'glass card' }, intelBox),
     h('h2', { class: 'section-title', text: 'Rate limits' }), limits,
     h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'IP bans' }), h('p', { class: 'card-sub', text: 'Bans from traps, scanners and rate limits expire on their own. Bans made here are saved and survive restarts.' })), bans));
 
@@ -505,6 +508,50 @@ export function render(root, ctx, params) {
     } catch (e) { toast(e.message, true); }
   }
 
+  // ---------------------------------------------------------------- threat feeds
+  async function drawIntel() {
+    let r;
+    try { r = await api('/api/intel'); } catch (e) { if (e.status !== 401) mount(intelBox, h('p', { class: 'form-err', text: e.message })); return; }
+    const head = h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Threat intelligence feeds' }),
+      h('p', { class: 'card-sub', text: `IP lists downloaded and refreshed in the background ([[intel.feed]]). A listed client is tagged with the feed name (searchable as intel:name, usable as a rule condition) and the feed can log, challenge or block by itself. ${fmtInt(r.hits)} requests from listed IPs since start.` })),
+      r.feeds.length ? h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_policies' }, text: 'Refresh all now', onclick: () => refresh(null) }) : null);
+    if (!r.feeds.length) {
+      mount(intelBox, head, h('pre', { class: 'code', text: `# denali.toml: a few public lists (check each list's terms of use)
+[[intel.feed]]
+name = "spamhaus-drop"            # hijacked netblocks: block
+url = "https://www.spamhaus.org/drop/drop.txt"
+action = "block"
+
+[[intel.feed]]
+name = "tor"                      # Tor exit nodes: tag, challenge or block
+url = "https://check.torproject.org/torbulkexitlist"
+refresh_secs = 3600
+
+[[intel.feed]]
+name = "aws"                      # cloud ranges: tag only, for rules
+url = "https://ip-ranges.amazonaws.com/ip-ranges.json"
+
+[[intel.feed]]
+name = "own-blocklist"
+path = "/etc/denali/blocklist.txt"  # one IP or CIDR per line
+action = "block"` }));
+      return;
+    }
+    mount(intelBox, head, h('div', { class: 'table-wrap' }, h('table', null,
+      h('thead', null, h('tr', null, ['Feed', 'Source', 'Does', 'Entries', 'Updated', 'Problem', ''].map((t) => h('th', { text: t })))),
+      h('tbody', null, r.feeds.map((f) => h('tr', null,
+        h('td', null, ctx.pivot('intel', f.name)),
+        h('td', { class: 'mono small path' }, h('span', { title: f.source || '', text: f.source || '—' })),
+        h('td', null, f.action ? badge(f.action, POLICY_LABEL[f.action]) : h('span', { class: 'badge soft', text: f.score ? `score +${f.score}` : 'tag only' })),
+        h('td', { class: 'num', text: `${fmtInt(f.entries)}${f.ranges && f.ranges !== f.entries ? ` (${fmtInt(f.ranges)} ranges)` : ''}` }),
+        h('td', { class: 'small nowrap', text: f.last_ok_ms ? fmtAgo(f.last_ok_ms) : f.from_cache ? 'from cache' : 'never', title: `every ${fmtDur(f.refresh_secs)}` }),
+        h('td', { class: 'small path' }, f.last_error ? h('span', { class: 'sink-err', title: f.last_error, text: f.last_error }) : h('span', { class: 'muted', text: '—' })),
+        h('td', { class: 'right' }, h('button', { class: 'btn xs', type: 'button', dataset: { need: 'manage_policies' }, text: 'Refresh', onclick: () => refresh(f.name) }))))))));
+  }
+  async function refresh(name) {
+    try { await api('/api/intel/refresh', { method: 'POST', json: name ? { name } : {} }); toast(name ? `${name} refreshed` : 'Feeds refreshed'); drawIntel(); } catch (e) { toast(e.message, true); }
+  }
+
   // ---------------------------------------------------------------- rate limits
   function drawLimits() {
     const rl = data.rate_limits;
@@ -554,7 +601,7 @@ export function render(root, ctx, params) {
 
   api('/api/rules').then((r) => {
     data = r;
-    drawList(); drawEditor(); drawTester(); drawCatalog(); drawLimits(); drawExclusions();
+    drawList(); drawEditor(); drawTester(); drawCatalog(); drawLimits(); drawExclusions(); drawIntel();
     if (params.test) {
       api('/api/events/' + encodeURIComponent(params.test)).then((ev) => drawTester(ev))
         .catch((e) => { if (e.status !== 401) toast(`Event ${params.test}: ${e.message}`, true); });

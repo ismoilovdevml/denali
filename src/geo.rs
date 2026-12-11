@@ -59,6 +59,8 @@ pub struct GeoInfo {
     pub country: Option<String>,
     pub asn: Option<u32>,
     pub as_org: Option<String>,
+    /// Threat feeds listing the IP (`[[intel.feed]]` names).
+    pub intel: Vec<std::sync::Arc<str>>,
 }
 
 #[derive(Default)]

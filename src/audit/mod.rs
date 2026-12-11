@@ -187,6 +187,8 @@ pub struct EventFilter {
     pub status: Option<String>,
     /// HTTP method list, case-insensitive.
     pub method: Option<String>,
+    /// Threat-feed names (any listed), case-insensitive.
+    pub intel: Option<String>,
     /// Case-insensitive substring of the user agent.
     pub ua: Option<String>,
     /// Anomaly score at least this.
@@ -291,6 +293,7 @@ impl EventFilter {
             &self.status,
             &self.method,
             &self.ua,
+            &self.intel,
         ]
         .iter()
         .any(|o| set(o).is_some())
@@ -380,6 +383,14 @@ impl EventFilter {
         }
         if let Some(m) = set(&self.method) {
             cond!(true, list_matches(m, &ev.method));
+        }
+        if let Some(t) = set(&self.intel) {
+            cond!(
+                true,
+                ev.forensics
+                    .as_ref()
+                    .is_some_and(|f| f.intel.iter().any(|x| list_matches(t, x)))
+            );
         }
         if let Some(u) = set(&self.ua) {
             cond!(

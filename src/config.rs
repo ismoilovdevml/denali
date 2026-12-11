@@ -24,6 +24,8 @@ pub struct Config {
     pub log: crate::logging::LogConfig,
     /// Alert rules and notification channels (`[alert]`).
     pub alert: crate::alert::AlertConfig,
+    /// Threat-intelligence IP feeds (`[[intel.feed]]`).
+    pub intel: crate::intel::IntelConfig,
     #[serde(rename = "route")]
     pub routes: Vec<RouteConfig>,
     #[serde(rename = "rule")]
@@ -72,6 +74,7 @@ impl Config {
             anyhow::bail!("set server.upstream or at least one [[route]]");
         }
         self.alert.validate()?;
+        self.intel.validate()?;
         for u in self.server.upstream.iter() {
             crate::net::upstream::parse_target(u, self.server.upstream_http2)?;
         }

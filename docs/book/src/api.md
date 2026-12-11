@@ -143,6 +143,7 @@ parameters; every condition that is set must match. List parameters take a comma
 | `status` | response status codes (`404`) or classes (`4xx`, `5xx`) |
 | `method` | HTTP methods, case-insensitive |
 | `ua` | case-insensitive substring of the user agent |
+| `intel` | threat-feed names listing the client IP (`[[intel.feed]]`) |
 | `min_score` | anomaly score at least this |
 | `min_waf_us`, `max_waf_us` | time spent inside the WAF, in microseconds, at least / at most this |
 | `q` | free text in the path, query, user agent, host, method, event id, client IP, JA4, rule ids, evidence and messages |
@@ -189,6 +190,13 @@ curl -H "Authorization: Bearer $DENALI_TOKEN" \
 
 The console's Events page, its dossiers (IP, network, country, JA4, host, path, rule) and its search
 box are built on these endpoints.
+
+## Threat feeds
+
+`GET /api/intel` (viewer): every `[[intel.feed]]` with `source` (query hidden), `action`, `score`,
+`entries`, `ranges`, `last_ok_ms`, `last_try_ms`, `last_error`, `from_cache`, plus `hits` (requests
+from listed IPs since start). `POST /api/intel/refresh` `{"name": "tor"}` (operator; without `name`:
+every feed) refreshes now.
 
 ## Attack campaigns
 
