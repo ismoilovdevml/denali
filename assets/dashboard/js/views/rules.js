@@ -596,7 +596,17 @@ action = "block"` }));
       rl.paths.map((p) => cardL(p.path, [`${p.rps} requests/s, bursts up to ${p.burst}${p.key && p.key !== 'ip' ? `, per ${p.key.replace(':', ' ')} (requests without it: per IP)` : ', per client IP'}.`, p.methods.length ? `Counts ${p.methods.join(', ')} only.` : 'Counts every method.',
         (rl.path_exempt_networks || []).length ? `Not applied to ${rl.path_exempt_networks.join(', ')}.` : null].filter(Boolean),
         [rl.mode === 'monitor' ? 'Would have been limited' : 'Limited since start', fmtInt(p.limited || 0), p.path.replace(/\*$/, '')])),
-      h('p', { class: 'small muted', text: 'Limits come from [bot] rate_rps, rate_burst, path_limits and path_limit_exempt_networks in denali.toml; switch them on or off in AI Bot Shield.' + (rl.mode === 'monitor' ? ' In monitor mode nothing is refused: the counts show what block mode would have limited.' : '') }));
+      h('p', { class: 'small muted', text: 'Limits come from [bot] rate_rps, rate_burst, path_limits and path_limit_exempt_networks in denali.toml; switch them on or off in AI Bot Shield.' + (rl.mode === 'monitor' ? ' In monitor mode nothing is refused: the counts show what block mode would have limited.' : '') }),
+      storeLine(rl.store));
+  }
+
+  /** [rate_store]: the limits counted across the cluster in Valkey / Redis. */
+  function storeLine(st) {
+    if (!st) return h('p', { class: 'small muted' }, 'Counted per node. With several nodes behind a round-robin balancer, set ', h('code', { text: '[rate_store] url = "redis://…"' }), ' to count each client across all of them.');
+    return h('div', { class: st.healthy ? 'dry' : 'warn-box', role: 'status' },
+      h('b', { text: st.healthy ? 'Counted across the cluster' : 'Shared counters unreachable: each node is applying its own limits' }),
+      h('p', { class: 'small', text: `${st.store} · ${st.window_secs} s window, synced every ${st.sync_ms} ms (round trip ${st.rtt_ms} ms) · ${fmtInt(st.hot_clients)} of ${fmtInt(st.clients)} clients synced · ${fmtInt(st.limited)} limited by the cluster count${st.decided_locally ? ` · ${fmtInt(st.decided_locally)} decided locally` : ''}` }),
+      st.last_error && !st.healthy ? h('p', { class: 'small', text: `Last error ${fmtAgo(st.last_error.ms)}: ${st.last_error.error}` }) : null);
   }
 
   // ---------------------------------------------------------------- bans

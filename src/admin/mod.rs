@@ -1012,6 +1012,29 @@ impl Admin {
             st.started.elapsed().as_secs(),
             env!("CARGO_PKG_VERSION"),
         ));
+        if let Some(d) = st.bot.dist() {
+            let v = d.status();
+            let n = |k: &str| v[k].as_u64().unwrap_or(0);
+            out.push_str(&format!(
+                "# HELP denali_rate_store_healthy 1 when the shared rate-limit store ([rate_store]) answers.
+# TYPE denali_rate_store_healthy gauge
+denali_rate_store_healthy {}
+                 # HELP denali_rate_store_limited_total Requests refused by the cluster-wide count.
+# TYPE denali_rate_store_limited_total counter
+denali_rate_store_limited_total {}
+                 # HELP denali_rate_store_local_total Requests decided by the local limits only (store down or table full).
+# TYPE denali_rate_store_local_total counter
+denali_rate_store_local_total {}
+                 # HELP denali_rate_store_syncs_total Successful sync rounds.
+# TYPE denali_rate_store_syncs_total counter
+denali_rate_store_syncs_total {}
+",
+                u8::from(v["healthy"] == true),
+                n("limited"),
+                n("decided_locally"),
+                n("syncs"),
+            ));
+        }
         let mut r = Response::new(full(Bytes::from(out)));
         r.headers_mut().insert(
             header::CONTENT_TYPE,

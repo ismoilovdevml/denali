@@ -32,6 +32,8 @@ pub struct Config {
     pub dlp: crate::dlp::DlpConfig,
     /// Account-takeover and credential-stuffing detection (`[[ato.endpoint]]`).
     pub ato: crate::ato::AtoConfig,
+    /// Cluster-wide rate limits through Valkey / Redis (`[rate_store]`).
+    pub rate_store: crate::ratestore::RateStoreConfig,
     /// Branded block and challenge pages per host (`[[branding]]`).
     #[serde(rename = "branding")]
     pub branding: Vec<crate::branding::BrandingConfig>,
@@ -84,6 +86,13 @@ impl Config {
         }
         self.alert.validate()?;
         self.intel.validate()?;
+        self.rate_store.validate()?;
+        if self.rate_store.enabled() && self.cluster.rate_scale == crate::cluster::RateScale::Divide
+        {
+            anyhow::bail!(
+                "[rate_store] and cluster.rate_scale = \"divide\" both scale the rate limits for the cluster: use one (rate_store counts exactly, divide only splits the limit)"
+            );
+        }
         for p in &self.detect.packs {
             if !p.eq_ignore_ascii_case("all")
                 && !crate::detect::packs::PACKS

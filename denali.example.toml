@@ -260,6 +260,11 @@ metrics_public = false
 # group = "waf-admins"
 # role = "admin"
 
+# Rate limits counted across all nodes (round-robin balancers): one Valkey / Redis for every node.
+# [rate_store]
+# url = "redis://10.0.0.20:6379/0"
+# password_file = "/etc/denali/redis.pass"
+
 # Several nodes behind one load balancer: bans and console changes replicate (docs/book cluster.md).
 # Every node needs the same bot.challenge_secret and cluster token.
 # [cluster]

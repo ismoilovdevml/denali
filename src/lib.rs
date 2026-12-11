@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod net;
 pub mod persist;
 pub mod proxy;
+pub mod ratestore;
 pub mod rules;
 pub mod server;
 pub mod state;

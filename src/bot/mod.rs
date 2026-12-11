@@ -780,6 +780,8 @@ fn inc(c: &AtomicU64) {
 }
 
 pub struct BotGuard {
+    /// Cluster-wide counters (`[rate_store]`), checked after the local buckets.
+    dist: arc_swap::ArcSwapOption<crate::ratestore::Dist>,
     cfg: ArcSwap<Compiled>,
     ips: IpTable,
     stats: Stats,
@@ -844,6 +846,7 @@ impl BotGuard {
 
     fn with_secret(cfg: &BotConfig, secret: [u8; 32]) -> Self {
         Self {
+            dist: arc_swap::ArcSwapOption::empty(),
             cfg: ArcSwap::from_pointee(Compiled::new(cfg, 1, &secret)),
             ips: IpTable::new(),
             stats: Stats::default(),
@@ -856,6 +859,15 @@ impl BotGuard {
                 seed: rand::random(),
             },
         }
+    }
+
+    /// Use cluster-wide counters (`[rate_store]`) for the rate limits, or stop (None).
+    pub fn set_dist(&self, d: Option<Arc<crate::ratestore::Dist>>) {
+        self.dist.store(d);
+    }
+
+    pub fn dist(&self) -> Option<Arc<crate::ratestore::Dist>> {
+        self.dist.load_full()
     }
 
     /// Hot reload. Counters, client state and the secret survive.
@@ -925,6 +937,7 @@ impl BotGuard {
         }
         let key = client_key(req.client_ip, cfg.ipv6_prefix);
         let path_exempt = c.path_exempt.iter().any(|n| n.contains(&req.client_ip));
+        let dist = self.dist.load_full();
         let gate = self.ips.access(key, now_ms, &c.table, |s, overflow| {
             if !overflow && s.scanner_flag {
                 s.scanner_flag = false;
@@ -950,6 +963,16 @@ impl BotGuard {
                     s.global.retry_after_secs(rps),
                     None,
                 ));
+            } else if !overflow
+                && let Some(d) = &dist
+                && !d.check(&format!("g:{key}"), d.window_limit(rps, burst), now_ms)
+            {
+                // Within this node's bucket, over the limit counted across the cluster.
+                limited = Some((
+                    format!("{rps} rps, burst {burst}, across the cluster"),
+                    s.global.retry_after_secs(rps).max(1),
+                    None,
+                ));
             } else if cfg.rate_limit_enabled && !path_exempt && !c.limits.is_empty() {
                 if s.path_gen != c.generation {
                     s.path.clear();
@@ -964,6 +987,14 @@ impl BotGuard {
                             && let Some((ok, retry)) =
                                 self.ids.take(i, &id, now_ms, l.rps, l.burst, c.generation)
                         {
+                            let ok = ok
+                                && dist.as_ref().is_none_or(|d| {
+                                    d.check(
+                                        &format!("p:{}:{}:{id}", l.label, l.key.label()),
+                                        d.window_limit(l.rps, l.burst),
+                                        now_ms,
+                                    )
+                                });
                             if !ok {
                                 limited = Some((
                                     format!(
@@ -983,7 +1014,15 @@ impl BotGuard {
                         if s.path.len() < c.limits.len() {
                             s.path.resize(c.limits.len(), Default::default());
                         }
-                        if !s.path[i].take(now_ms, l.rps, l.burst) {
+                        if !s.path[i].take(now_ms, l.rps, l.burst)
+                            || dist.as_ref().is_some_and(|d| {
+                                !d.check(
+                                    &format!("p:{}:{key}", l.label),
+                                    d.window_limit(l.rps, l.burst),
+                                    now_ms,
+                                )
+                            })
+                        {
                             limited = Some((
                                 format!("{}: {} rps, burst {}", l.label, l.rps, l.burst),
                                 s.path[i].retry_after_secs(l.rps),

@@ -128,14 +128,44 @@ the limit becomes N times stricter.
 The automatic ban after `rate_ban_after` rate-limited requests is counted per node and then
 replicated.
 
+### Exact limits with Valkey / Redis (`[rate_store]`)
+
+For a limit that holds per client whatever the balancer does, give every node the same store:
+
+```toml
+[rate_store]
+url = "redis://10.0.0.20:6379/0"       # rediss:// for TLS; valkey:// works too
+password_file = "/etc/denali/redis.pass"
+```
+
+Nothing is added to the request path: each node decides in memory. Requests are counted per client
+in windows of `window_secs` (default 10) and checked against a sliding estimate (the previous
+window weighted by its overlap plus the current one). A client below `local_share` (10 %) of its
+limit on a node stays local; once above, the node adds its new requests to the client's counter in
+the store every `sync_ms` (default 250 ms, one pipelined round trip for all such clients) and reads
+back the total of every node. The limit `rps` / `burst` becomes `max(rps × window_secs, burst)`
+per window, so the sustained rate across the cluster is `rps`; each node's own token buckets keep
+shaping bursts. `path_limits` work the same way, per identity when they have a `key`.
+
+Measured on two nodes behind round-robin, one client at 20 requests/s for 30 s with
+`rate_rps = 2`, `rate_burst = 10`: per-node limits let 138 through (4.6/s), `[rate_store]` 75
+(2.5/s: the 2/s limit plus the initial burst). Store round trip 0.3 ms on the same host.
+
+If the store stops answering, the shared check pauses and every node applies its own limits (log
+line, console, `denali_rate_store_healthy 0` in `/metrics`); it resumes on its own. Keys are
+`denali:rl:{<sha256 of limit and client>}:<window>` with a TTL of two windows: no IP addresses,
+API keys or session ids are stored. One Valkey / Redis (or one behind Sentinel or a TCP proxy) is
+supported; Redis Cluster redirects are not followed. `[rate_store]` replaces `rate_scale =
+"divide"`; the two cannot be set together.
+
 ## Limits
 
 These are deliberate: replicating them would put a network round trip on the request path.
 
-- **Rate-limit counters are not global.** Each node counts only the requests it sees. `divide`
-  approximates a cluster-wide limit for an evenly spreading load balancer; it is not an exact
-  global counter, and a client the balancer sends mostly to one node gets up to that node's share
-  only. Use IP-hash balancing with `none` when a limit must be exact per client.
+- **Rate-limit counters are not global without `[rate_store]`.** Each node counts only the
+  requests it sees. `divide` approximates a cluster-wide limit for an evenly spreading load
+  balancer; it is not an exact global counter. Use `[rate_store]` (above), or IP-hash balancing
+  with `none`, when a limit must hold per client.
 - **One-time use of challenge solutions is per node.** A solved proof-of-work challenge can be
   redeemed once per node: the "already used" record is not replicated, so the same solution can be
   redeemed again on each other node within its validity window (at most N passes per solve for N

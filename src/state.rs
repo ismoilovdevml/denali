@@ -180,6 +180,7 @@ impl AppState {
         st.reports
             .load(st.overrides_path.as_deref().and_then(|p| p.parent()));
         st.start_alerts(&st.cfg.load())?;
+        st.configure_rate_store(&st.cfg.load());
         st.schedule_under_attack_end();
         st.apis.set_capacity(if st.cfg.load().api.discovery {
             st.cfg.load().api.discovery_capacity
@@ -192,6 +193,32 @@ impl AppState {
                 .configure(&cfg.intel, crate::persist::state_dir(&cfg).as_deref());
         }
         Ok(st)
+    }
+
+    /// Cluster-wide rate limits (`[rate_store]`): start, replace (config changed) or stop.
+    fn configure_rate_store(&self, cfg: &Config) {
+        let cur = self.bot.dist();
+        if !cfg.rate_store.enabled() {
+            if cur.is_some() {
+                self.bot.set_dist(None);
+                tracing::info!("rate_store off: rate limits are per node");
+            }
+            return;
+        }
+        if cur.as_ref().is_some_and(|d| *d.config() == cfg.rate_store) {
+            return;
+        }
+        let d = Arc::new(crate::ratestore::Dist::new(&cfg.rate_store));
+        match crate::ratestore::start(&d) {
+            Ok(()) => {
+                tracing::info!(store = %d.status()["store"], window_secs = cfg.rate_store.window_secs, "rate limits counted across the cluster");
+                self.bot.set_dist(Some(d));
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "rate_store could not start: rate limits stay per node");
+                self.bot.set_dist(None);
+            }
+        }
     }
 
     /// Start the alert engine when `[alert]` has rules or channels, or hand it a new config.
@@ -324,6 +351,7 @@ impl AppState {
         self.bans.configure(&cfg.bot);
         self.set_mode(cfg.waf.mode);
         self.start_alerts(&cfg)?;
+        self.configure_rate_store(&cfg);
         if cfg.intel != self.cfg.load().intel {
             self.intel
                 .configure(&cfg.intel, crate::persist::state_dir(&cfg).as_deref());

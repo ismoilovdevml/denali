@@ -620,6 +620,7 @@ pub fn rules(st: &AppState) -> Value {
             "ban_after": b.rate_ban_after,
             "ban_secs": b.rate_ban_secs,
             "limited": st.bot.stats()["rate_limited"],
+            "store": st.bot.dist().map(|d| d.status()),
             "bans": st.bot.stats()["rate_limit_bans"],
         },
         "waf": cfg.waf,

@@ -862,6 +862,23 @@ twice; a slot that passed more than an hour before the node noticed it (it was d
 shown as missed. The console's Reports page lists the schedules, the next run and the last outcome,
 with a Send now button (`POST /api/reports/schedules/{name}/send`, operator).
 
+## `[rate_store]`
+
+Rate limits counted across all nodes in Valkey / Redis; see [Cluster](cluster.md#exact-limits-with-valkey--redis-rate_store).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `url` | unset (off) | `redis://[user:password@]host:port/db`, `rediss://` for TLS (`valkey://`, `valkeys://` too). |
+| `username` | unset | ACL user (overrides the URL's). |
+| `password_file` | unset | File with the password (preferred over one in the URL). |
+| `ca_file` | unset | Extra CA certificates (PEM) for `rediss://`. |
+| `key_prefix` | `"denali:rl:"` | Prefix of every key. |
+| `window_secs` | `10` | Counting window; a limit becomes `max(rps × window_secs, burst)` per window. |
+| `sync_ms` | `250` | How often hot clients are synced. |
+| `timeout_ms` | `500` | Budget for a connect or one sync round; beyond it the store counts as down. |
+| `local_share` | `0.1` | A client is synced once it reaches this share of its limit on one node. |
+| `max_keys` | `200000` | Clients tracked per node; beyond it new ones get the local limits only. |
+
 ## `[log]`
 
 Operational log (startup, upstream health, reloads, errors); security events go to `[audit]`.
