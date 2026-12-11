@@ -25,7 +25,8 @@ to the last hash of the previous file; `audit.jsonl.1` is the newest rotated fil
 ## Verify
 
 ```sh
-sudo DENALI_AUDIT_KEY_FILE=/etc/denali/audit.key denali verify-audit /var/lib/denali/audit.jsonl
+sudo denali verify-audit --key-file /etc/denali/audit.key /var/lib/denali/audit.jsonl
+# or: sudo DENALI_AUDIT_KEY_FILE=/etc/denali/audit.key denali verify-audit /var/lib/denali/audit.jsonl
 ```
 
 (`DENALI_AUDIT_KEY=<key>` works too.) Rotated files are followed automatically when you pass the base

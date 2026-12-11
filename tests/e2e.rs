@@ -2128,6 +2128,59 @@ async fn compressed_bodies_get_the_api_and_login_checks_too() {
 }
 
 #[tokio::test]
+async fn tls_details_from_a_trusted_proxy_drive_ja4_rules() {
+    let rule = "[[rule]]\nid = \"bad-ja4\"\naction = \"block\"\nja4 = [\"t13d1516h2_8daaf6152771_02713d6af862\"]\n";
+    let req = |ja4: &str| {
+        format!(
+            "GET /x HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nAccept: text/html\r\nAccept-Language: en\r\nX-Forwarded-For: 198.51.100.7\r\nX-JA4: {ja4}\r\nConnection: close\r\n\r\n"
+        )
+    };
+    // From a trusted proxy with the header configured: the JA4 rule sees it.
+    let (addr, state) = spawn_denali_with(
+        "trusted_proxies = [\"127.0.0.1\"]\nproxy_tls_headers = { ja4 = \"x-ja4\", sni = \"x-tls-sni\" }",
+        rule,
+    )
+    .await;
+    assert_eq!(
+        send(addr, &req("t13d1516h2_8daaf6152771_02713d6af862"))
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        send(addr, &req("t13d1516h2_aaaaaaaaaaaa_bbbbbbbbbbbb"))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send(addr, &req("not-a-ja4")).await.0,
+        200,
+        "malformed value ignored"
+    );
+    let ev = state
+        .audit
+        .recent(&denali::audit::EventFilter {
+            rule: Some("bad-ja4".into()),
+            ..Default::default()
+        })
+        .pop()
+        .unwrap();
+    assert_eq!(
+        ev.ja4.as_deref(),
+        Some("t13d1516h2_8daaf6152771_02713d6af862")
+    );
+    // The header from a client that is not a trusted proxy is ignored.
+    let (addr, _) = spawn_denali_with("proxy_tls_headers = { ja4 = \"x-ja4\" }", rule).await;
+    assert_eq!(
+        send(addr, &req("t13d1516h2_8daaf6152771_02713d6af862"))
+            .await
+            .0,
+        200
+    );
+}
+
+#[tokio::test]
 async fn credential_stuffing_from_one_ip_is_banned() {
     let (addr, state) = spawn_denali(
         "[[ato.endpoint]]\npaths = [\"/badlogin\"]\nmax_users_per_ip = 3\nban_ip_secs = 600\n",

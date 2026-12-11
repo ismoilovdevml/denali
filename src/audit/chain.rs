@@ -441,7 +441,7 @@ pub fn verify_files(files: &[PathBuf], key: Option<&[u8]>) -> std::io::Result<Ch
             };
             match alg {
                 ALG_HMAC if !hasher.has_key() => {
-                    out.bad = fail("record is HMAC-chained: set DENALI_AUDIT_KEY (or DENALI_AUDIT_KEY_FILE) to the audit key".into());
+                    out.bad = fail("record is HMAC-chained: pass the audit key with --key-file <file> (or set DENALI_AUDIT_KEY / DENALI_AUDIT_KEY_FILE)".into());
                     return Ok(out);
                 }
                 ALG_SHA if hasher.has_key() => {

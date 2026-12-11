@@ -256,6 +256,21 @@ pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
+/// `server.proxy_tls_headers`: header names (lower case) of TLS details from a trusted proxy.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyTlsHeaders {
+    pub ja4: Option<String>,
+    pub sni: Option<String>,
+    pub alpn: Option<String>,
+}
+
+impl ProxyTlsHeaders {
+    pub fn is_empty(&self) -> bool {
+        self.ja4.is_none() && self.sni.is_none() && self.alpn.is_none()
+    }
+}
+
 /// One upstream URL or a list of them (round-robin with health checks).
 /// `"http://a"` and `["http://a", "http://b"]` are both accepted.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -362,6 +377,11 @@ pub struct ServerConfig {
     pub listen: Option<String>,
     /// Default upstream, e.g. "http://127.0.0.1:3000", or a list for round-robin.
     /// `h2c://host:port` speaks HTTP/2 with prior knowledge (gRPC).
+    /// Headers a trusted TLS-terminating proxy sets with what it saw of the client's TLS
+    /// (`ja4 = "x-ja4"`, `sni = "x-tls-sni"`, `alpn = "x-tls-alpn"`). Read only from
+    /// `trusted_proxies`, and only when Denali did not terminate TLS itself; JA4 rules, the JA4
+    /// bot signals and JA4 rate keys then work behind the proxy.
+    pub proxy_tls_headers: ProxyTlsHeaders,
     pub upstream: Upstreams,
     /// Hard cap on request body size (bytes); larger requests get 413.
     pub max_body_bytes: usize,
@@ -428,6 +448,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: Some("0.0.0.0:8080".into()),
+            proxy_tls_headers: ProxyTlsHeaders::default(),
             upstream: Upstreams::default(),
             max_body_bytes: 16 * 1024 * 1024,
             inspect_body_bytes: DEFAULT_INSPECT_BODY_BYTES,

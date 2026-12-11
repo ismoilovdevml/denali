@@ -104,7 +104,7 @@ cargo install --locked --git https://github.com/ismoilovdevml/denali --tag v0.1.
 | `denali check -c FILE [--strict] [--json]` | check the config, every file it references and risky settings; no network (see [Troubleshooting](troubleshooting.md)) |
 | `denali doctor -c FILE [--strict] [--json]` | `check` plus read-only live checks: ports, upstreams, IdPs, sinks, audit chain tail, disk, systemd, clock, running instance |
 | `denali inspect TARGET [-X M] [-H 'K: V'] [-d BODY] [-c FILE]` | score one request offline |
-| `denali verify-audit PATH` | verify the audit hash chain (see [Audit log verification](audit.md)) |
+| `denali verify-audit [--key-file FILE] PATH` | verify the audit hash chain; an HMAC chain needs its key (see [Audit log verification](audit.md)) |
 
 Signals: `SIGHUP` reloads the config (same as `systemctl reload denali` and `POST /api/reload`);
 `SIGTERM` / Ctrl-C flushes the audit log and exits.

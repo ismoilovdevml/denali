@@ -98,7 +98,8 @@ const banIp = (ip, reason) => banIps([ip], reason);
 function parseHash() {
   const raw = location.hash.replace(/^#/, '');
   const [name, query] = raw.split('?');
-  const ok = VIEWS[name] && (!VIEWS[name].when || VIEWS[name].when());
+  // Nodes opens from a link even off a cluster (the page says so); other hidden views fall back.
+  const ok = VIEWS[name] && (name === 'nodes' || !VIEWS[name].when || VIEWS[name].when());
   return { name: ok ? name : 'overview', params: Object.fromEntries(new URLSearchParams(query || '')) };
 }
 function navigate(name, params) {

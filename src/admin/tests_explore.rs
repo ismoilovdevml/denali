@@ -355,3 +355,26 @@ async fn campaigns_group_hostile_events() {
     .await;
     assert_eq!(r.status, 400);
 }
+
+#[test]
+fn query_syntax_in_q_becomes_conditions() {
+    let f = super::filter_for_tests(
+        "q=host%3Aapp.example.com%20-ip%3A10.0.0.0%2F8%20score%3E%3D5%20%22union%20select%22%20sqlmap",
+    );
+    assert_eq!(f.host.as_deref(), Some("app.example.com"));
+    assert_eq!(
+        f.exclude.as_ref().unwrap().ip.as_deref(),
+        Some("10.0.0.0/8")
+    );
+    assert_eq!(f.min_score, Some(5));
+    assert_eq!(f.q.as_deref(), Some("union select sqlmap"));
+    // Unknown fields and plain words stay text (a URL with a colon, a time).
+    let f = super::filter_for_tests("q=https%3A%2F%2Fx%20at%2012%3A30");
+    assert_eq!(f.q.as_deref(), Some("https://x at 12:30"));
+    assert!(f.host.is_none());
+    // Only conditions: no text left.
+    let f = super::filter_for_tests("q=status%3A5xx%20rule%3Asqli-*");
+    assert_eq!(f.status.as_deref(), Some("5xx"));
+    assert_eq!(f.rule.as_deref(), Some("sqli-*"));
+    assert!(f.q.is_none());
+}

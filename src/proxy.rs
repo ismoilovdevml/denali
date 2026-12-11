@@ -321,7 +321,7 @@ impl Proxy {
         &self,
         req: Request<Incoming>,
         peer: SocketAddr,
-        tls: Option<Arc<TlsInfo>>,
+        mut tls: Option<Arc<TlsInfo>>,
     ) -> Response<RespBody> {
         let t0 = Instant::now();
         let state = &self.state;
@@ -333,6 +333,10 @@ impl Proxy {
         if peer_trusted && tls.is_none() && forwarded_proto(&parts.headers) == Some("https") {
             // TLS ends at the proxy in front (protection posture reports it as such).
             state.note_upstream_tls();
+        }
+        // TLS details the proxy in front measured (`server.proxy_tls_headers`), from it only.
+        if peer_trusted && tls.is_none() {
+            tls = proxy_tls(&cfg.server.proxy_tls_headers, &parts.headers).map(Arc::new);
         }
         let has_body = !body.is_end_stream();
         let parts_version = parts.version;
@@ -1264,6 +1268,32 @@ fn joined(h: &HeaderMap, name: &str) -> String {
         .join(", ")
 }
 
+/// TLS details sent by a trusted TLS-terminating proxy in the configured headers. Values are
+/// trimmed and capped; a JA4 must look like one (`t13d1516h2_8daaf6152771_02713d6af862`).
+fn proxy_tls(names: &crate::config::ProxyTlsHeaders, h: &HeaderMap) -> Option<TlsInfo> {
+    if names.is_empty() {
+        return None;
+    }
+    let get = |n: &Option<String>, max: usize| {
+        n.as_deref()
+            .and_then(|n| h.get(n))
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= max)
+            .map(str::to_string)
+    };
+    let ja4 = get(&names.ja4, 64).filter(|j| {
+        let b = j.as_bytes();
+        b.len() >= 20
+            && matches!(b[0], b't' | b'q' | b'd')
+            && j.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && j.matches('_').count() == 2
+    });
+    let sni = get(&names.sni, 253).map(|s| s.to_ascii_lowercase());
+    let alpn = get(&names.alpn, 32);
+    (ja4.is_some() || sni.is_some() || alpn.is_some()).then_some(TlsInfo { ja4, sni, alpn })
+}
+
 /// Left-most `X-Forwarded-Proto` value across every header line, if it is `http` or `https`:
 /// the scheme the client used at the first proxy.
 pub(crate) fn forwarded_proto(h: &HeaderMap) -> Option<&'static str> {
@@ -1284,10 +1314,14 @@ pub(crate) fn forwarded_proto(h: &HeaderMap) -> Option<&'static str> {
 }
 
 /// X-Forwarded-For / X-Real-IP / Forwarded / X-Forwarded-Proto for the upstream. From a trusted
-/// proxy the incoming chain is kept and the peer appended, and a valid X-Forwarded-Proto is kept
-/// (a TLS-terminating load balancer talks plain HTTP to Denali); from anyone else the incoming
-/// values are discarded and replaced by what Denali saw, so a client cannot inject a fake origin
-/// or scheme.
+/// proxy the incoming X-Forwarded-For chain is kept and the peer appended, and a valid
+/// X-Forwarded-Proto is kept (a TLS-terminating load balancer talks plain HTTP to Denali); from
+/// anyone else the incoming values are discarded and replaced by what Denali saw, so a client
+/// cannot inject a fake origin or scheme.
+///
+/// `Forwarded` is never passed on: proxies in front (nginx and most load balancers) leave a
+/// client's own `Forwarded: for=...` untouched, so it cannot be trusted. It is rebuilt as one
+/// element from the resolved client address and the same scheme as X-Forwarded-Proto.
 fn set_forwarding_headers(h: &mut HeaderMap, f: &Fwd) {
     let proto = if f.is_tls { "https" } else { "http" };
     let xfp = f
@@ -1299,24 +1333,16 @@ fn set_forwarding_headers(h: &mut HeaderMap, f: &Fwd) {
         HeaderName::from_static("x-forwarded-proto"),
         HeaderValue::from_static(xfp),
     );
-    let elem = format!("for={};proto={proto}", forwarded_node(f.peer));
-    let (xff, fwd) = if f.peer_trusted {
+    let fwd = format!("for={};proto={xfp}", forwarded_node(f.client_ip));
+    let xff = if f.peer_trusted {
         let prev = joined(h, "x-forwarded-for");
-        let prev_fwd = joined(h, "forwarded");
-        (
-            if prev.is_empty() {
-                f.peer.to_string()
-            } else {
-                format!("{prev}, {}", f.peer)
-            },
-            if prev_fwd.is_empty() {
-                elem
-            } else {
-                format!("{prev_fwd}, {elem}")
-            },
-        )
+        if prev.is_empty() {
+            f.peer.to_string()
+        } else {
+            format!("{prev}, {}", f.peer)
+        }
     } else {
-        (f.peer.to_string(), elem)
+        f.peer.to_string()
     };
     for n in ["x-forwarded-for", "x-real-ip", "forwarded"] {
         h.remove(n);
@@ -1947,7 +1973,13 @@ mod tests {
         assert_eq!(h["x-forwarded-for"], "9.9.9.9");
         assert_eq!(h["x-real-ip"], "9.9.9.9");
         assert_eq!(h["forwarded"], "for=9.9.9.9;proto=https");
-        let mut h = hm(&[("x-forwarded-for", "1.1.1.1"), ("forwarded", "for=1.1.1.1")]);
+        // Behind a trusted TLS-terminating proxy: the client's own Forwarded is dropped (the
+        // proxy did not vouch for it) and the element matches X-Forwarded-Proto.
+        let mut h = hm(&[
+            ("x-forwarded-for", "1.1.1.1"),
+            ("x-forwarded-proto", "https"),
+            ("forwarded", "for=6.6.6.6"),
+        ]);
         let f = Fwd {
             client_ip: "1.1.1.1".parse().unwrap(),
             peer: "::1".parse().unwrap(),
@@ -1957,7 +1989,18 @@ mod tests {
         set_forwarding_headers(&mut h, &f);
         assert_eq!(h["x-forwarded-for"], "1.1.1.1, ::1");
         assert_eq!(h["x-real-ip"], "1.1.1.1");
-        assert_eq!(h["forwarded"], "for=1.1.1.1, for=\"[::1]\";proto=http");
+        assert_eq!(h["x-forwarded-proto"], "https");
+        assert_eq!(h["forwarded"], "for=1.1.1.1;proto=https");
+        // IPv6 clients are quoted and bracketed.
+        let mut h = hm(&[]);
+        let f = Fwd {
+            client_ip: "2001:db8::7".parse().unwrap(),
+            peer: "2001:db8::7".parse().unwrap(),
+            peer_trusted: false,
+            is_tls: false,
+        };
+        set_forwarding_headers(&mut h, &f);
+        assert_eq!(h["forwarded"], "for=\"[2001:db8::7]\";proto=http");
     }
 
     #[test]

@@ -27,6 +27,13 @@ function savedCols() {
 }
 
 export function render(root, ctx, params) {
+  // A link's q in the query syntax (#events?q=host:x -ip:10.0.0.0/8) becomes filter chips, as if
+  // typed into the bar: only its free words stay text.
+  if (params.q && /(^|\s)-?[A-Za-z_]+(:|>=|<=|>|<)\S/.test(params.q)) {
+    const { params: p } = parseQuery(params.q);
+    params = { ...params, ...p };
+    if (!p.q) delete params.q;
+  }
   const cond = Object.fromEntries(Object.entries(params).filter(([k]) => !SCOPE_KEYS.includes(k) && k !== 'offset' && (FKEYS[k] || FKEYS[k.replace(/^not_/, '')])));
   const ix = indexInfo();
   const source = params.source === 'audit' ? 'audit' : params.source === 'index' && ix ? 'index' : 'memory';

@@ -71,8 +71,18 @@ enum Cmd {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
-    /// Verify the hash chain of an audit log.
-    VerifyAudit { path: PathBuf },
+    /// Verify the hash chain of an audit log (and its rotated predecessors).
+    ///
+    /// An HMAC-chained log (audit.hmac_key_file set) needs the same key: --key-file <file>, or
+    /// DENALI_AUDIT_KEY (the key) or DENALI_AUDIT_KEY_FILE (a file holding it) in the environment.
+    /// Prints a JSON report; exits 2 when the chain is broken or cannot be checked.
+    VerifyAudit {
+        /// The audit log (e.g. /var/log/denali/audit.jsonl).
+        path: PathBuf,
+        /// File holding the HMAC key (overrides DENALI_AUDIT_KEY / DENALI_AUDIT_KEY_FILE).
+        #[arg(long, value_name = "FILE")]
+        key_file: Option<PathBuf>,
+    },
     /// Manage a running Denali through its admin API (bans, rules, mode, events, tokens...).
     Ctl(denali::ctl::CtlArgs),
 }
@@ -124,8 +134,16 @@ async fn main() -> anyhow::Result<()> {
             data,
             config,
         } => inspect(target, method, headers, data, config),
-        Cmd::VerifyAudit { path } => {
-            let r = audit::verify_file(&path)?;
+        Cmd::VerifyAudit { path, key_file } => {
+            let r = match key_file {
+                Some(k) => {
+                    let raw = std::fs::read(&k)
+                        .map_err(|e| anyhow::anyhow!("--key-file {}: {e}", k.display()))?;
+                    let key = String::from_utf8_lossy(&raw).trim_end().as_bytes().to_vec();
+                    audit::verify_with_key(&path, Some(&key))?
+                }
+                None => audit::verify_file(&path)?,
+            };
             println!("{}", serde_json::to_string_pretty(&r)?);
             if !r.ok {
                 std::process::exit(2);

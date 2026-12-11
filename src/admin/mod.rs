@@ -1100,6 +1100,9 @@ denali_rate_store_syncs_total {}
             secs: u64,
             #[serde(default)]
             reason: String,
+            /// Ban an address in a trusted or service network anyway.
+            #[serde(default)]
+            force: bool,
         }
         fn default_ban_secs() -> u64 {
             3600
@@ -1113,6 +1116,19 @@ denali_rate_store_syncs_total {}
         };
         if b.secs > 10 * 365 * 86400 {
             return err(StatusCode::BAD_REQUEST, "secs too large (0 = permanent)");
+        }
+        // A trusted proxy carries everyone's traffic; a service network is our own servers.
+        if !b.force
+            && let Some(why) = ban_protected(&self.state.cfg.load(), ip)
+        {
+            return json_resp(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": format!("{ip} is {why}: banning it would block that traffic. Send force=true to ban it anyway."),
+                    "protected": why,
+                    "ip": ip,
+                }),
+            );
         }
         let reason = if b.reason.trim().is_empty() {
             "manual ban".to_string()
@@ -1227,6 +1243,41 @@ impl SessionCheck {
 }
 
 /// Every action and whether `role` may perform it (the console greys out the rest).
+/// Why `ip` should not be banned without a second thought, if it should not.
+fn ban_protected(cfg: &crate::config::Config, ip: IpAddr) -> Option<String> {
+    let inside = |list: &[String]| {
+        crate::rules::parse_nets(list)
+            .unwrap_or_default()
+            .iter()
+            .any(|n| n.contains(&ip))
+    };
+    if inside(&cfg.server.trusted_proxies) {
+        return Some(
+            "a trusted proxy (server.trusted_proxies): every client behind it would be blocked"
+                .into(),
+        );
+    }
+    if cfg.admin.trusted_proxies.as_deref().is_some_and(inside) {
+        return Some("a trusted proxy of the admin console (admin.trusted_proxies)".into());
+    }
+    for s in &cfg.bot.service_clients {
+        if inside(&s.networks) {
+            let name = if s.name.trim().is_empty() {
+                "internal service"
+            } else {
+                s.name.trim()
+            };
+            return Some(format!(
+                "in a service-client network ({name}, bot.service_clients)"
+            ));
+        }
+    }
+    if inside(&cfg.bot.trusted_networks) {
+        return Some("in bot.trusted_networks".into());
+    }
+    None
+}
+
 /// What the console may offer: the role's actions, minus the global ones for a host-scoped caller.
 fn permissions(role: auth::Role, scoped: bool) -> Value {
     use auth::Action as A;
@@ -1335,6 +1386,62 @@ pub(crate) fn filter_for_tests(q: &str) -> EventFilter {
     filter_from_query(q)
 }
 
+/// Fields the query syntax knows (`host:x`, `-ip:y`), as in the console's query bar.
+const QUERY_FIELDS: &[&str] = &[
+    "action", "ip", "category", "country", "host", "id", "path", "rule", "asn", "ja4", "status",
+    "method", "ua", "intel",
+];
+
+/// Split free text `q` written in the query syntax (`host:a -ip:10.0.0.0/8 score>=5 "union
+/// select"`) into conditions; what is not a known `field:value` or bound stays free text.
+fn split_query_syntax(q: &str, f: &mut EventFilter, not: &mut EventFilter) -> Option<String> {
+    let mut words = Vec::new();
+    let mut rest = q.trim();
+    while !rest.is_empty() {
+        // One token: a quoted phrase or up to the next space (quotes inside `field:"a b"` too).
+        let mut end = 0;
+        let mut quoted = false;
+        for (i, c) in rest.char_indices() {
+            if c == '"' {
+                quoted = !quoted;
+            } else if c.is_whitespace() && !quoted {
+                break;
+            }
+            end = i + c.len_utf8();
+        }
+        let tok = &rest[..end];
+        rest = rest[end..].trim_start();
+        let (neg, body) = match tok.strip_prefix('-') {
+            Some(b) if b.contains(':') => (true, b),
+            _ => (false, tok),
+        };
+        let unq = |v: &str| v.trim_matches('"').to_string();
+        if let Some((k, v)) = body.split_once(':')
+            && QUERY_FIELDS.contains(&k.to_ascii_lowercase().as_str())
+            && !v.is_empty()
+        {
+            let k = k.to_ascii_lowercase();
+            set_condition(if neg { &mut *not } else { &mut *f }, &k, Some(unq(v)));
+            continue;
+        }
+        let bound = |name: &str| {
+            body.strip_prefix(name)
+                .and_then(|r| r.strip_prefix(">="))
+                .and_then(|n| n.parse::<u64>().ok())
+        };
+        if let Some(n) = bound("score") {
+            f.min_score = Some(n as u32);
+            continue;
+        }
+        if let Some(n) = bound("waf_us") {
+            f.min_waf_us = Some(n);
+            continue;
+        }
+        words.push(tok.trim_matches('"').to_string());
+    }
+    (!words.is_empty()).then(|| words.join(" "))
+}
+
 pub(crate) fn filter_from_query(q: &str) -> EventFilter {
     let mut f = EventFilter::default();
     let mut not = EventFilter::default();
@@ -1347,6 +1454,16 @@ pub(crate) fn filter_from_query(q: &str) -> EventFilter {
             "until_ms" => f.until_ms = v.and_then(|x| x.parse().ok()),
             // Added by the dispatcher for host-scoped callers (user-supplied values are removed).
             scope::PARAM => f.allowed_hosts = Some(scope::parse_param(v.as_deref())),
+            // Free text in the query syntax: its `field:value` parts become conditions.
+            "q" => {
+                if let Some(v) = v {
+                    let text = split_query_syntax(&v, &mut f, &mut not);
+                    f.q = match (f.q.take(), text) {
+                        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+                        (a, b) => a.or(b),
+                    };
+                }
+            }
             k => match k.strip_prefix("not_") {
                 Some(k) => set_condition(&mut not, k, v),
                 None => set_condition(&mut f, k, v),

@@ -6,7 +6,7 @@
 // through h() (textContent / setAttribute), never as HTML.
 import {
   h, mount, icon, api, qs, toast, can, cannotText, copyText, fmtInt, fmtNum, fmtTime, fmtAgo, fmtUs, fmtMs,
-  catLabel, countryName, eventBadge, eventLabel, eventTitle, midTrunc, CATEGORY, ACTION_LABEL, store,
+  catLabel, countryName, eventBadge, eventLabel, eventTitle, midTrunc, CATEGORY, ACTION_LABEL, store, confirmBox,
 } from './lib.js';
 import { histChart } from './charts.js';
 
@@ -241,7 +241,18 @@ export async function banIps(ips, reason) {
   let ok = 0;
   const failed = [];
   for (const ip of ips) {
-    try { await api('/api/bans', { method: 'POST', json: { ip, secs: res.secs, reason: res.reason || 'banned from the console' } }); ok++; } catch (e) { failed.push(`${ip}: ${e.message}`); }
+    const body = { ip, secs: res.secs, reason: res.reason || 'banned from the console' };
+    try {
+      await api('/api/bans', { method: 'POST', json: body });
+      ok++;
+    } catch (e) {
+      // A trusted proxy or one of our own service networks: say what it would break, ask again.
+      if (e.status === 409 && (await confirmBox(`Really ban ${ip}?`, e.message, 'Ban anyway', true))) {
+        try { await api('/api/bans', { method: 'POST', json: { ...body, force: true } }); ok++; } catch (e2) { failed.push(`${ip}: ${e2.message}`); }
+      } else if (e.status !== 409) {
+        failed.push(`${ip}: ${e.message}`);
+      }
+    }
   }
   if (ok) toast(one ? `${ips[0]} is banned (${label})` : `${ok} IPs banned (${label})`);
   if (failed.length) toast(`Ban failed for ${failed.join('; ')}`, true);

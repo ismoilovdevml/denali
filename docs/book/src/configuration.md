@@ -43,7 +43,8 @@ it to the file. With `[cluster]` they are replicated to every node.
 | `inspect_queue_per_ip` | `16` | Large-body inspections one client (IPv6: per /64) may hold, running or queued; beyond it that client gets 503 whatever `inspect_overload` says, so one address cannot fill the queue for everyone. 0 = no per-client cap. |
 | `uninspected_body` | `"block"` | Parseable body (JSON, form, XML, text) larger than `inspect_body_bytes`: `"block"`, `"log"` (forward, logged) or `"allow"`. |
 | `body_override` | `[]` | Per-path `inspect_body_bytes` / `uninspected_body`, see `[[server.body_override]]`. |
-| `trusted_proxies` | `[]` | CIDRs whose X-Forwarded-For / X-Real-IP we trust for the client address. |
+| `trusted_proxies` | `[]` | CIDRs whose X-Forwarded-For / X-Real-IP / X-Forwarded-Proto we trust. The `Forwarded` header is never passed on as received (proxies in front rarely clean a client's own); Denali sends one element built from the resolved client address and the scheme. |
+| `proxy_tls_headers` | `{}` | Behind a TLS-terminating proxy: header names carrying what it saw of the client's TLS, `{ ja4 = "x-ja4", sni = "x-tls-sni", alpn = "x-tls-alpn" }`. Read only from `trusted_proxies` and only when Denali did not terminate TLS; JA4 rules, JA4 bot signals and JA4 rate keys then work. A value that is not a JA4 is ignored. |
 | `upstream_timeout_secs` | `60` | Time to the upstream's response headers. |
 | `upstream_total_timeout_secs` | `0` | Whole upstream exchange including the response body; 0 = no limit (streams, downloads). |
 | `connect_timeout_secs` | `5` | Timeout for opening a connection to an upstream. |

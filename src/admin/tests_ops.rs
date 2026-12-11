@@ -446,3 +446,38 @@ async fn rule_packs_and_staged_rules_from_the_console() {
         409
     );
 }
+
+#[tokio::test]
+async fn trusted_proxies_and_service_networks_need_force_to_ban() {
+    let (st, base, c) = super::tests::start(Some(super::tests::TOKEN), |cfg| {
+        cfg.server.trusted_proxies = vec!["10.0.0.1".into()];
+        cfg.bot.service_clients = vec![crate::bot::ServiceClient {
+            name: "k8s".into(),
+            networks: vec!["172.17.4.0/24".into()],
+            ..Default::default()
+        }];
+    })
+    .await;
+    let (k, v) = super::tests::bearer();
+    let h = [(k, v.as_str()), ("content-type", "application/json")];
+    let ban = |body: &'static str| {
+        let (c, u) = (c.clone(), format!("{base}/api/bans"));
+        async move { super::tests::call(&c, "POST", &u, &h, Some(body)).await }
+    };
+    let r = ban(r#"{"ip":"10.0.0.1","secs":60}"#).await;
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert!(r.body.contains("trusted proxy"), "{}", r.body);
+    let r = ban(r#"{"ip":"172.17.4.123","secs":60}"#).await;
+    assert_eq!(r.status, 409);
+    assert!(r.body.contains("k8s"), "{}", r.body);
+    assert!(st.bans.list().is_empty());
+    // force = true bans anyway; an ordinary address needs nothing.
+    assert_eq!(
+        ban(r#"{"ip":"172.17.4.123","secs":60,"force":true}"#)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(ban(r#"{"ip":"203.0.113.9","secs":60}"#).await.status, 200);
+    assert_eq!(st.bans.list().len(), 2);
+}
