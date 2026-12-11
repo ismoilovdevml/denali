@@ -137,7 +137,7 @@ pub fn report<'a>(events: impl Iterator<Item = &'a Event>, limit: usize) -> Valu
             )
         })
         .collect();
-    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     let n_hosts = rows.len();
     json!({
         "events": total,
