@@ -160,6 +160,12 @@ pub trait Backend: Send + Sync {
 pub struct Dist {
     cfg: RateStoreConfig,
     map: DashMap<String, Entry>,
+    /// Entries in `map` (kept here: `DashMap::len` locks every shard).
+    count: std::sync::atomic::AtomicUsize,
+    /// Keys of the hot entries: a sync visits these, not the whole table.
+    hot: DashMap<String, ()>,
+    /// Window of the last sweep of idle entries (once per window).
+    swept: AtomicU64,
     window_ms: u64,
     target: String,
     healthy: AtomicBool,
@@ -192,6 +198,9 @@ impl Dist {
         Self {
             cfg: cfg.clone(),
             map: DashMap::new(),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            hot: DashMap::new(),
+            swept: AtomicU64::new(0),
             window_ms: cfg.window_secs.max(1) * 1000,
             target,
             healthy: AtomicBool::new(true),
@@ -222,11 +231,23 @@ impl Dist {
         }
         let w = now_ms / self.window_ms;
         let into = (now_ms % self.window_ms) as f64 / self.window_ms as f64;
-        if !self.map.contains_key(key) && self.map.len() >= self.cfg.max_keys {
-            self.local_only.fetch_add(1, Relaxed);
-            return true;
-        }
-        let mut e = self.map.entry(key.to_string()).or_default();
+        // Known clients: no allocation, one shard lock.
+        let mut e = match self.map.get_mut(key) {
+            Some(e) => e,
+            None => {
+                if self.count.load(Relaxed) >= self.cfg.max_keys {
+                    self.local_only.fetch_add(1, Relaxed);
+                    return true;
+                }
+                match self.map.entry(key.to_string()) {
+                    dashmap::Entry::Occupied(o) => o.into_ref(),
+                    dashmap::Entry::Vacant(v) => {
+                        self.count.fetch_add(1, Relaxed);
+                        v.insert(Entry::default())
+                    }
+                }
+            }
+        };
         e.roll(w);
         e.last_ms = now_ms;
         let cur = e.known_cur + e.inflight + e.pending;
@@ -240,6 +261,8 @@ impl Dist {
         e.pending += 1;
         if !e.hot && e.local as f64 >= (limit * self.cfg.local_share).max(1.0) {
             e.hot = true;
+            drop(e);
+            self.hot.insert(key.to_string(), ());
         }
         true
     }
@@ -248,25 +271,41 @@ impl Dist {
     /// dropped.
     fn collect(&self, now_ms: u64) -> Vec<Push> {
         let w = now_ms / self.window_ms;
-        self.map
-            .retain(|_, e| now_ms.saturating_sub(e.last_ms) < 2 * self.window_ms);
-        let mut out = Vec::new();
-        for mut r in self.map.iter_mut() {
-            let e = r.value_mut();
-            e.roll(w);
-            // A hot client is read every round even without new requests: other nodes may add.
-            if !e.hot {
-                continue;
+        // Idle clients go once per window, not on every sync.
+        if self.swept.swap(w, Relaxed) != w {
+            self.map
+                .retain(|_, e| now_ms.saturating_sub(e.last_ms) < 2 * self.window_ms);
+            self.count.store(self.map.len(), Relaxed);
+        }
+        // Snapshot the hot keys first: `check` locks `map` then `hot`, so never hold both here.
+        let keys: Vec<String> = self.hot.iter().map(|k| k.key().clone()).collect();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            let push = match self.map.get_mut(&k) {
+                None => None,
+                Some(mut e) => {
+                    e.roll(w);
+                    // A hot client is read every round even without new requests: other nodes
+                    // may add.
+                    e.hot.then(|| {
+                        let delta = e.pending;
+                        e.inflight += delta;
+                        e.pending = 0;
+                        delta
+                    })
+                }
+            };
+            match push {
+                Some(delta) => out.push(Push {
+                    redis_key: hash_key(&self.cfg.key_prefix, &k),
+                    key: k,
+                    window: w,
+                    delta,
+                }),
+                None => {
+                    self.hot.remove(&k);
+                }
             }
-            let delta = e.pending;
-            e.inflight += delta;
-            e.pending = 0;
-            out.push(Push {
-                redis_key: hash_key(&self.cfg.key_prefix, r.key()),
-                key: r.key().clone(),
-                window: w,
-                delta,
-            });
         }
         out
     }
@@ -321,8 +360,10 @@ impl Dist {
             return;
         }
         let t0 = std::time::Instant::now();
+        // One budget per pipeline round trip.
+        let rounds = pushes.len().div_ceil(PIPELINE).max(1) as u64;
         let r = tokio::time::timeout(
-            Duration::from_millis(self.cfg.timeout_ms),
+            Duration::from_millis(self.cfg.timeout_ms.saturating_mul(rounds)),
             backend.sync(&pushes, 2 * self.window_ms + 1000),
         )
         .await;
@@ -353,7 +394,7 @@ impl Dist {
     }
 
     pub fn status(&self) -> Value {
-        let hot = self.map.iter().filter(|e| e.hot).count();
+        let hot = self.hot.len();
         let err = self.last_error.lock().clone();
         json!({
             "enabled": true,
@@ -361,7 +402,7 @@ impl Dist {
             "healthy": self.healthy.load(Relaxed),
             "window_secs": self.cfg.window_secs,
             "sync_ms": self.cfg.sync_ms,
-            "clients": self.map.len(),
+            "clients": self.count.load(Relaxed),
             "hot_clients": hot,
             "syncs": self.syncs.load(Relaxed),
             "rtt_ms": self.rtt_us.load(Relaxed) as f64 / 1000.0,
@@ -412,11 +453,38 @@ impl Redis {
 
     async fn run(&self, pushes: &[Push], ttl_ms: u64) -> Result<Vec<(u64, u64)>, String> {
         let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            *guard = Some(Conn::connect(&self.target, self.tls.clone()).await?);
-            *self.sha.lock() = None;
+        // The connection is taken out for the exchange and put back only after a complete one.
+        // If this future is dropped mid-way (the caller's timeout), the half-read connection is
+        // dropped with it and the next round connects afresh: a late reply can never be read as
+        // the answer to a later request.
+        let mut c = match guard.take() {
+            Some(c) => c,
+            None => {
+                *self.sha.lock() = None;
+                Conn::connect(&self.target, self.tls.clone()).await?
+            }
+        };
+        let r = self.exchange(&mut c, pushes, ttl_ms).await;
+        if r.is_ok() {
+            *guard = Some(c);
         }
-        let c = guard.as_mut().ok_or("not connected")?;
+        r
+    }
+
+    async fn exchange(
+        &self,
+        c: &mut Conn,
+        pushes: &[Push],
+        ttl_ms: u64,
+    ) -> Result<Vec<(u64, u64)>, String> {
+        // Nothing to count (the probe while the store is down): make sure the server answers.
+        if pushes.is_empty() {
+            return match c.call(&[b"PING"]).await? {
+                Reply::Simple(s) if s == "PONG" => Ok(Vec::new()),
+                Reply::Error(e) => Err(format!("PING: {e}")),
+                _ => Err("PING: unexpected reply".into()),
+            };
+        }
         let cached = self.sha.lock().clone();
         let sha = match cached {
             Some(s) => s,
@@ -432,42 +500,46 @@ impl Redis {
             }
         };
         let ttl = ttl_ms.to_string();
-        let mut buf = Vec::with_capacity(pushes.len() * 128);
-        for p in pushes {
-            let cur = format!("{}:{}", p.redis_key, p.window);
-            let prev = format!("{}:{}", p.redis_key, p.window.saturating_sub(1));
-            let d = p.delta.to_string();
-            resp::encode(
-                &[
-                    b"EVALSHA",
-                    sha.as_bytes(),
-                    b"2",
-                    cur.as_bytes(),
-                    prev.as_bytes(),
-                    d.as_bytes(),
-                    ttl.as_bytes(),
-                ],
-                &mut buf,
-            );
-        }
-        c.send(&buf).await?;
         let mut out = Vec::with_capacity(pushes.len());
         let mut noscript = false;
         let mut first_err = None;
-        for _ in pushes {
-            match c.read().await? {
-                Reply::Array(Some(v)) if v.len() == 2 => {
-                    let n = |r: &Reply| r.as_i64().unwrap_or(0).max(0) as u64;
-                    out.push((n(&v[0]), n(&v[1])));
-                }
-                Reply::Error(e) => {
-                    noscript |= e.starts_with("NOSCRIPT");
-                    first_err.get_or_insert(e);
-                    out.push((0, 0));
-                }
-                _ => {
-                    first_err.get_or_insert("unexpected reply".to_string());
-                    out.push((0, 0));
+        // Pipelines of a bounded size: a flood of clients is several round trips, not one huge
+        // write the server needs long to answer.
+        for chunk in pushes.chunks(PIPELINE) {
+            let mut buf = Vec::with_capacity(chunk.len() * 160);
+            for p in chunk {
+                let cur = format!("{}:{}", p.redis_key, p.window);
+                let prev = format!("{}:{}", p.redis_key, p.window.saturating_sub(1));
+                let d = p.delta.to_string();
+                resp::encode(
+                    &[
+                        b"EVALSHA",
+                        sha.as_bytes(),
+                        b"2",
+                        cur.as_bytes(),
+                        prev.as_bytes(),
+                        d.as_bytes(),
+                        ttl.as_bytes(),
+                    ],
+                    &mut buf,
+                );
+            }
+            c.send(&buf).await?;
+            for _ in chunk {
+                match c.read().await? {
+                    Reply::Array(Some(v)) if v.len() == 2 => {
+                        let n = |r: &Reply| r.as_i64().unwrap_or(0).max(0) as u64;
+                        out.push((n(&v[0]), n(&v[1])));
+                    }
+                    Reply::Error(e) => {
+                        noscript |= e.starts_with("NOSCRIPT");
+                        first_err.get_or_insert(e);
+                        out.push((0, 0));
+                    }
+                    _ => {
+                        first_err.get_or_insert("unexpected reply".to_string());
+                        out.push((0, 0));
+                    }
                 }
             }
         }
@@ -482,16 +554,12 @@ impl Redis {
     }
 }
 
+/// Commands per pipeline (round trip) in one sync.
+const PIPELINE: usize = 1000;
+
 impl Backend for Redis {
     fn sync<'a>(&'a self, pushes: &'a [Push], ttl_ms: u64) -> SyncFuture<'a> {
-        Box::pin(async move {
-            let r = self.run(pushes, ttl_ms).await;
-            if r.is_err() {
-                // Start from a fresh connection next round.
-                *self.conn.lock().await = None;
-            }
-            r
-        })
+        Box::pin(self.run(pushes, ttl_ms))
     }
 }
 
@@ -677,5 +745,114 @@ mod tests {
             })
             .contains("local_share")
         );
+    }
+
+    /// A RESP server: SCRIPT LOAD, PING and EVALSHA (answers `[delta, 0]`). On its first
+    /// connection the first EVALSHA pipeline is answered late (`late`).
+    async fn mock_redis(
+        late: Duration,
+    ) -> (u16, Arc<std::sync::atomic::AtomicUsize>, Arc<AtomicU64>) {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pings = Arc::new(AtomicU64::new(0));
+        let (c2, p2) = (conns.clone(), pings.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((s, _)) = l.accept().await else { return };
+                let n = c2.fetch_add(1, Relaxed);
+                let pings = p2.clone();
+                tokio::spawn(async move {
+                    let mut r = BufReader::new(s);
+                    let mut delayed = n == 0;
+                    loop {
+                        let mut line = String::new();
+                        if r.read_line(&mut line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let argc: usize = line.trim()[1..].parse().unwrap_or(0);
+                        let mut args = Vec::new();
+                        for _ in 0..argc {
+                            let mut l2 = String::new();
+                            r.read_line(&mut l2).await.unwrap();
+                            let len: usize = l2.trim()[1..].parse().unwrap();
+                            let mut b = vec![0u8; len + 2];
+                            r.read_exact(&mut b).await.unwrap();
+                            args.push(String::from_utf8_lossy(&b[..len]).into_owned());
+                        }
+                        let reply = match args[0].as_str() {
+                            "SCRIPT" => "$3\r\nsha\r\n".to_string(),
+                            "PING" => {
+                                pings.fetch_add(1, Relaxed);
+                                "+PONG\r\n".to_string()
+                            }
+                            "EVALSHA" => {
+                                if delayed {
+                                    delayed = false;
+                                    tokio::time::sleep(late).await;
+                                }
+                                // The connection number in the thousands: a reply read off
+                                // the wrong connection shows.
+                                let d: u64 = args[5].parse().unwrap_or(0);
+                                format!("*2\r\n:{}\r\n:0\r\n", n as u64 * 1000 + d)
+                            }
+                            _ => "-ERR unknown\r\n".to_string(),
+                        };
+                        if r.get_mut().write_all(reply.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (port, conns, pings)
+    }
+
+    #[tokio::test]
+    async fn a_late_reply_is_never_read_as_the_answer_to_a_later_round() {
+        let (port, conns, pings) = mock_redis(Duration::from_millis(600)).await;
+        let cfg = RateStoreConfig {
+            url: Some(format!("redis://127.0.0.1:{port}")),
+            timeout_ms: 200,
+            ..Default::default()
+        };
+        let backend = Redis::new(&cfg).unwrap();
+        let d = Dist::new(&cfg);
+        let t0 = 1_800_000_000_000u64;
+        for i in 0..30 {
+            assert!(d.check("g:x", 120.0, t0 + i));
+        }
+        // Round 1: the answer comes after the timeout.
+        d.sync_once(&backend, t0 + 100).await;
+        assert_eq!(d.status()["healthy"], false);
+        // Round 2: 5 more requests; the 30 are sent again with them.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        for i in 0..5 {
+            d.check("g:x", 120.0, t0 + 200 + i);
+        }
+        // While unhealthy check() does not count: push what was restored (30).
+        d.sync_once(&backend, t0 + 300).await;
+        assert_eq!(d.status()["healthy"], true, "{}", d.status());
+        // The total is this round's answer from the second connection (1030), not the late
+        // reply of round 1 (30) read off the reused first connection.
+        assert_eq!(d.map.get("g:x").unwrap().known_cur, 1030);
+        assert_eq!(
+            conns.load(Relaxed),
+            2,
+            "a fresh connection after the timeout"
+        );
+        // A round with nothing to send while down is a PING.
+        let (port, _, pings2) = mock_redis(Duration::ZERO).await;
+        let cfg2 = RateStoreConfig {
+            url: Some(format!("redis://127.0.0.1:{port}")),
+            ..Default::default()
+        };
+        let d2 = Dist::new(&cfg2);
+        d2.healthy.store(false, Relaxed);
+        d2.sync_once(&Redis::new(&cfg2).unwrap(), t0).await;
+        assert_eq!(pings2.load(Relaxed), 1);
+        assert_eq!(d2.status()["healthy"], true);
+        let _ = pings;
     }
 }
