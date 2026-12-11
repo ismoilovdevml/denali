@@ -12,6 +12,7 @@ import { bindApp, openEvent, openDossier, openPanel, closeDrawer, banIps, explor
 const VIEWS = {
   overview: { nav: 'Overview', icon: 'overview', load: () => import('./views/overview.js') },
   events: { nav: 'Events', icon: 'events', load: () => import('./views/events.js') },
+  hosts: { nav: 'Hosts', icon: 'hosts', load: () => import('./views/hosts.js') },
   alerts: { nav: 'Alerts', icon: 'bell', load: () => import('./views/alerts.js'), when: () => !scopedHosts() },
   threatmap: { nav: 'Threat Map', icon: 'map', load: () => import('./views/threatmap.js'), when: () => !scopedHosts() },
   bots: { nav: 'AI Bot Shield', icon: 'bot', load: () => import('./views/bots.js'), when: () => !scopedHosts() },

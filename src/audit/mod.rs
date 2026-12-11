@@ -952,6 +952,15 @@ impl Auditor {
         self.stats.per_host.as_ref().map(|h| h.fill())
     }
 
+    /// [`hosts_json`](Self::hosts_json) with health per host (the host matrix).
+    pub fn hosts_detail_json(&self, limit: usize) -> Option<serde_json::Value> {
+        let since = self.stats.since_ms();
+        self.stats
+            .per_host
+            .as_ref()
+            .map(|h| h.json_detail(limit, now_ms(), since))
+    }
+
     pub fn hosts_json(&self, limit: usize) -> Option<serde_json::Value> {
         self.stats.per_host.as_ref().map(|h| h.json(limit))
     }

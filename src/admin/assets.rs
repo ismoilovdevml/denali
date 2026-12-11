@@ -22,6 +22,7 @@ assets! {
     "js/scopes.js" => "text/javascript; charset=utf-8",
     "js/investigate.js" => "text/javascript; charset=utf-8",
     "js/views/events.js" => "text/javascript; charset=utf-8",
+    "js/views/hosts.js" => "text/javascript; charset=utf-8",
     "js/views/alerts.js" => "text/javascript; charset=utf-8",
     "js/views/apis.js" => "text/javascript; charset=utf-8",
     "js/views/overview.js" => "text/javascript; charset=utf-8",

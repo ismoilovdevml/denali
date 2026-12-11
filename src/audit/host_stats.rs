@@ -586,6 +586,47 @@ impl HostStats {
         (self.map.len(), self.capacity(), self.capped.load(Relaxed))
     }
 
+    /// [`Self::json`] with per-host health for the host matrix: 4xx/5xx counts, WAF and upstream
+    /// latency percentiles (since start), requests in the last hour against the hour before, and
+    /// the anomaly state of requests and hostile traffic.
+    pub fn json_detail(&self, n: usize, now_ms: u64, global_since: u64) -> Value {
+        let mut v = self.json(n);
+        if let Some(rows) = v["hosts"].as_array_mut() {
+            for r in rows {
+                let Some(e) = r["host"]
+                    .as_str()
+                    .and_then(|h| self.map.get(h).map(|e| e.clone()))
+                else {
+                    continue;
+                };
+                let s = &e.stats;
+                let up = s.upstream.lifetime();
+                let waf = s.waf.lifetime();
+                let (_, cols) = s.m1.columns(now_ms);
+                let per = (3_600_000 / s.m1.step_ms().max(1)) as usize;
+                let n = cols.len();
+                let sum = |a: usize, b: usize| -> u64 {
+                    cols[a.min(n)..b.min(n)].iter().map(|c| c[0]).sum()
+                };
+                let last_hour = sum(n.saturating_sub(per), n);
+                let prev_hour = sum(n.saturating_sub(2 * per), n.saturating_sub(per));
+                let (req, bad) =
+                    super::anomaly::judge_series(&s.m1, now_ms, s.since_ms().max(global_since));
+                r["r4xx"] = json!(s.status_count(4));
+                r["r5xx"] = json!(s.status_count(5));
+                r["upstream_p95_ms"] = json!((up.p95 * 100.0).round() / 100.0);
+                r["waf_p95_us"] = json!(waf.p95.round());
+                r["last_hour"] = json!(last_hour);
+                r["prev_hour"] = json!(prev_hour);
+                r["anomaly"] = json!({
+                    "requests": req.state,
+                    "hostile": bad.state,
+                });
+            }
+        }
+        v
+    }
+
     /// Tracked hosts, busiest first (at most `n`), and the `(other)` aggregate.
     pub fn json(&self, n: usize) -> Value {
         let mut rows: Vec<(u64, String, Value)> = self

@@ -470,7 +470,11 @@ impl Admin {
         let resp = match (&method, path) {
             (&Method::GET, "/metrics") => self.metrics(),
             (&Method::GET, "/api/stats") => self.stats(&query, host_scope.as_deref()),
-            (&Method::GET, "/api/hosts") => match st.audit.hosts_json(usize::MAX) {
+            (&Method::GET, "/api/hosts") => match if query.contains("detail=1") {
+                st.audit.hosts_detail_json(usize::MAX)
+            } else {
+                st.audit.hosts_json(usize::MAX)
+            } {
                 Some(mut v) => {
                     if let Some(sc) = &host_scope {
                         scope::retain_hosts(&mut v, sc);
