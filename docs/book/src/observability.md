@@ -121,6 +121,10 @@ in the Helm values); the cluster log agent picks up stdout.
 | `denali_bot_hints_total` | counter | Low-signal bot hints: `bot-suspicion` notices that did not decide the outcome (next to an attack finding, or on a request that went through). Not in `denali_findings_total` |
 | `denali_service_client_requests_total` | counter | Requests from `[[bot.service_clients]]` (the "internal service" class) |
 | `denali_findings_total{category}` | counter | Detection findings by category (`sqli`, `xss`, `rce`, `lfi`, `ssrf`, `bot`, ...). `bot` counts a suspicion score only when it alone blocked or challenged the request (or would have, in monitor mode) |
+| `denali_host_requests_total{host,action}` | counter | Requests per host and final action, for the busiest `audit.metrics_hosts` hosts (default 50) and `(other)` |
+| `denali_host_monitored_total{host}` | counter | Requests monitor mode let through that block mode would have stopped, per host |
+| `denali_host_responses_total{host,class}` | counter | 4xx and 5xx responses per host |
+| `denali_host_rule_hits_total{host,rule}` | counter | Findings per host and rule (each host's ten most frequent rules): "which site is attacked, and by what" |
 | `denali_responses_total{class}` | counter | Responses by status class (`2xx` ... `5xx`); includes Denali's own 403/429/502/503/504 |
 | `denali_waf_latency_microseconds` | histogram | Time spent inside the WAF per request (excludes the upstream) |
 | `denali_upstream_latency_milliseconds` | histogram | Upstream round trip per forwarded request |
@@ -214,3 +218,18 @@ config:
 
 The labels must match your Prometheus Operator's `ruleSelector` / `serviceMonitorSelector`
 (kube-prometheus-stack selects `release: <its release name>` by default).
+
+### Alert on the site under attack
+
+```yaml
+- alert: DenaliHostUnderAttack
+  expr: sum by (host) (rate(denali_host_requests_total{action="block"}[5m])) > 5
+  for: 5m
+  annotations:
+    summary: "{{ $labels.host }}: {{ $value | humanize }} blocked requests per second"
+- alert: DenaliHostUpstream5xx
+  expr: |
+    sum by (host) (rate(denali_host_responses_total{class="5xx"}[5m]))
+      / sum by (host) (rate(denali_host_requests_total[5m])) > 0.05
+  for: 10m
+```

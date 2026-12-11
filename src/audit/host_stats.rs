@@ -501,6 +501,78 @@ impl HostStats {
         })
     }
 
+    /// Prometheus series for the busiest `n` hosts: requests by action, monitored, 4xx/5xx
+    /// responses, and findings of their ten most frequent rules. A host that leaves the table (or the
+    /// top `n`) stops being exported; Prometheus treats its counters as gone.
+    pub fn prometheus(&self, out: &mut String, n: usize) {
+        use std::fmt::Write as _;
+        if n == 0 {
+            return;
+        }
+        let mut rows: Vec<(String, Arc<HostEntry>, u64)> = self
+            .map
+            .iter()
+            .map(|e| (e.key().clone(), e.value().clone(), e.value().stats.total()))
+            .collect();
+        rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+        rows.truncate(n);
+        if let Some(o) = self.other.get().filter(|o| o.stats.total() > 0) {
+            rows.push((OTHER_HOST.to_string(), o.clone(), o.stats.total()));
+        }
+        let esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+        };
+        out.push_str("# HELP denali_host_requests_total Requests by host (the busiest audit.metrics_hosts hosts) and final action.\n# TYPE denali_host_requests_total counter\n");
+        for (h, e, _) in &rows {
+            let c = e.stats.summary_counts();
+            for (a, v) in [
+                ("allow", c.allow),
+                ("log", c.log),
+                ("challenge", c.challenge),
+                ("block", c.block),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "denali_host_requests_total{{host=\"{}\",action=\"{a}\"}} {v}",
+                    esc(h)
+                );
+            }
+        }
+        out.push_str("# HELP denali_host_monitored_total Requests monitor mode let through that block mode would have stopped, by host.\n# TYPE denali_host_monitored_total counter\n");
+        for (h, e, _) in &rows {
+            let _ = writeln!(
+                out,
+                "denali_host_monitored_total{{host=\"{}\"}} {}",
+                esc(h),
+                e.stats.summary_counts().monitored
+            );
+        }
+        out.push_str("# HELP denali_host_responses_total Responses by host and status class (4xx, 5xx).\n# TYPE denali_host_responses_total counter\n");
+        for (h, e, _) in &rows {
+            for (i, k) in [(4, "4xx"), (5, "5xx")] {
+                let _ = writeln!(
+                    out,
+                    "denali_host_responses_total{{host=\"{}\",class=\"{k}\"}} {}",
+                    esc(h),
+                    e.stats.status_count(i)
+                );
+            }
+        }
+        out.push_str("# HELP denali_host_rule_hits_total Findings by host and rule (each host's ten most frequent rules).\n# TYPE denali_host_rule_hits_total counter\n");
+        for (h, e, _) in &rows {
+            for (rule, count, _) in e.stats.rules.top(10) {
+                let _ = writeln!(
+                    out,
+                    "denali_host_rule_hits_total{{host=\"{}\",rule=\"{}\"}} {count}",
+                    esc(h),
+                    esc(&rule)
+                );
+            }
+        }
+    }
+
     /// (tracked, capacity, a host went to `(other)` because the table was full).
     pub fn fill(&self) -> (usize, usize, bool) {
         (self.map.len(), self.capacity(), self.capped.load(Relaxed))
@@ -614,6 +686,38 @@ pub(crate) fn test_event(ip: &str, host: &str, path: &str, action: Action) -> Ev
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busiest_hosts_have_prometheus_series() {
+        let h = HostStats::new(10);
+        for (host, n) in [
+            ("a.example.uz", 3),
+            ("b.example.uz", 1),
+            ("c.example.uz", 2),
+        ] {
+            for _ in 0..n {
+                h.observe(
+                    &host_key(host),
+                    &test_event("10.0.0.1", host, "/", Action::Block),
+                );
+            }
+        }
+        let mut out = String::new();
+        h.prometheus(&mut out, 2);
+        crate::audit::tests::check_prometheus(&out);
+        assert!(
+            out.contains("denali_host_requests_total{host=\"a.example.uz\",action=\"block\"} 3"),
+            "{out}"
+        );
+        assert!(out.contains("denali_host_responses_total{host=\"a.example.uz\",class=\"4xx\"} 3"));
+        assert!(
+            out.contains("denali_host_rule_hits_total{host=\"c.example.uz\",rule=\"sqli-1\"} 2")
+        );
+        assert!(!out.contains("b.example.uz"), "only the busiest 2");
+        let mut none = String::new();
+        h.prometheus(&mut none, 0);
+        assert!(none.is_empty());
+    }
 
     #[test]
     fn a_full_table_swaps_out_an_idle_host() {

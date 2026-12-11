@@ -858,6 +858,11 @@ impl Stats {
         }
     }
 
+    /// Responses of one status class (index 1..=5 for 1xx..5xx, 0 = other).
+    pub fn status_count(&self, class: usize) -> u64 {
+        self.status.get(class).map_or(0, |c| c.load(Relaxed))
+    }
+
     pub fn summary_counts(&self) -> SummaryCounts {
         SummaryCounts {
             requests: self.total(),

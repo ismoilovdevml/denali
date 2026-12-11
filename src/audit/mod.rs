@@ -67,6 +67,9 @@ pub struct AuditConfig {
     /// the new host is counted in `(other)`. About 80 KB each once seen. 0 = off. Changing it
     /// takes effect on reload (raising and lowering; a lower limit evicts idle hosts over time).
     pub host_capacity: usize,
+    /// Hosts with their own Prometheus series (`denali_host_*{host}`): the busiest this many, each
+    /// with its ten most frequent rules. Bounds the cardinality; 0 = none.
+    pub metrics_hosts: usize,
     /// Replace credentials in queries and finding evidence before events are kept anywhere
     /// (ring, live feed, disk, sinks, exports). See [`redact`].
     pub redact: bool,
@@ -102,6 +105,7 @@ impl Default for AuditConfig {
             anchor_interval_secs: 60,
             top_capacity: 2048,
             host_capacity: host_stats::DEFAULT_HOST_CAPACITY,
+            metrics_hosts: 50,
             redact: true,
             redact_params: Vec::new(),
             stats_path: None,
@@ -558,6 +562,8 @@ pub struct Auditor {
     redactor: redact::Redactor,
     /// Events that had something redacted.
     redacted: AtomicU64,
+    /// `audit.metrics_hosts` (applied on reload by [`Auditor::configure_scopes`]).
+    metrics_hosts: std::sync::atomic::AtomicUsize,
     sinks: Vec<sink::SinkHandle>,
     persist: Arc<persist::PersistState>,
     persist_ctl: Option<SyncSender<persist::Ctl>>,
@@ -664,6 +670,7 @@ impl Auditor {
             admin_log: Mutex::new(VecDeque::with_capacity(200)),
             redactor,
             redacted: AtomicU64::new(0),
+            metrics_hosts: std::sync::atomic::AtomicUsize::new(cfg.metrics_hosts),
             sinks,
             persist,
             persist_ctl,
@@ -847,6 +854,10 @@ impl Auditor {
                 h.set_capacity(cfg.audit.host_capacity);
             }
         }
+        self.metrics_hosts.store(
+            cfg.audit.metrics_hosts,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Tracked hosts, busiest first (`GET /api/hosts`). None when per-host statistics are off.
@@ -1026,6 +1037,9 @@ impl Auditor {
             self.redacted.load(Relaxed)
         );
         sink::prometheus(&self.sinks, out);
+        if let Some(h) = &self.stats.per_host {
+            h.prometheus(out, self.metrics_hosts.load(Relaxed));
+        }
     }
 
     /// Flush pending writes, deliver what the sinks hold and save a statistics snapshot

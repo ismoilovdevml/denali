@@ -371,6 +371,7 @@ well if a ban must never hit them.
 | `anchor_interval_secs` | `60` | Seconds between chain-head log lines (anchor these externally). 0 = off. |
 | `top_capacity` | `2048` | Max distinct keys tracked per top-N table (IPs, paths, rules, user agents, JA4). |
 | `host_capacity` | `1024` | Hosts (Host headers) with their own statistics for the console's host filter and "Top hosts". When the table is full, a new host takes the place of the quietest host idle for 15 minutes (at most one swap a second); otherwise it is counted in `(other)`. Exact `[[route]]` hosts are always tracked. About 80 KB per host seen (one host's day is kept in 5-minute buckets). A reload applies a new value. 0 = off (needs a restart to turn on). |
+| `metrics_hosts` | `50` | Hosts with their own Prometheus series: the busiest this many get `denali_host_requests_total{host,action}`, `denali_host_monitored_total{host}`, `denali_host_responses_total{host,class}` (4xx, 5xx) and `denali_host_rule_hits_total{host,rule}` (their ten most frequent rules), plus `(other)`. Bounds the cardinality; 0 = none. |
 | `redact` | `true` | Replace credentials in queries and finding evidence before events are kept anywhere (ring, live feed, disk, sinks, exports). See [`redact`]. |
 | `redact_params` | `[]` | Extra parameter / header / cookie names to redact, on top of [`redact::DEFAULT_PARAMS`]. |
 | `stats_path` | unset | Statistics snapshot file. Default: `denali-stats.json` next to the audit log; none without one. |
