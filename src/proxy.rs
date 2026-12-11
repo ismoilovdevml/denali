@@ -789,6 +789,14 @@ impl Proxy {
                         is_tls: tls.is_some(),
                     };
                     let is_head = parts.method == http::Method::HEAD;
+                    // For a response DLP withholds: JSON for API callers, else the branded page.
+                    let dlp_api = wants_json(&parts.headers, &path, &cfg.server.api_path_prefixes);
+                    let dlp_lang = parts
+                        .headers
+                        .get(header::ACCEPT_LANGUAGE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
                     let r = self
                         .forward(&d, pool, parts, out_body, fwd, on_upgrade)
                         .await;
@@ -801,7 +809,9 @@ impl Proxy {
                         .unwrap_or("")
                         .to_string();
                     if !is_head && dlp.wants(&host, &norm_path, &ct) {
-                        apply_dlp(r, &dlp, !monitor, &mut ev).await
+                        let withheld =
+                            |id: &str| withheld_response(id, dlp_api, cfg, &host, &dlp_lang);
+                        apply_dlp(r, &dlp, !monitor, &mut ev, &withheld).await
                     } else {
                         r
                     }
@@ -1687,11 +1697,56 @@ impl hyper::body::Body for ChainBody {
 
 /// Scan a text response for leaked data (`[dlp]`): mask, withhold or just record it. A response
 /// larger than `max_bytes` (or with a stacked or unknown encoding) is passed on unscanned.
+/// The answer in place of a response `[dlp]` withheld.
+fn withheld_response(
+    event_id: &str,
+    api: bool,
+    cfg: &crate::config::Config,
+    host: &str,
+    accept_language: &str,
+) -> Response<RespBody> {
+    let mut r = if api {
+        json_error(
+            StatusCode::BAD_GATEWAY,
+            event_id,
+            serde_json::json!({ "error": "response_withheld", "reference": event_id }),
+        )
+    } else {
+        let brand = crate::branding::pick(&cfg.branding, host);
+        let lang = crate::branding::lang(brand, accept_language);
+        let mut r = block_page(
+            event_id,
+            &cfg.server.server_header,
+            crate::branding::withheld_html(event_id, brand, lang),
+        );
+        *r.status_mut() = StatusCode::BAD_GATEWAY;
+        r
+    };
+    harden(r.headers_mut());
+    r
+}
+
+/// A body that fails with `err`: an upstream error after the scanned prefix reaches the client as
+/// a broken transfer, not as a short response that looks complete.
+struct ErrBody(Option<BoxError>);
+
+impl hyper::body::Body for ErrBody {
+    type Data = Bytes;
+    type Error = BoxError;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        std::task::Poll::Ready(self.0.take().map(Err))
+    }
+}
+
 async fn apply_dlp(
     resp: Response<RespBody>,
     dlp: &crate::dlp::Dlp,
     apply: bool,
     ev: &mut Event,
+    withheld: &(dyn Fn(&str) -> Response<RespBody> + Sync),
 ) -> Response<RespBody> {
     let status = resp.status();
     if matches!(status.as_u16(), 101 | 204 | 304) {
@@ -1708,8 +1763,24 @@ async fn apply_dlp(
     }
     let (mut parts, mut body) = resp.into_parts();
     let mut buf = bytes::BytesMut::new();
+    let idle = std::time::Duration::from_millis(dlp.cfg.stream_idle_ms.max(1));
     loop {
-        match body.frame().await {
+        // A pause between chunks means a stream: send what was read and let the rest flow.
+        let next = if buf.is_empty() {
+            body.frame().await
+        } else {
+            match tokio::time::timeout(idle, body.frame()).await {
+                Ok(f) => f,
+                Err(_) => {
+                    let chained = ChainBody {
+                        prefix: Some(buf.freeze()),
+                        rest: body,
+                    };
+                    return Response::from_parts(parts, chained.boxed());
+                }
+            }
+        };
+        match next {
             None => break,
             Some(Ok(f)) => {
                 if let Ok(d) = f.into_data() {
@@ -1725,13 +1796,11 @@ async fn apply_dlp(
                 }
             }
             Some(Err(e)) => {
+                tracing::debug!(error = %e, "upstream body failed during the DLP scan");
                 let chained = ChainBody {
                     prefix: Some(buf.freeze()),
-                    rest: http_body_util::Empty::new()
-                        .map_err(|e: std::convert::Infallible| match e {})
-                        .boxed(),
+                    rest: ErrBody(Some(e)).boxed(),
                 };
-                tracing::debug!(error = %e, "upstream body failed during the DLP scan");
                 return Response::from_parts(parts, chained.boxed());
             }
         }
@@ -1762,17 +1831,7 @@ async fn apply_dlp(
     }
     if out.block {
         ev.action = Action::Block;
-        let html = format!(
-            "<!doctype html><html><head><meta charset=utf-8><title>502 Response withheld</title></head><body><h1>Response withheld</h1><p>The response contained data that must not leave the site. Reference: <code>{}</code></p></body></html>",
-            ev.id
-        );
-        return Response::builder()
-            .status(StatusCode::BAD_GATEWAY)
-            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-store")
-            .header("x-denali-event", ev.id.as_str())
-            .body(full(Bytes::from(html)))
-            .unwrap();
+        return withheld(&ev.id);
     }
     match out.body {
         Some(masked) => {

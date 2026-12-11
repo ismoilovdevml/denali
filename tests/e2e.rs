@@ -1878,6 +1878,14 @@ async fn dlp_masks_and_withholds_leaked_data() {
     let (st, body) = send(addr, &get("/leak/key")).await;
     assert_eq!(st, 502);
     assert!(!body.contains("PRIVATE KEY"), "{body}");
+    assert!(body.contains("Response withheld"), "branded page: {body}");
+    let api = "GET /leak/key HTTP/1.1\r\nHost: app.test\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
+    let (st, body) = send(addr, api).await;
+    assert_eq!(st, 502);
+    assert!(
+        body.contains("\"error\":\"response_withheld\""),
+        "JSON for API callers: {body}"
+    );
     let (st, body) = send(addr, &get("/leak/clean")).await;
     assert_eq!(st, 200);
     assert!(body.ends_with("clean"));
@@ -1887,7 +1895,7 @@ async fn dlp_masks_and_withholds_leaked_data() {
     });
     assert_eq!(
         evs.len(),
-        4,
+        5,
         "{:?}",
         evs.iter().map(|e| &e.path).collect::<Vec<_>>()
     );
@@ -1900,6 +1908,130 @@ async fn dlp_masks_and_withholds_leaked_data() {
     state.set_mode(denali::core::Mode::Monitor);
     let (_, body) = send(addr, &get("/leak/card")).await;
     assert!(body.contains("4111-1111-1111-1111"));
+}
+
+/// An upstream that answers every request with `head`, then `first`, waits `pause`, then sends
+/// `rest` (None: drops the connection instead: a broken transfer).
+async fn spawn_streaming_upstream(
+    head: &'static str,
+    first: &'static str,
+    pause: std::time::Duration,
+    rest: Option<&'static str>,
+) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let chunk = |d: &str| format!("{:x}\r\n{d}\r\n", d.len());
+                let _ = s
+                    .write_all(
+                        format!(
+                            "{head}\r\nTransfer-Encoding: chunked\r\n\r\n{}",
+                            chunk(first)
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+                tokio::time::sleep(pause).await;
+                if let Some(r) = rest {
+                    let _ = s
+                        .write_all(format!("{}0\r\n\r\n", chunk(r)).as_bytes())
+                        .await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+async fn spawn_denali_for(upstream: SocketAddr, extra: &str) -> SocketAddr {
+    let mut cfg = Config::parse(&format!(
+        "[server]\nupstream = \"http://{upstream}\"\n[admin]\nenabled = false\n{extra}\n"
+    ))
+    .unwrap();
+    cfg.audit.path = None;
+    let state = AppState::new(cfg, None).unwrap();
+    let px = Proxy::new(state).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(server::serve_http(px, l));
+    addr
+}
+
+/// Bytes received within `wait`, and whether the connection was closed by then.
+async fn read_for(addr: SocketAddr, raw: &str, wait: std::time::Duration) -> (String, bool) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    s.write_all(raw.as_bytes()).await.unwrap();
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut buf = [0u8; 8192];
+    let mut closed = false;
+    loop {
+        match tokio::time::timeout_at(deadline, s.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                closed = true;
+                break;
+            }
+            Ok(Ok(n)) => out.extend_from_slice(&buf[..n]),
+            Err(_) => break,
+        }
+    }
+    (String::from_utf8_lossy(&out).into_owned(), closed)
+}
+
+#[tokio::test]
+async fn dlp_never_stalls_streams_and_passes_upstream_errors_on() {
+    let pause = std::time::Duration::from_secs(4);
+    let within = std::time::Duration::from_millis(2500);
+    // Server-sent events are not buffered at all.
+    let up = spawn_streaming_upstream(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream",
+        "data: first\n\n",
+        pause,
+        Some("data: second\n\n"),
+    )
+    .await;
+    let px = spawn_denali_for(up, "[dlp]\nenabled = true\n").await;
+    let (got, _) = read_for(px, &get("/events"), within).await;
+    assert!(got.contains("data: first"), "SSE held back: {got:?}");
+    // A JSON response that pauses mid-way is passed on after stream_idle_ms (1 s).
+    let up = spawn_streaming_upstream(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json",
+        "{\"progress\":1",
+        pause,
+        Some("}"),
+    )
+    .await;
+    let px = spawn_denali_for(up, "[dlp]\nenabled = true\n").await;
+    let (got, _) = read_for(px, &get("/progress"), within).await;
+    assert!(
+        got.contains("{\"progress\":1"),
+        "paused JSON held back: {got:?}"
+    );
+    // The upstream dies mid-body: the client sees a broken transfer, not a short complete answer.
+    let up = spawn_streaming_upstream(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json",
+        "{\"part\":",
+        std::time::Duration::from_millis(50),
+        None,
+    )
+    .await;
+    let px = spawn_denali_for(up, "[dlp]\nenabled = true\n").await;
+    let (got, closed) = read_for(px, &get("/broken"), within).await;
+    assert!(
+        closed,
+        "the connection must be closed, not left hanging: {got:?}"
+    );
+    assert!(
+        !got.ends_with("0\r\n\r\n"),
+        "terminated as if complete: {got:?}"
+    );
 }
 
 #[tokio::test]

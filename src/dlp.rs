@@ -33,6 +33,18 @@ pub struct PatternConfig {
     pub mode: Mode,
 }
 
+/// Media types that are streams: passed on without buffering.
+const STREAMING: &[&str] = &[
+    "text/event-stream",
+    "application/x-ndjson",
+    "application/ndjson",
+    "application/jsonl",
+    "application/json-seq",
+    "application/stream+json",
+    "application/x-json-stream",
+    "multipart/x-mixed-replace",
+];
+
 /// `[dlp]`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -44,6 +56,9 @@ pub struct DlpConfig {
     pub paths: Vec<String>,
     /// Largest response scanned (decoded size); larger ones pass unscanned.
     pub max_bytes: usize,
+    /// A response that pauses longer than this between two chunks is streaming (server-sent
+    /// events, long polling, chunked progress): it is passed on unscanned from that point.
+    pub stream_idle_ms: u64,
     /// Payment card numbers (13-19 digits passing the Luhn check).
     pub cards: Mode,
     /// PEM private keys.
@@ -63,6 +78,7 @@ impl Default for DlpConfig {
             hosts: Vec::new(),
             paths: Vec::new(),
             max_bytes: 256 * 1024,
+            stream_idle_ms: 1000,
             cards: Mode::Mask,
             private_keys: Mode::Block,
             secrets: Mode::Mask,
@@ -270,12 +286,16 @@ impl Dlp {
             return false;
         }
         let ct = content_type.to_ascii_lowercase();
-        ct.is_empty()
-            || ct.starts_with("text/")
-            || ct.contains("json")
-            || ct.contains("xml")
-            || ct.contains("javascript")
-            || ct.contains("x-www-form-urlencoded")
+        let media = ct.split(';').next().unwrap_or("").trim();
+        // Streams are never buffered: holding them back until max_bytes would stall them.
+        if media.is_empty() || STREAMING.contains(&media) {
+            return false;
+        }
+        media.starts_with("text/")
+            || media.contains("json")
+            || media.contains("xml")
+            || media.contains("javascript")
+            || media.contains("x-www-form-urlencoded")
     }
 
     /// Scan a (decoded) body. `apply` = false (monitor mode): find, change nothing.

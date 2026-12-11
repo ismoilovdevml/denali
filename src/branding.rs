@@ -163,6 +163,15 @@ pub fn esc(s: &str) -> String {
 
 /// The block page.
 pub fn block_html(event_id: &str, b: Option<&BrandingConfig>, l: Lang) -> String {
+    page_html(event_id, b, l, false)
+}
+
+/// The page for a response withheld by `[dlp]` (status 502).
+pub fn withheld_html(event_id: &str, b: Option<&BrandingConfig>, l: Lang) -> String {
+    page_html(event_id, b, l, true)
+}
+
+fn page_html(event_id: &str, b: Option<&BrandingConfig>, l: Lang, withheld: bool) -> String {
     let (lang, title, body, reference, contact) = match l {
         Lang::En => (
             "en",
@@ -185,6 +194,27 @@ pub fn block_html(event_id: &str, b: Option<&BrandingConfig>, l: Lang) -> String
             "Код обращения",
             "Связаться",
         ),
+    };
+    let (code, title, body) = if withheld {
+        match l {
+            Lang::En => (
+                502,
+                "Response withheld",
+                "The page contained data that must not leave the site, so it was not sent. Contact the site owner and quote the reference below.",
+            ),
+            Lang::Uz => (
+                502,
+                "Javob yuborilmadi",
+                "Sahifada saytdan tashqariga chiqmasligi kerak bo‘lgan ma’lumot bor edi, shuning uchun u yuborilmadi. Sayt egasiga murojaat qiling va quyidagi raqamni ko‘rsating.",
+            ),
+            Lang::Ru => (
+                502,
+                "Ответ не отправлен",
+                "Страница содержала данные, которые не должны покидать сайт, поэтому она не была отправлена. Свяжитесь с владельцем сайта и укажите код ниже.",
+            ),
+        }
+    } else {
+        (403, title, body)
     };
     let accent = b.and_then(|b| b.accent.as_deref()).unwrap_or("#3b82f6");
     let logo = b
@@ -218,7 +248,7 @@ pub fn block_html(event_id: &str, b: Option<&BrandingConfig>, l: Lang) -> String
     };
     format!(
         "<!doctype html><html lang={lang}><head><meta charset=utf-8><meta name=viewport content=\"width=device-width\">\
-<title>403 · {title}</title><style>body{{font:16px/1.5 system-ui,sans-serif;background:#0f1115;color:#e6e6e6;\
+<title>{code} · {title}</title><style>body{{font:16px/1.5 system-ui,sans-serif;background:#0f1115;color:#e6e6e6;\
 display:grid;place-items:center;min-height:100vh;margin:0}}main{{max-width:34rem;padding:2rem;border-top:3px solid {accent}}}\
 h1{{font-size:1.4rem;margin:.75rem 0 .5rem}}code{{background:#1c1f26;padding:.15rem .4rem;border-radius:4px}}\
 p{{color:#a0a4ad}}a{{color:{accent}}}.n{{font-weight:600;color:#e6e6e6}}img{{display:block}}</style></head><body><main>\
