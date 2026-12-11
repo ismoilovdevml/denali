@@ -113,7 +113,7 @@ export function render(root, ctx) {
   parts.topTab = 'ips';
   const topTabs = radioGroup([['ips', 'IPs'], ['paths', 'Paths']], 'ips', (v) => { parts.topTab = v; if (ctx.stats) renderTop(ctx.stats); }, { label: 'Top list' });
   const hostsCard = topHostsCard(ctx);
-  const netEvents = (n) => ctx.navigate('reports', { ip: netIpFilter(n) });
+  const netEvents = (n) => ctx.navigate('events', { ip: netIpFilter(n) });
 
   mount(root, toolbar,
     h('section', { class: 'grid g-kpi', 'aria-label': 'Key metrics' }, parts.k.map((k) => k.el)),
@@ -302,7 +302,7 @@ export function render(root, ctx) {
         h('td', { class: 'right num', text: fmtInt(r.count) }),
         h('td', { class: 'muted nowrap', text: fmtAgo(r.last_ms) }),
         h('td', { class: 'right nowrap' },
-          h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events for ${r.key}`, onclick: () => ctx.navigate('reports', isIp ? { ip: r.key } : { path: r.key }) }), ' ',
+          h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events for ${r.key}`, onclick: () => ctx.navigate('events', isIp ? { ip: r.key } : { path: r.key }) }), ' ',
           isIp ? h('button', { class: 'btn sm danger', type: 'button', dataset: { need: 'manage_bans' }, text: 'Ban', 'aria-label': `Ban ${r.key}`, onclick: () => ctx.banIp(r.key, 'top offender') }) : null))))));
   }
 

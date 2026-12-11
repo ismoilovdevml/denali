@@ -180,7 +180,7 @@ export function render(root, ctx) {
     pathsSub.textContent = `Blocked, challenged, logged or would-block requests since start, grouped by route (ids shown as {id})${ctx.host ? '' : ', per host'}`;
     const routes = (st.routes || []).slice(0, 12);
     if (!routes.length) { mount(paths, h('p', { class: 'empty', text: 'No hostile requests yet.' })); return; }
-    const events = (q, host) => ctx.navigate('reports', { q, ...(host && !ctx.host ? { host } : {}) });
+    const events = (q, host) => ctx.navigate('events', { q, ...(host && !ctx.host ? { host } : {}) });
     const searchOf = (t) => t.split('{id}')[0] || t;
     const go = (fn) => ({ onclick: fn, onkeydown: (e) => { if (e.key === 'Enter') fn(); } });
     const body = [];

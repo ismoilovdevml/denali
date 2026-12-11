@@ -101,7 +101,7 @@ export function render(root, ctx, params) {
     mount(detail,
       h('div', { class: 'row wrap between' },
         h('div', null, h('span', { class: 'small muted', text: `${n.kind === 'named' ? 'Named network' : n.kind === 'other' ? 'Subnets beyond the tracking limit' : 'Internal subnet'} · since start` }), h('h2', { class: 'mono', text: netName(n) })),
-        ipf ? h('div', { class: 'row wrap' }, h('button', { class: 'btn', type: 'button', onclick: () => ctx.navigate('reports', { ip: ipf }) }, 'Events')) : null),
+        ipf ? h('div', { class: 'row wrap' }, h('button', { class: 'btn', type: 'button', onclick: () => ctx.navigate('events', { ip: ipf }) }, 'Events')) : null),
       h('dl', { class: 'kv' },
         n.cidrs ? [h('dt', { text: 'Ranges' }), h('dd', { class: 'mono', text: n.cidrs.join(', ') })] : null,
         h('dt', { text: 'Requests' }), h('dd', { class: 'num', text: fmtInt(n.requests) }),
@@ -115,7 +115,7 @@ export function render(root, ctx, params) {
         h('thead', null, h('tr', null, h('th', { text: 'Client IP (flagged)' }), h('th', { class: 'right', text: 'Requests' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
         h('tbody', null, n.top_ips.map((r) => h('tr', null,
           h('td', { class: 'mono', text: r.key }), h('td', { class: 'right num', text: fmtInt(r.count) }),
-          h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events from ${r.key}`, onclick: () => ctx.navigate('reports', { ip: r.key }) }))))))) : null);
+          h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', text: 'Events', 'aria-label': `Events from ${r.key}`, onclick: () => ctx.navigate('events', { ip: r.key }) }))))))) : null);
   }
 
   function draw() {
@@ -236,7 +236,7 @@ export function render(root, ctx, params) {
         h('div', { class: 'row wrap' }, blockCountry,
           topAsn ? h('button', { class: 'btn', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => challengeAsn(topAsn) }, `Challenge AS${topAsn.asn}`) : null,
           h('button', { class: 'btn', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => ctx.navigate('rules', { country: selected }) }, 'Create rule…'),
-          h('button', { class: 'btn', type: 'button', onclick: () => ctx.navigate('reports', { q: '' , country: selected }) }, 'Events'))),
+          h('button', { class: 'btn', type: 'button', onclick: () => ctx.navigate('events', { q: '' , country: selected }) }, 'Events'))),
       h('dl', { class: 'kv' },
         h('dt', { text: 'Hostile requests' }), h('dd', { class: 'num', text: fmtInt(c.hits) }),
         h('dt', { text: 'Unique IPs' }), h('dd', { class: 'num', text: fmtInt(c.unique_ips) + (c.unique_ips_capped ? '+' : '') }),

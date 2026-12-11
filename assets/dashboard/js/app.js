@@ -6,9 +6,11 @@ import {
 } from './lib.js';
 import { hideTip } from './charts.js';
 import { hostPicker, hostParams } from './scopes.js';
+import { bindApp, openEvent, openDossier, closeDrawer, banIps, explore, addFilter, pivot, parseQuery } from './investigate.js';
 
 const VIEWS = {
   overview: { nav: 'Overview', icon: 'overview', load: () => import('./views/overview.js') },
+  events: { nav: 'Events', icon: 'events', load: () => import('./views/events.js') },
   threatmap: { nav: 'Threat Map', icon: 'map', load: () => import('./views/threatmap.js') },
   bots: { nav: 'AI Bot Shield', icon: 'bot', load: () => import('./views/bots.js') },
   analytics: { nav: 'Analytics', icon: 'analytics', load: () => import('./views/analytics.js') },
@@ -68,108 +70,8 @@ function liveEvents(params, onEvent, onState) {
   return () => { closed = true; clearTimeout(retry); if (es) es.close(); };
 }
 
-// ------------------------------------------------------------------ event drawer
-function kv(pairs) {
-  return h('dl', { class: 'kv' }, pairs.filter(Boolean).map(([k, v, mono]) => [h('dt', { text: k }), h('dd', { class: mono ? 'mono' : null, text: v })]));
-}
-function openEvent(ev) {
-  closeDrawer();
-  const prev = document.activeElement;
-  const json = JSON.stringify(ev, null, 2);
-  const close = h('button', { class: 'btn sm', type: 'button', 'aria-label': 'Close details' }, icon('close', 16), 'Close');
-  const loc = (l) => (l ? (l.name != null ? `${l.kind}: ${l.name}` : l.kind) : '');
-  const drawer = h('aside', { class: 'drawer glass', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Event details' },
-    h('div', { class: 'drawer-head' }, h('div', { class: 'row' }, eventBadge(ev), h('span', { class: 'mono small', text: ev.id })), close),
-    h('div', { class: 'drawer-body' },
-      h('div', { class: 'row wrap' },
-        h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(json) }, icon('copy', 15), 'Copy JSON'),
-        h('button', { class: 'btn sm primary', type: 'button', dataset: { need: 'manage_rules' }, title: 'Open the rule builder prefilled from this event: allow it, or skip the triggering rule on this path', onclick: () => { closeDrawer(); navigate('rules', { exception: ev.id }); } }, 'Create exception…'),
-        h('button', { class: 'btn sm', type: 'button', onclick: () => { closeDrawer(); navigate('reports', { ip: ev.client_ip }); } }, 'Events from this IP'),
-        h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_bans' }, onclick: () => banIp(ev.client_ip, `event ${ev.id}`) }, 'Ban IP…')),
-      h('section', null, h('h3', { text: 'Summary' }), kv([
-        ['Time', `${fmtTime(ev.ts_ms, true)} (${fmtAgo(ev.ts_ms)})`],
-        ['Client IP', ev.client_ip, true],
-        ev.country ? ['Country', `${countryName(ev.country)} (${ev.country})`] : null,
-        ev.asn ? ['Network', `AS${ev.asn}${ev.as_org ? ' · ' + ev.as_org : ''}`] : null,
-        ev.service ? ['Client class', `Internal service · ${ev.service}`] : null,
-        ['Outcome', ev.monitored ? `${eventLabel(ev)}: monitor mode logged it and let it through` : eventLabel(ev)],
-        ['Anomaly score', String(ev.score)],
-        ['Status', String(ev.status)],
-        ['WAF time', fmtUs(ev.waf_us)],
-        ['Upstream', ev.upstream_ms == null ? 'not forwarded' : fmtMs(ev.upstream_ms)],
-      ])),
-      h('section', null, h('h3', { text: 'Request' }), kv([
-        ['Method', ev.method, true], ['Host', ev.host || '—', true], ['Path', ev.path, true], ['Query', ev.query || '—', true],
-        ['User agent', ev.user_agent || '—', true], ['JA4', ev.ja4 || '—', true], ['Body bytes', fmtInt(ev.bytes_in)],
-      ])),
-      /\[REDACTED\]/.test(JSON.stringify([ev.query, (ev.findings || []).map((f) => f.evidence)])) ? h('p', { class: 'notice', role: 'note', text: 'Credentials in this request were replaced with [REDACTED] before it was stored.' }) : null,
-      h('section', null, h('h3', { text: `Findings (${(ev.findings || []).length})` }),
-        (ev.findings || []).length ? h('div', { class: 'col' }, ev.findings.map((f) => h('div', { class: 'finding' },
-          h('div', { class: 'row wrap' }, h('span', { class: 'tag', text: f.rule_id }), h('span', { class: 'badge soft', text: catLabel(f.category) }), h('span', { class: 'small muted', text: `score ${f.score} · ${loc(f.location)}` })),
-          f.message ? h('div', { text: f.message }) : null,
-          f.evidence ? h('div', { class: 'evidence', text: f.evidence }) : null)))
-          : h('p', { class: 'muted', text: 'No findings.' })),
-      h('details', null, h('summary', { text: 'Raw JSON' }), h('pre', { class: 'code', text: json }))));
-  const scrim = h('div', { class: 'scrim', onclick: closeDrawer });
-  close.addEventListener('click', closeDrawer);
-  drawer.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
-  shell.drawer = { el: drawer, scrim, prev };
-  root.append(scrim, drawer);
-  close.focus();
-}
-function closeDrawer() {
-  if (!shell.drawer) return;
-  const { el, scrim, prev } = shell.drawer;
-  el.remove(); scrim.remove();
-  shell.drawer = null;
-  // The row that opened the drawer may have been replaced by a live update: fall back to <main>.
-  if (prev && prev.isConnected && prev.focus) prev.focus(); else if (shell.main) shell.main.focus();
-}
-
-/** RFC 1918 / CGNAT / loopback / link-local / IPv6 ULA: usually a server, a NAT gateway or an office. */
-function isPrivateIp(ip) {
-  const v4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(ip);
-  if (v4) {
-    const [a, b] = [Number(v4[1]), Number(v4[2])];
-    return a === 10 || a === 127 || (a === 172 && b >= 16 && b < 32) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b < 128) || (a === 169 && b === 254);
-  }
-  const l = ip.toLowerCase();
-  return l === '::1' || /^f[cd]/.test(l) || /^fe[89ab]/.test(l);
-}
-
-/** What `ip` did in the last hour, from the events in memory (flagged and logged requests). */
-async function ipActivity(ip) {
-  const since = Date.now() - 3600e3;
-  const r = await api('/api/events?' + qs({ ip, since_ms: since, limit: 5000 }));
-  const hosts = new Map();
-  const acts = { block: 0, challenge: 0, log: 0, allow: 0, would: 0 };
-  for (const e of r.events) {
-    hosts.set(e.host || '—', (hosts.get(e.host || '—') || 0) + 1);
-    if (e.monitored) acts.would++; else acts[e.action] = (acts[e.action] || 0) + 1;
-  }
-  return { count: r.events.length, hosts: [...hosts.entries()].sort((a, b) => b[1] - a[1]), acts };
-}
-
-async function banIp(ip, reason) {
-  if (!can('manage_bans')) { toast(cannotText('manage_bans'), true); return; }
-  let act = null;
-  try { act = await ipActivity(ip); } catch { /* shown as unknown below */ }
-  const parts = act ? [['blocked', act.acts.block], ['would block (monitor)', act.acts.would], ['challenged', act.acts.challenge], ['logged', act.acts.log], ['allowed', act.acts.allow]].filter((x) => x[1]).map(([l, n]) => `${fmtInt(n)} ${l}`) : [];
-  const body = h('div', { class: 'col gap12' },
-    act ? h('p', null, act.count
-      ? [`In the last hour: `, h('b', { text: `${fmtInt(act.count)} request${act.count === 1 ? '' : 's'}` }), ` kept in memory (${parts.join(', ')}) on `, h('b', { text: `${act.hosts.length} host${act.hosts.length === 1 ? '' : 's'}` }), ':']
-      : 'No requests from this address in the last hour among the events kept in memory (allowed requests are only kept with [audit] log_allowed).') : h('p', { class: 'muted', text: 'Recent activity could not be loaded.' }),
-    act && act.hosts.length ? h('ul', { class: 'scope-list' }, act.hosts.slice(0, 8).map(([hn, n]) => h('li', null, h('span', { class: 'mono', text: hn }), ` · ${fmtInt(n)}`)), act.hosts.length > 8 ? h('li', { class: 'muted', text: `and ${act.hosts.length - 8} more` }) : null) : null,
-    isPrivateIp(ip) ? h('p', { class: 'warn-box', text: `${ip} is a private address: usually one of your own servers, a NAT gateway or an office network. A ban blocks every request from it, including legitimate ones.` }) : null,
-    h('p', { class: 'muted', text: `Every request from ${ip} will be blocked for 1 hour. The ban survives a restart and can be lifted under Rules & Policies.` }));
-  const ok = await confirmBox(`Ban ${ip}?`, body, 'Ban for 1 hour', true);
-  if (!ok) return;
-  try {
-    await api('/api/bans', { method: 'POST', json: { ip, secs: 3600, reason: reason || 'banned from the console' } });
-    toast(`${ip} is banned for 1 hour`);
-    refreshStats();
-  } catch (e) { toast(`Ban failed: ${e.message}`, true); }
-}
+// The event drawer, entity dossiers and the ban dialog live in investigate.js.
+const banIp = (ip, reason) => banIps([ip], reason);
 
 // ------------------------------------------------------------------ routing
 function parseHash() {
@@ -184,13 +86,20 @@ function navigate(name, params) {
   if (location.hash === target) route(); else location.hash = target;
 }
 
+bindApp({ navigate, current: () => parseHash(), refreshStats: () => refreshStats(), root });
+
 const ctx = {
   get stats() { return store.stats; },
   onStats(f) { statsListeners.add(f); if (store.stats) f(store.stats); return () => statsListeners.delete(f); },
   refreshStats,
   liveEvents,
   openEvent,
+  openDossier,
   banIp,
+  banIps,
+  explore,
+  addFilter,
+  pivot,
   navigate,
   /** The global host filter ('' = all hosts) and the matching API query parameters. */
   get host() { return store.host || ''; },
@@ -286,7 +195,7 @@ function searchBox() {
     autocomplete: 'off', spellcheck: 'false',
   });
   const list = h('div', { class: 'suggest glass', role: 'listbox', id: listId, 'aria-label': 'Suggestions', hidden: true });
-  const form = h('form', { class: 'search glass-dark', role: 'search' }, icon('search', 16), input, list);
+  const form = h('form', { class: 'search glass-dark', role: 'search' }, icon('search', 15), input, h('kbd', { title: 'Command palette', text: navigator.platform.startsWith('Mac') ? '⌘K' : 'Ctrl K' }), list);
   let items = [], active = -1, seq = 0;
   const close = () => { list.hidden = true; input.setAttribute('aria-expanded', 'false'); input.removeAttribute('aria-activedescendant'); active = -1; };
   const setActive = (i) => {
@@ -298,7 +207,7 @@ function searchBox() {
     close();
     input.value = it.value;
     shell.searchNav = true;
-    navigate('reports', { [it.kind]: it.value });
+    navigate('events', { [it.kind]: it.value });
   };
   const draw = (res) => {
     items = res.list;
@@ -338,7 +247,7 @@ function searchBox() {
     if (active >= 0 && items[active]) { go(items[active]); return; }
     go(classify(q, items));
   });
-  return { el: form, clear() { seq++; input.value = ''; items = []; close(); } };
+  return { el: form, input, clear() { seq++; input.value = ''; items = []; close(); } };
 }
 
 /** What a typed query most likely is, when no suggestion was picked. */
@@ -351,6 +260,105 @@ function classify(q, items) {
   if (HOST_LIKE.test(q) && /[a-z]/i.test(q) && (!items.length || items.some((it) => it.kind === 'host'))) return { kind: 'host', value: q.toLowerCase() };
   return { kind: 'q', value: q };
 }
+
+// ------------------------------------------------------------------ command palette (Ctrl/Cmd+K)
+const ASN_LIKE = /^AS\d{1,10}$/i;
+const JA4_LIKE = /^[tqd]\d{2}[a-z]\d{4}[a-z0-9]{2}_[0-9a-f]{12}_[0-9a-f]{12}$/i;
+let palette = null;
+
+function closePalette() {
+  if (!palette) return;
+  palette.el.remove();
+  document.removeEventListener('keydown', palette.key, true);
+  const prev = palette.prev;
+  palette = null;
+  if (prev && prev.isConnected && prev.focus) prev.focus();
+}
+
+function openPalette() {
+  if (palette) { palette.input.focus(); return; }
+  const input = h('input', { type: 'text', role: 'combobox', 'aria-expanded': 'true', 'aria-controls': 'cmdk-list', 'aria-autocomplete': 'list', 'aria-label': 'Command palette: go to a page, search an IP, host, path, rule, network or event id, or type an explorer query', placeholder: 'Go to… · IP, host, path, rule, AS number, JA4, event id · ip:1.2.3.4 -status:4xx', spellcheck: 'false', autocomplete: 'off' });
+  const list = h('div', { class: 'cmdk-list', role: 'listbox', id: 'cmdk-list', 'aria-label': 'Results' });
+  const card = h('div', { class: 'cmdk-card glass', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Command palette' }, input, list);
+  const el = h('div', { class: 'cmdk' }, card);
+  el.addEventListener('mousedown', (e) => { if (e.target === el) closePalette(); });
+  let items = [], active = 0, seq = 0;
+  const run = (it) => { closePalette(); it.run(); };
+  const draw = (groups) => {
+    items = groups.flatMap((g) => g.items);
+    active = Math.min(active, Math.max(0, items.length - 1));
+    let i = 0;
+    mount(list, groups.filter((g) => g.items.length).map((g) => [h('div', { class: 'cmdk-sec', text: g.title }), g.items.map((it) => {
+      const k = i++;
+      return h('div', { role: 'option', id: `cmdk-${k}`, class: 'opt', 'aria-selected': String(k === active), onmousedown: (e) => e.preventDefault(), onclick: () => run(it), onmousemove: () => { if (active !== k) { active = k; mark(); } } },
+        h('span', { class: 'kind k-' + it.kind, text: it.tag }), h('span', { class: 'val' + (it.mono ? ' mono' : ''), text: it.label }), it.n != null ? h('span', { class: 'n', text: it.n }) : null);
+    })]));
+    if (!items.length) mount(list, h('p', { class: 'empty', style: { padding: '10px' }, text: 'No matches.' }));
+    mark();
+  };
+  const mark = () => {
+    list.querySelectorAll('[role=option]').forEach((o, k) => o.setAttribute('aria-selected', String(k === active)));
+    const cur = list.querySelector(`#cmdk-${active}`);
+    if (cur) { cur.scrollIntoView({ block: 'nearest' }); input.setAttribute('aria-activedescendant', cur.id); }
+  };
+  const pages = () => Object.entries(VIEWS).filter(([, v]) => !v.when || v.when()).map(([k, v]) => ({ kind: 'go', tag: 'Page', label: v.nav, run: () => navigate(k) }));
+  const actions = () => [
+    { kind: 'go', tag: 'Action', label: `Switch to the ${currentTheme() === 'dark' ? 'light (Slate)' : 'dark (Obsidian)'} theme`, run: () => setTheme(currentTheme() === 'dark' ? 'light' : 'dark') },
+    { kind: 'go', tag: 'Action', label: 'Search the audit log on disk (last 24 h)', run: () => navigate('events', { source: 'audit', range: '24h' }) },
+    { kind: 'go', tag: 'Action', label: 'Blocked events, last hour', run: () => navigate('events', { action: 'block', range: '1h' }) },
+    { kind: 'go', tag: 'Action', label: 'Slow inspections (WAF time ≥ 5 ms)', run: () => navigate('events', { min_waf_us: '5000' }) },
+    store.authRequired ? { kind: 'go', tag: 'Action', label: 'Sign out', run: signOut } : null,
+  ].filter(Boolean);
+  const update = debounce(async () => {
+    const q = input.value.trim();
+    const my = ++seq;
+    const lq = q.toLowerCase();
+    const match = (it) => !q || it.label.toLowerCase().includes(lq);
+    const base = [{ title: 'Pages', items: pages().filter(match) }, { title: 'Actions', items: actions().filter(match) }];
+    if (q.length < 2) { draw(base); return; }
+    const direct = [];
+    if (/[a-z_]+(:|>=|<=)/i.test(q) || /^-[a-z_]+:/i.test(q)) {
+      const { params, errors } = parseQuery(q);
+      if (!errors.length) direct.push({ kind: 'q', tag: 'Query', label: `Explore: ${q}`, mono: true, run: () => navigate('events', params) });
+    }
+    if (ASN_LIKE.test(q)) direct.push({ kind: 'ip', tag: 'Network', label: `AS${q.replace(/^AS/i, '')} dossier`, mono: true, run: () => openDossier('asn', q.replace(/^AS/i, '')) });
+    if (JA4_LIKE.test(q)) direct.push({ kind: 'ip', tag: 'JA4', label: `${q} dossier`, mono: true, run: () => openDossier('ja4', q) });
+    if (EVENT_ID.test(q)) direct.push({ kind: 'id', tag: 'Event', label: `Open event ${q}`, mono: true, run: () => api('/api/events/' + encodeURIComponent(q.toLowerCase())).then(openEvent).catch(() => navigate('events', { id: q.toLowerCase(), source: 'audit', range: '30d' })) });
+    draw([{ title: 'Go', items: direct }, ...base]);
+    let res;
+    try { res = await suggest(q); } catch { return; }
+    if (my !== seq || !palette) return;
+    const DOSSIER = { ip: 'ip', host: 'host', path: 'path', rule: 'rule' };
+    const found = [];
+    for (const it of res.list) {
+      const n = it.n != null ? `${fmtInt(it.n)} events` : null;
+      if (it.kind === 'id') continue;
+      if (DOSSIER[it.kind]) found.push({ kind: it.kind, tag: SEARCH_KINDS[it.kind], label: `${it.value} · dossier`, mono: true, n, run: () => openDossier(DOSSIER[it.kind], it.value) });
+      found.push({ kind: it.kind, tag: SEARCH_KINDS[it.kind], label: it.kind === 'q' ? `Events containing “${it.value}”` : `${it.value} · events`, mono: it.kind !== 'q', n, run: () => navigate('events', { [it.kind]: it.value }) });
+    }
+    draw([{ title: 'Go', items: direct }, { title: 'Events in memory', items: found }, ...base]);
+  }, 140);
+  input.addEventListener('input', () => { active = 0; update(); });
+  const key = (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePalette(); }
+    else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); if (items.length) { active = (active + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length; mark(); } }
+    else if (e.key === 'Enter') { e.preventDefault(); if (items[active]) run(items[active]); }
+    else if (e.key === 'Tab') { e.preventDefault(); input.focus(); }
+  };
+  document.addEventListener('keydown', key, true);
+  palette = { el, input, key, prev: document.activeElement };
+  root.appendChild(el);
+  input.focus();
+  update();
+}
+
+document.addEventListener('keydown', (e) => {
+  if (!shell.main || !shell.main.isConnected) return;
+  if ((e.key === 'k' || e.key === 'K') && (e.metaKey || e.ctrlKey)) { e.preventDefault(); openPalette(); return; }
+  const t = e.target;
+  const typing = t && (t.matches && t.matches('input, textarea, select, [contenteditable]'));
+  if (e.key === '/' && !typing && !palette && !document.querySelector('.modal')) { e.preventDefault(); if (shell.search) shell.search.input.focus(); }
+});
 
 function buildShell() {
   const nav = h('nav', { class: 'nav', 'aria-label': 'Main' },
@@ -400,6 +408,7 @@ function buildShell() {
     view);
   const skip = h('a', { href: '#main', class: 'sr-only', text: 'Skip to content', onclick: (e) => { e.preventDefault(); main.focus(); } });
   Object.assign(shell, { nav, health, healthDot, healthTitle, healthLine, healthLine2, h1, sub, view, main, picker, search: searchForm });
+  bindApp({ main });
   mount(root, skip, h('div', { class: 'shell' }, sidebar, main));
 }
 

@@ -73,6 +73,8 @@ const ICONS = {
   close: [['path', { d: 'M6 6l12 12M18 6L6 18' }]],
   nodes: [['rect', { x: 3, y: 3, width: 7, height: 7, rx: 1.5 }], ['rect', { x: 14, y: 3, width: 7, height: 7, rx: 1.5 }], ['rect', { x: 8.5, y: 14, width: 7, height: 7, rx: 1.5 }], ['path', { d: 'M6.5 10v2h11v-2M12 12v2' }]],
   key: [['circle', { cx: 8, cy: 15, r: 4 }], ['path', { d: 'M11 12l9-9M17 6l3 3M15 8l2 2' }]],
+  events: [['path', { d: 'M4 6h16M4 12h16M4 18h10' }], ['circle', { cx: 19, cy: 18, r: 2 }]],
+  command: [['path', { d: 'M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3z' }]],
 };
 
 export function icon(name, size = 18, extra = {}) {
@@ -219,9 +221,11 @@ export function currentTheme() {
 }
 export function setTheme(t) {
   if (!THEMES.some((x) => x[0] === t)) t = OLD_THEMES[t] || 'dark';
-  const root = $('#root');
-  for (const c of [...root.classList]) if (c.startsWith('th-')) root.classList.remove(c);
-  root.classList.add('th-' + t);
+  // On <html> too: the toasts and anything else outside #root take the theme's colours and font.
+  for (const el of [$('#root'), document.documentElement]) {
+    for (const c of [...el.classList]) if (c.startsWith('th-')) el.classList.remove(c);
+    el.classList.add('th-' + t);
+  }
   document.documentElement.dataset.theme = t;
   try { localStorage.setItem(THEME_KEY, t); } catch { /* storage off */ }
   document.dispatchEvent(new CustomEvent('denali-theme', { detail: t }));

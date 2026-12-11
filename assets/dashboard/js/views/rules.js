@@ -58,6 +58,11 @@ export function render(root, ctx, params) {
   let draft = blankDraft();
   if (params.country) draft = { id: `country-${params.country.toLowerCase()}`, description: '', action: 'log', score: 5, conds: [{ field: 'countries', value: params.country }] };
   if (params.ip) draft = { id: '', description: '', action: 'log', score: 5, conds: [{ field: 'ips', value: params.ip }] };
+  // From a dossier: one condition prefilled (networks, fingerprints, hosts, paths).
+  if (params.asn) draft = { id: `as${String(params.asn).replace(/^AS/i, '')}`, description: '', action: 'log', score: 5, conds: [{ field: 'asns', value: String(params.asn).replace(/^AS/i, '') }] };
+  if (params.ja4) draft = { id: '', description: '', action: 'log', score: 5, conds: [{ field: 'ja4', value: params.ja4 }] };
+  if (params.host) draft = { id: '', description: '', action: 'log', score: 5, conds: [{ field: 'hosts', value: params.host }] };
+  if (params.path) draft = { id: '', description: '', action: 'log', score: 5, conds: [{ field: 'paths', value: pathGlob(params.path) }] };
   // Exception being built from an event (`#rules?exception=<event id>`): { ev, kind, x }.
   let exc = null;
   let lastDry = null; // { key, d } of the last rule dry run, for the two-step confirm
@@ -168,7 +173,7 @@ export function render(root, ctx, params) {
           r.rule.action ? badge(r.rule.action, POLICY_LABEL[r.rule.action]) : h('span', { class: 'badge soft', text: `score +${r.rule.score}` })),
         r.rule.description ? h('p', { class: 'muted', text: r.rule.description }) : null,
         h('div', { class: 'col' }, h('b', { class: 'small', text: 'When the request matches' }), h('p', { class: 'mono small', text: exprOf(r.rule) })),
-        h('dl', { class: 'kv' }, h('dt', { text: 'Priority' }), h('dd', { text: String(r.priority) }), h('dt', { text: 'Hits since start' }), h('dd', { text: fmtInt(r.hits) }), h('dt', { text: 'State' }), h('dd', { text: r.enabled ? 'enabled' : 'disabled (enabled = false)' })),
+        h('dl', { class: 'kv' }, h('dt', { text: 'Priority' }), h('dd', { text: String(r.priority) }), h('dt', { text: 'Hits since start' }), h('dd', null, h('button', { class: 'linkbtn', type: 'button', title: 'Events this rule matched (in memory)', text: `${fmtInt(r.hits)} · show events`, onclick: () => ctx.explore({ rule: r.id }) })), h('dt', { text: 'State' }), h('dd', { text: r.enabled ? 'enabled' : 'disabled (enabled = false)' })),
         h('div', { class: 'col' }, h('div', { class: 'row between' }, h('b', { class: 'small', text: 'As TOML' }), h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(r.toml) }, icon('copy', 15), 'Copy')), h('pre', { class: 'code', text: r.toml })),
         h('div', { class: 'row wrap' },
           r.source === 'console' ? h('button', { class: 'btn primary', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => { draft = fromRule(r.rule); draft.id = r.id; editing = r.id; selected = null; drawList(); drawEditor(); } }, 'Edit') : null,
@@ -398,11 +403,15 @@ export function render(root, ctx, params) {
   }
 
   // ---------------------------------------------------------------- tester
-  function drawTester() {
-    const method = h('select', { 'aria-label': 'Method' }, ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'].map((m) => h('option', { value: m, text: m })));
-    const url = h('input', { type: 'text', class: 'grow mono', value: '/search?q=1%27%20OR%201%3D1--', 'aria-label': 'URL or path' });
-    const ip = h('input', { type: 'text', class: 'mono', placeholder: '192.0.2.10', 'aria-label': 'Client IP (optional)', style: { width: '170px' } });
+  /** `ev`: an event to replay (method, URL, host, user agent, client IP; its headers and body are not stored). */
+  function drawTester(ev) {
+    const methods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS'];
+    if (ev && !methods.includes(ev.method)) methods.push(ev.method);
+    const method = h('select', { 'aria-label': 'Method' }, methods.map((m) => h('option', { value: m, text: m, selected: ev && m === ev.method })));
+    const url = h('input', { type: 'text', class: 'grow mono', value: ev ? `${ev.path}${ev.query ? '?' + ev.query : ''}` : '/search?q=1%27%20OR%201%3D1--', 'aria-label': 'URL or path' });
+    const ip = h('input', { type: 'text', class: 'mono', placeholder: '192.0.2.10', value: ev ? ev.client_ip : '', 'aria-label': 'Client IP (optional)', style: { width: '170px' } });
     const headers = h('textarea', { rows: 3, placeholder: 'User-Agent: curl/8\nContent-Type: application/json', 'aria-label': 'Headers, one per line' });
+    if (ev) headers.value = [ev.host ? `Host: ${ev.host}` : null, ev.user_agent ? `User-Agent: ${ev.user_agent}` : null].filter(Boolean).join('\n');
     const body = h('textarea', { rows: 3, placeholder: 'Request body (optional)', 'aria-label': 'Body' });
     const out = h('div', { class: 'col gap12', 'aria-live': 'polite' });
     const run = h('button', { class: 'btn primary', type: 'submit', dataset: { need: 'analyze' }, text: 'Inspect' });
@@ -423,7 +432,8 @@ export function render(root, ctx, params) {
           h('p', { class: 'small muted', text: r.note }));
       } catch (er) { mount(out, h('p', { class: 'form-err', text: er.message })); } finally { run.disabled = false; }
     });
-    mount(tester, form);
+    mount(tester, ev ? [h('p', { class: 'notice', role: 'note' }, h('b', { text: `Replaying event ${ev.id}. ` }), 'Method, URL, host, user agent and client IP come from the event; other headers and the body are not stored, so add them if they matter. Values shown as [REDACTED] were redacted before storage.'), form] : form);
+    if (ev) { tester.scrollIntoView({ block: 'start' }); run.focus(); }
   }
 
   // ---------------------------------------------------------------- catalog
@@ -443,11 +453,12 @@ export function render(root, ctx, params) {
           h('summary', { class: 'row between', style: { cursor: 'pointer', padding: '10px 4px', 'min-height': '44px' } }, h('b', { text: catLabel(c) }), h('span', { class: 'small muted', text: `${on} of ${rows.length} active` })),
           h('div', { class: 'table-wrap' }, h('table', null,
             h('thead', null, h('tr', null, h('th', { text: 'Rule' }), h('th', { class: 'right', text: 'Score' }), h('th', { class: 'right', text: 'Paranoia' }), h('th', { text: 'State' }), h('th', { text: 'Description' }))),
-            h('tbody', null, rows.map((r) => h('tr', null, h('td', { class: 'nowrap' }, h('span', { class: 'tag', text: r.id })), h('td', { class: 'right num', text: r.score }), h('td', { class: 'right num', text: r.paranoia }),
+            h('tbody', null, rows.map((r) => h('tr', null, h('td', { class: 'nowrap' }, ctx.pivot('rule', r.id)), h('td', { class: 'right num', text: r.score }), h('td', { class: 'right num', text: r.paranoia }),
               h('td', { class: 'small', text: r.enabled ? 'active' : r.paranoia > dc.paranoia ? `needs paranoia ${r.paranoia}` : 'disabled' }), h('td', { class: 'small', text: r.description })))))));
       }));
     };
     search.addEventListener('input', draw);
+    if (params.catalog) { search.value = params.catalog; setTimeout(() => catalogBox.scrollIntoView({ block: 'start' }), 50); }
     mount(catalogBox,
       h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Detection engine' }),
         h('p', { class: 'card-sub', text: `${data.detect.length} rules · paranoia ${dc.paranoia} of 4 · ${dc.enabled ? 'enabled' : 'disabled'} · blocks at score ${data.waf.block_threshold}. Change paranoia and disabled_rules in [detect].` })), search),
@@ -459,12 +470,13 @@ export function render(root, ctx, params) {
   function drawLimits() {
     const rl = data.rate_limits;
     const cardL = (title, lines, foot) => h('section', { class: 'glass layer card-in' }, h('div', { class: 'row between' }, h('b', { class: 'mono ell', text: title }), h('span', { class: 'chip ' + (rl.enabled ? 'up' : 'flat'), text: rl.enabled ? 'on' : 'off' })),
-      lines.map((l) => h('p', { class: 'small muted', text: l })), foot ? h('div', { class: 'foot' }, h('span', { class: 'muted', text: foot[0] }), h('span', { class: 'mono', text: foot[1] })) : null);
+      lines.map((l) => h('p', { class: 'small muted', text: l })), foot ? h('div', { class: 'foot' }, h('span', { class: 'muted', text: foot[0] }),
+        h('button', { class: 'linkbtn mono', type: 'button', title: 'Rate-limited requests in the events explorer', text: foot[1], onclick: () => ctx.explore({ rule: 'bot-rate-limit', ...(foot[2] ? { path: foot[2] } : {}) }) })) : null);
     mount(limits,
       cardL('Every client', [`${rl.global.rps} requests/s sustained, bursts up to ${rl.global.burst}.`, rl.ban_after ? `Banned for ${fmtDur(rl.ban_secs)} after ${rl.ban_after} limited requests in a row.` : 'No automatic ban.'], [rl.mode === 'monitor' ? 'Would have been limited' : 'Limited since start', `${fmtInt(rl.limited)} · ${fmtInt(rl.bans)} bans`]),
       rl.paths.map((p) => cardL(p.path, [`${p.rps} requests/s, bursts up to ${p.burst}.`, p.methods.length ? `Counts ${p.methods.join(', ')} only.` : 'Counts every method.',
         (rl.path_exempt_networks || []).length ? `Not applied to ${rl.path_exempt_networks.join(', ')}.` : null].filter(Boolean),
-        [rl.mode === 'monitor' ? 'Would have been limited' : 'Limited since start', fmtInt(p.limited || 0)])),
+        [rl.mode === 'monitor' ? 'Would have been limited' : 'Limited since start', fmtInt(p.limited || 0), p.path.replace(/\*$/, '')])),
       h('p', { class: 'small muted', text: 'Limits come from [bot] rate_rps, rate_burst, path_limits and path_limit_exempt_networks in denali.toml; switch them on or off in AI Bot Shield.' + (rl.mode === 'monitor' ? ' In monitor mode nothing is refused: the counts show what block mode would have limited.' : '') }));
   }
 
@@ -488,7 +500,7 @@ export function render(root, ctx, params) {
       h('tbody', null, r.bans.map((b) => {
         const exp = h('td', { class: 'num nowrap' });
         cells.push([exp, b.until_ms ? b.until_ms + skew : 0]);
-        return h('tr', null, h('td', { class: 'mono nowrap', text: b.ip }), h('td', { class: 'path' }, h('span', { title: b.reason, text: b.reason })), h('td', { class: 'small nowrap', text: fmtTime(b.created_ms, true) }), exp,
+        return h('tr', null, h('td', { class: 'nowrap' }, ctx.pivot('ip', b.ip)), h('td', { class: 'path' }, h('span', { title: b.reason, text: b.reason })), h('td', { class: 'small nowrap', text: fmtTime(b.created_ms, true) }), exp,
           h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_bans' }, text: 'Lift ban', 'aria-label': `Lift the ban on ${b.ip}`, onclick: () => lift(b.ip) })));
       })))) : h('p', { class: 'empty', text: 'No active bans.' }));
     const tick = () => { for (const [el, until] of cells) el.textContent = until ? (until > Date.now() ? fmtDur((until - Date.now()) / 1000) : 'expired') : 'permanent'; };
@@ -504,7 +516,11 @@ export function render(root, ctx, params) {
   api('/api/rules').then((r) => {
     data = r;
     drawList(); drawEditor(); drawTester(); drawCatalog(); drawLimits(); drawExclusions();
-    if (params.ip) document.querySelector('.cond input')?.focus();
+    if (params.test) {
+      api('/api/events/' + encodeURIComponent(params.test)).then((ev) => drawTester(ev))
+        .catch((e) => { if (e.status !== 401) toast(`Event ${params.test}: ${e.message}`, true); });
+    }
+    if (params.ip || params.asn || params.ja4 || params.host || params.path) document.querySelector('.cond input')?.focus();
     if (params.exception) {
       api('/api/events/' + encodeURIComponent(params.exception)).then(startException)
         .catch((e) => { if (e.status !== 401) toast(`Event ${params.exception}: ${e.message}`, true); });

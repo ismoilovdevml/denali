@@ -16,6 +16,8 @@ assets! {
     "js/charts.js" => "text/javascript; charset=utf-8",
     "js/geo.js" => "text/javascript; charset=utf-8",
     "js/scopes.js" => "text/javascript; charset=utf-8",
+    "js/investigate.js" => "text/javascript; charset=utf-8",
+    "js/views/events.js" => "text/javascript; charset=utf-8",
     "js/views/overview.js" => "text/javascript; charset=utf-8",
     "js/views/threatmap.js" => "text/javascript; charset=utf-8",
     "js/views/bots.js" => "text/javascript; charset=utf-8",
