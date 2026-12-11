@@ -801,11 +801,13 @@ impl Cluster {
             return false;
         }
         let mut failed = None;
-        let r = self.state.update_overrides(|o| {
-            if let Err(e) = keys::rebuild(&self.store.lock(), o, now) {
-                failed = Some(e);
-            }
-        });
+        let r = self
+            .state
+            .update_overrides_by(&format!("cluster:{origin}"), "replicated", |o| {
+                if let Err(e) = keys::rebuild(&self.store.lock(), o, now) {
+                    failed = Some(e);
+                }
+            });
         if let Some(e) = failed {
             self.record_error(origin, format!("rebuilding console overrides: {e}"));
             return false;

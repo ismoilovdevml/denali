@@ -39,6 +39,47 @@ pub struct AppState {
     upstream_tls_ms: AtomicU64,
     /// This state, for background parts started later (the alert engine on a reload).
     me: std::sync::OnceLock<std::sync::Weak<AppState>>,
+    /// Every version of the console overrides, oldest first (see [`OverridesVersion`]).
+    pub history: parking_lot::Mutex<std::collections::VecDeque<OverridesVersion>>,
+    history_path: Option<PathBuf>,
+    /// Lines in the history file; it is rewritten with the kept versions past twice the limit.
+    history_lines: AtomicUsize,
+}
+
+/// One version of the console overrides: who changed them, how, and the result.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+pub struct OverridesVersion {
+    pub version: u32,
+    pub ts_ms: u64,
+    pub actor: String,
+    pub action: String,
+    pub overrides: Overrides,
+}
+
+/// Versions kept (memory and file).
+pub const HISTORY_KEEP: usize = 200;
+
+/// `denali-console-history.jsonl` next to the overrides file.
+fn history_path(overrides: Option<&std::path::Path>) -> Option<PathBuf> {
+    let p = overrides?;
+    Some(p.with_file_name("denali-console-history.jsonl"))
+}
+
+fn load_history(p: Option<&std::path::Path>) -> std::collections::VecDeque<OverridesVersion> {
+    let mut out = std::collections::VecDeque::new();
+    let Some(p) = p else { return out };
+    let Ok(text) = std::fs::read_to_string(p) else {
+        return out;
+    };
+    for line in text.lines() {
+        if let Ok(v) = serde_json::from_str::<OverridesVersion>(line) {
+            out.push_back(v);
+        }
+    }
+    while out.len() > HISTORY_KEEP {
+        out.pop_front();
+    }
+    out
 }
 
 impl AppState {
@@ -76,6 +117,17 @@ impl AppState {
                 "console overrides loaded"
             );
         }
+        let hist_path = history_path(overrides_path.as_deref());
+        let mut history = load_history(hist_path.as_deref());
+        if history.is_empty() && !overrides.is_empty() {
+            history.push_back(OverridesVersion {
+                version: overrides.version,
+                ts_ms: overrides.updated_ms,
+                actor: "denali".into(),
+                action: "loaded".into(),
+                overrides: overrides.clone(),
+            });
+        }
         let st = Arc::new(Self {
             cfg: ArcSwap::from_pointee(cfg),
             cfg_path,
@@ -94,6 +146,14 @@ impl AppState {
             cluster: std::sync::OnceLock::new(),
             upstream_tls_ms: AtomicU64::new(0),
             me: std::sync::OnceLock::new(),
+            history_lines: AtomicUsize::new(
+                hist_path
+                    .as_deref()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map_or(0, |t| t.lines().count()),
+            ),
+            history: parking_lot::Mutex::new(history),
+            history_path: hist_path,
         });
         let _ = st.me.set(Arc::downgrade(&st));
         st.start_alerts(&st.cfg.load())?;
@@ -267,7 +327,64 @@ impl AppState {
         });
     }
 
+    /// [`Self::update_overrides_by`] for changes the node makes itself.
     pub fn update_overrides(&self, f: impl FnOnce(&mut Overrides)) -> anyhow::Result<()> {
+        self.update_overrides_by("denali", "change", f)
+    }
+
+    /// Change the console overrides and keep the result as a new version (who, what).
+    pub fn update_overrides_by(
+        &self,
+        actor: &str,
+        action: &str,
+        f: impl FnOnce(&mut Overrides),
+    ) -> anyhow::Result<()> {
+        let next = self.apply_overrides_change(f)?;
+        let v = OverridesVersion {
+            version: next.version,
+            ts_ms: next.updated_ms,
+            actor: actor.to_string(),
+            action: action.to_string(),
+            overrides: next,
+        };
+        if let Some(p) = &self.history_path {
+            let line = serde_json::to_string(&v).unwrap_or_default();
+            let mut h = self.history.lock();
+            let rewrite = self.history_lines.fetch_add(1, Ordering::Relaxed) + 1 > HISTORY_KEEP * 2;
+            h.push_back(v);
+            while h.len() > HISTORY_KEEP {
+                h.pop_front();
+            }
+            let r = if rewrite {
+                let all: String = h
+                    .iter()
+                    .filter_map(|x| serde_json::to_string(x).ok())
+                    .map(|l| l + "\n")
+                    .collect();
+                self.history_lines.store(h.len(), Ordering::Relaxed);
+                std::fs::write(p, all)
+            } else {
+                use std::io::Write as _;
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)
+                    .and_then(|mut f| f.write_all(format!("{line}\n").as_bytes()))
+            };
+            if let Err(e) = r {
+                tracing::warn!(error = %e, path = %p.display(), "could not write the console change history");
+            }
+        } else {
+            let mut h = self.history.lock();
+            h.push_back(v);
+            while h.len() > HISTORY_KEEP {
+                h.pop_front();
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_overrides_change(&self, f: impl FnOnce(&mut Overrides)) -> anyhow::Result<Overrides> {
         let mut guard = self.overrides.lock();
         let mut next = guard.clone();
         f(&mut next);
@@ -291,8 +408,8 @@ impl AppState {
         self.bot.reconfigure(&self.effective_bot(&cfg.bot));
         self.set_mode(cfg.waf.mode);
         self.cfg.store(Arc::new(cfg));
-        *guard = next;
-        Ok(())
+        *guard = next.clone();
+        Ok(next)
     }
 }
 

@@ -190,6 +190,16 @@ curl -H "Authorization: Bearer $DENALI_TOKEN" \
 The console's Events page, its dossiers (IP, network, country, JA4, host, path, rule) and its search
 box are built on these endpoints.
 
+## Console change history
+
+Every change made in the console (or replicated from a cluster peer) is kept as a version: who, what
+and the resulting overrides, the newest 200 in `denali-console-history.jsonl` next to the state file.
+
+| Endpoint | Role | Does |
+|---|---|---|
+| `GET /api/overrides/history` | viewer | `{current, kept, entries}`, newest first: `version`, `ts_ms`, `actor`, `action`, `changes` (`[{path, before, after}]` against the previous version; a rule or exception that appears or disappears whole is one change) and `current`. |
+| `POST /api/overrides/rollback` `{"version": 41}` | operator | Returns mode, host modes, bot policy, console rules, exceptions and rule switches to that version, as a new version; bans stay as they are. Answers the changes it made. |
+
 ## Rule switches
 
 | Endpoint | Role | Does |

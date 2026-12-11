@@ -251,3 +251,111 @@ async fn rules_toggle_move_and_detection_switches() {
         crate::auth::Action::Analyze
     );
 }
+
+#[tokio::test]
+async fn console_changes_have_a_history_and_roll_back() {
+    let dir = std::env::temp_dir().join(format!(
+        "denali-hist-{}-{}",
+        std::process::id(),
+        crate::core::new_event_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state_file = dir
+        .join("denali-console.json")
+        .to_string_lossy()
+        .to_string();
+    let (state, base, c) = start(Some(TOKEN), |cfg| cfg.admin.state_file = Some(state_file)).await;
+    let (k, v) = bearer();
+    let h = [(k, v.as_str()), ("content-type", "application/json")];
+    let send = |m: &'static str, path: &str, body: &'static str| {
+        let c = c.clone();
+        let url = format!("{base}{path}");
+        async move { call(&c, m, &url, &h, Some(body)).await }
+    };
+    assert_eq!(
+        send(
+            "POST",
+            "/api/rules",
+            r#"{"rule":{"id":"r1","action":"log","paths":["/a"]}}"#
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        send("PUT", "/api/mode", r#"{"mode":"monitor"}"#)
+            .await
+            .status,
+        200
+    );
+    assert_eq!(
+        send("POST", "/api/rules/r1/toggle", r#"{"enabled":false}"#)
+            .await
+            .status,
+        200
+    );
+    let hist = call(
+        &c,
+        "GET",
+        &format!("{base}/api/overrides/history"),
+        &h,
+        None,
+    )
+    .await
+    .json();
+    let e = hist["entries"].as_array().unwrap();
+    assert_eq!(e.len(), 3, "{hist}");
+    assert_eq!(e[0]["action"], "rule switched");
+    assert_eq!(e[0]["actor"], "127.0.0.1 (bearer)");
+    assert_eq!(e[0]["current"], true);
+    assert_eq!(e[0]["changes"][0]["path"], "rules[r1].enabled");
+    assert_eq!(e[0]["changes"][0]["after"], false);
+    assert_eq!(e[1]["changes"][0]["path"], "mode");
+    assert_eq!(
+        e[2]["changes"].as_array().unwrap().len(),
+        1,
+        "a new rule is one change"
+    );
+    assert_eq!(e[2]["changes"][0]["path"], "rules[r1]");
+    assert_eq!(e[2]["changes"][0]["after"], "added");
+    let v_rule = e[2]["version"].as_u64().unwrap();
+    // The history is on disk next to the state file.
+    let lines = std::fs::read_to_string(dir.join("denali-console-history.jsonl")).unwrap();
+    assert_eq!(lines.lines().count(), 3);
+
+    // Roll back to the first version: mode back to the file's, the rule enabled again.
+    let body: &'static str = Box::leak(format!(r#"{{"version":{v_rule}}}"#).into_boxed_str());
+    let r = send("POST", "/api/overrides/rollback", body).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["changes"].as_array().unwrap().len(), 2);
+    assert!(state.overrides.lock().mode.is_none());
+    assert_eq!(state.overrides.lock().rules[0].enabled, None);
+    assert_eq!(state.mode(), crate::core::Mode::Block);
+    let hist = call(
+        &c,
+        "GET",
+        &format!("{base}/api/overrides/history"),
+        &h,
+        None,
+    )
+    .await
+    .json();
+    assert_eq!(
+        hist["entries"][0]["action"],
+        format!("rollback to v{v_rule}")
+    );
+    assert_eq!(
+        send("POST", "/api/overrides/rollback", r#"{"version":99999}"#)
+            .await
+            .status,
+        404
+    );
+    assert!(
+        state
+            .audit
+            .admin_actions()
+            .iter()
+            .any(|a| a["action"] == "overrides_rollback")
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}

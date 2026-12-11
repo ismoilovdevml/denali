@@ -402,7 +402,7 @@ pub async fn bot_policy(st: &Arc<AppState>, req: Request<Incoming>, actor: &str)
     if detail.is_empty() {
         return err(StatusCode::BAD_REQUEST, "nothing to change");
     }
-    let r = st.update_overrides(|o| {
+    let r = st.update_overrides_by(actor, "bot policy", |o| {
         let b = &mut o.bot;
         if let Some(v) = p.challenge_all {
             b.challenge_all = Some(v);
@@ -642,7 +642,7 @@ pub async fn create_rule(st: &Arc<AppState>, req: Request<Incoming>, actor: &str
         return err(StatusCode::CONFLICT, "a rule with this id already exists");
     }
     let detail = json!({ "id": r.id, "toml": rule_toml(&r) });
-    match st.update_overrides(|o| o.rules.push(r)) {
+    match st.update_overrides_by(actor, "rule created", |o| o.rules.push(r)) {
         Ok(()) => {
             st.audit.record_admin(actor, "rule_create", detail).await;
             json_ok(&rules(st))
@@ -692,7 +692,7 @@ pub async fn update_rule(
         .unwrap_or_default();
     let detail = json!({ "id": r.id, "before": before, "toml": rule_toml(&r) });
     let mut found = false;
-    let res = st.update_overrides(|o| {
+    let res = st.update_overrides_by(actor, "rule edited", |o| {
         if let Some(slot) = o.rules.iter_mut().find(|x| x.id == r.id) {
             *slot = r;
             found = true;
@@ -715,7 +715,7 @@ pub async fn delete_rule(st: &Arc<AppState>, id: &str, actor: &str) -> Resp {
             "only rules created in the console can be deleted here; edit denali.toml for the others",
         );
     }
-    match st.update_overrides(|o| o.rules.retain(|r| r.id != id)) {
+    match st.update_overrides_by(actor, "rule deleted", |o| o.rules.retain(|r| r.id != id)) {
         Ok(()) => {
             st.audit
                 .record_admin(actor, "rule_delete", json!({ "id": id }))
@@ -1119,12 +1119,12 @@ pub async fn set_mode(st: &Arc<AppState>, req: Request<Incoming>, actor: &str) -
         (None, Some(m)) => {
             detail = json!({ "from": st.mode(), "to": m });
             let file = st.base_cfg.load().waf.mode;
-            st.update_overrides(|o| o.mode = (m != file).then_some(m))
+            st.update_overrides_by(actor, "mode", |o| o.mode = (m != file).then_some(m))
         }
         (Some(h), m) => {
             let cfg = st.cfg.load();
             detail = json!({ "host": h, "from": st.mode_for(&cfg, h), "to": m });
-            st.update_overrides(|o| match m {
+            st.update_overrides_by(actor, "mode", |o| match m {
                 Some(m) => {
                     o.host_modes.insert(h.clone(), m);
                 }
@@ -1330,7 +1330,7 @@ pub async fn create_exclusion(st: &Arc<AppState>, req: Request<Incoming>, actor:
         );
     }
     let detail = json!({ "id": id, "toml": exclusion_toml(&x) });
-    match st.update_overrides(|o| {
+    match st.update_overrides_by(actor, "exception created", |o| {
         o.exclusions.insert(id.clone(), x);
     }) {
         Ok(()) => {
@@ -1350,7 +1350,7 @@ pub async fn delete_exclusion(st: &Arc<AppState>, id: &str, actor: &str) -> Resp
             "only exceptions made in the console can be deleted here; edit denali.toml for the others",
         );
     }
-    match st.update_overrides(|o| {
+    match st.update_overrides_by(actor, "exception deleted", |o| {
         o.exclusions.remove(id);
     }) {
         Ok(()) => {
@@ -1386,7 +1386,7 @@ fn exclusions_json(st: &AppState) -> Vec<Value> {
 
 pub fn persist_ban(st: &AppState, ip: IpAddr, secs: u64, reason: &str) -> anyhow::Result<()> {
     let now = now_ms();
-    st.update_overrides(|o| {
+    st.update_overrides_by("console", "ban saved", |o| {
         o.bans
             .retain(|b| b.ip != ip && (b.until_ms == 0 || b.until_ms > now));
         o.bans.push(SavedBan {
@@ -1402,7 +1402,7 @@ pub fn forget_ban(st: &AppState, ip: IpAddr) -> anyhow::Result<()> {
     if !st.overrides.lock().bans.iter().any(|b| b.ip == ip) {
         return Ok(());
     }
-    st.update_overrides(|o| o.bans.retain(|b| b.ip != ip))
+    st.update_overrides_by("console", "ban lifted", |o| o.bans.retain(|b| b.ip != ip))
 }
 
 /// `GET /api/overrides`: the console layer, plus `drift`: every value it sets in place of a
@@ -1423,7 +1423,7 @@ pub fn overrides_json(st: &AppState) -> Value {
 /// `Overrides::reset` for the keys).
 pub async fn reset_override(st: &Arc<AppState>, key: &str, actor: &str) -> Resp {
     let mut found = false;
-    let r = st.update_overrides(|o| found = o.reset(key));
+    let r = st.update_overrides_by(actor, "reset to file", |o| found = o.reset(key));
     match r {
         Ok(()) if found => {
             st.audit
@@ -1457,7 +1457,7 @@ pub async fn clear_overrides(st: &Arc<AppState>, section: &str, actor: &str) -> 
     } else {
         Vec::new()
     };
-    let r = st.update_overrides(|o| match section {
+    let r = st.update_overrides_by(actor, "discarded", |o| match section {
         "mode" => o.mode = None,
         "host_modes" => o.host_modes.clear(),
         "bot" => o.bot = Default::default(),
@@ -1505,7 +1505,7 @@ pub async fn toggle_rule(
     if !console && !in_file {
         return err(StatusCode::NOT_FOUND, "no custom rule with this id");
     }
-    let res = st.update_overrides(|o| {
+    let res = st.update_overrides_by(actor, "rule switched", |o| {
         if let Some(r) = o.rules.iter_mut().find(|r| r.id == id) {
             r.enabled = Some(b.enabled);
         } else {
@@ -1558,7 +1558,7 @@ pub async fn move_rule(st: &Arc<AppState>, id: &str, req: Request<Incoming>, act
     let Some(j) = j else {
         return json_ok(&rules(st));
     };
-    match st.update_overrides(|o| o.rules.swap(i, j)) {
+    match st.update_overrides_by(actor, "rule moved", |o| o.rules.swap(i, j)) {
         Ok(()) => {
             st.audit
                 .record_admin(actor, "rule_move", json!({ "id": id, "dir": b.dir }))
@@ -1601,7 +1601,7 @@ pub async fn toggle_detect_rule(
         .disabled_rules
         .iter()
         .any(|r| r.eq_ignore_ascii_case(id));
-    let res = st.update_overrides(|o| {
+    let res = st.update_overrides_by(actor, "detection rule switched", |o| {
         // Back to what the file says: no override needed.
         if b.enabled != file_off {
             o.detect_disabled.remove(id);

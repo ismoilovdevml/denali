@@ -15,6 +15,7 @@ pub mod assets;
 mod console;
 mod explore;
 mod export;
+mod history;
 mod http_util;
 mod identity;
 pub mod overrides;
@@ -475,6 +476,8 @@ impl Admin {
                 identity::route(st, req, &method, p, &auth, &meta, &actor).await
             }
             (&Method::GET, "/api/overrides") => json_ok(&console::overrides_json(st)),
+            (&Method::GET, "/api/overrides/history") => history::history(st),
+            (&Method::POST, "/api/overrides/rollback") => history::rollback(st, req, &actor).await,
             (&Method::DELETE, "/api/overrides") => {
                 let q = parse_query(&query);
                 let get = |n: &str| q.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());

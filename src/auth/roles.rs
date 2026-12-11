@@ -139,6 +139,8 @@ pub const ENDPOINTS: &[EndpointRule] = &[
     ep("GET", "/api/sinks", Action::ReadAudit),
     ep("GET", "/api/cluster", Action::Read),
     ep("GET", "/api/overrides", Action::Read),
+    ep("GET", "/api/overrides/history", Action::Read),
+    ep("POST", "/api/overrides/rollback", Action::ClearOverrides),
     ep("DELETE", "/api/overrides", Action::ClearOverrides),
     ep("GET", "/api/mode", Action::Read),
     ep("PUT", "/api/mode", Action::SetMode),

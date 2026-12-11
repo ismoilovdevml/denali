@@ -178,7 +178,39 @@ export function render(root, ctx) {
           h('div', { class: 'table-wrap' }, h('table', null,
             h('thead', null, h('tr', null, h('th', { text: 'Setting' }), h('th', { text: 'Console' }), h('th', { text: 'denali.toml' }), h('th', { text: 'State' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
             h('tbody', null, driftRows)))) : null,
-        !ov.empty ? h('button', { class: 'btn danger', type: 'button', dataset: { need: 'clear_overrides' }, onclick: () => discard('all', 'all console changes') }, 'Discard all console changes') : null));
+        !ov.empty ? h('button', { class: 'btn danger', type: 'button', dataset: { need: 'clear_overrides' }, onclick: () => discard('all', 'all console changes') }, 'Discard all console changes') : null),
+      historyCard());
+  }
+
+  /** Every version of the console changes, what changed in it, and a way back. */
+  function historyCard() {
+    const box = h('div', { class: 'col gap12' }, h('p', { class: 'muted', text: 'Loading…' }));
+    const val = (v) => (v == null ? '—' : typeof v === 'object' ? JSON.stringify(v) : String(v));
+    const draw = (hist) => {
+      if (!hist.entries.length) { mount(box, h('p', { class: 'empty', text: 'No console changes yet.' })); return; }
+      mount(box, h('div', { class: 'table-wrap' }, h('table', null,
+        h('thead', null, h('tr', null, ['Version', 'When', 'Who', 'What', 'Changes', ''].map((t) => h('th', { text: t })))),
+        h('tbody', null, hist.entries.map((e) => h('tr', null,
+          h('td', { class: 'mono nowrap' }, `v${e.version}`, e.current ? h('span', { class: 'badge allow', style: { 'margin-left': '6px' }, text: 'current' }) : null),
+          h('td', { class: 'small nowrap', title: fmtTime(e.ts_ms, true), text: fmtTime(e.ts_ms, true) }),
+          h('td', { class: 'small path' }, h('span', { title: e.actor, text: e.actor })),
+          h('td', { class: 'small nowrap', text: e.action }),
+          h('td', { class: 'small' }, e.changes.length ? [e.changes.slice(0, 6).map((c) => h('div', { class: 'mono' }, h('span', { class: 'muted', text: c.path + ': ' }), `${val(c.before)} → ${val(c.after)}`)),
+            e.changes.length > 6 ? h('div', { class: 'muted', text: `+ ${e.changes.length - 6} more` }) : null] : h('span', { class: 'muted', text: 'no change' })),
+          h('td', { class: 'right' }, e.current ? null : h('button', { class: 'btn xs', type: 'button', dataset: { need: 'clear_overrides' }, text: 'Roll back to here', onclick: () => rollback(e.version) }))))))),
+      h('p', { class: 'small muted', text: `The newest ${hist.kept} versions are kept (denali-console-history.jsonl next to the state file). A rollback is itself a new version; bans are not rolled back.` }));
+    };
+    async function rollback(version) {
+      if (!(await confirmBox(`Roll back to v${version}?`, 'Mode, host modes, bot policy, console rules, exceptions and rule switches return to that version; the current bans stay. The rollback is recorded as a new version, so it can be undone the same way.', 'Roll back', true))) return;
+      try {
+        const r = await api('/api/overrides/rollback', { method: 'POST', json: { version } });
+        toast(r.changes.length ? `Rolled back to v${version}: ${r.changes.length} change${r.changes.length === 1 ? '' : 's'}` : 'Nothing to change');
+        ctx.refreshStats();
+        protection();
+      } catch (e) { toast(e.message, true); }
+    }
+    api('/api/overrides/history').then(draw).catch((e) => mount(box, h('p', { class: 'form-err', text: e.message })));
+    return h('section', { class: 'glass card' }, h('div', null, h('h2', { text: 'Change history' }), h('p', { class: 'card-sub', text: 'Every change made in the console (or replicated from a cluster peer), who made it and what changed.' })), box);
   }
 
   async function config() {
