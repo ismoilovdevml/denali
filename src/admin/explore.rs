@@ -292,6 +292,69 @@ const CAMPAIGN_EVENTS: usize = 100_000;
 /// `GET /api/campaigns?since_ms=&until_ms=&gap_secs=300&min_events=10&limit=30&source=memory|index`
 /// plus any event filter: hostile events grouped by category, host and route template, split
 /// where the attack pauses longer than `gap_secs`.
+/// Events matching `f` from memory or the event index (up to [`CAMPAIGN_EVENTS`]): (events,
+/// partial, source name). `what` names the caller in the error for `source=audit`.
+async fn collect(
+    st: &Arc<AppState>,
+    params: &[(String, String)],
+    f: crate::audit::EventFilter,
+    what: &str,
+) -> Result<(Vec<Arc<crate::core::Event>>, bool, &'static str), Resp> {
+    let src = source(st, params)?;
+    match src {
+        Source::Memory => Ok((st.audit.recent(&EventFilterExt::all(f)), false, "memory")),
+        Source::Index(ix) => {
+            let r = tokio::task::spawn_blocking(move || {
+                let mut v: Vec<Arc<crate::core::Event>> = Vec::new();
+                let run = ix.scan(&f, crate::audit::index::Budget::default(), |e| {
+                    v.push(e.clone());
+                    v.len() < CAMPAIGN_EVENTS
+                });
+                run.map(|r| (v, r.partial))
+            })
+            .await;
+            match r {
+                Ok(Ok((v, p))) => {
+                    let cut = v.len() >= CAMPAIGN_EVENTS;
+                    Ok((v, p || cut, "index"))
+                }
+                Ok(Err(e)) => Err(err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("reading the event index: {e}"),
+                )),
+                Err(e) => Err(err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())),
+            }
+        }
+        Source::Audit(..) => Err(err(
+            StatusCode::BAD_REQUEST,
+            &format!("{what} read memory or the event index (source=memory|index)"),
+        )),
+    }
+}
+
+/// `GET /api/readiness`: what block mode would stop (would-block events of monitor mode), per host
+/// and rule, with the rows that look like false positives. Default window: the last 24 hours.
+pub async fn readiness(st: &Arc<AppState>, query: &str) -> Resp {
+    let params = parse_query(query);
+    let mut f = filter_from_query(query);
+    f.action = Some("monitored".into());
+    if f.since_ms.is_none() {
+        f.since_ms = Some(crate::core::now_ms().saturating_sub(86_400_000));
+    }
+    let limit = param(&params, "limit")
+        .parse::<usize>()
+        .unwrap_or(100)
+        .clamp(1, 1000);
+    let (evs, partial, name) = match collect(st, &params, f, "readiness").await {
+        Ok(x) => x,
+        Err(r) => return r,
+    };
+    let mut v = crate::audit::readiness::report(evs.iter().map(|e| &**e), limit);
+    v["partial"] = json!(partial);
+    v["source"] = json!(name);
+    json_ok(&v)
+}
+
 pub async fn campaigns(st: &Arc<AppState>, query: &str) -> Resp {
     let params = parse_query(query);
     let mut f = filter_from_query(query);
@@ -311,42 +374,9 @@ pub async fn campaigns(st: &Arc<AppState>, query: &str) -> Resp {
         .parse::<usize>()
         .unwrap_or(30)
         .clamp(1, 200);
-    let src = match source(st, &params) {
-        Ok(s) => s,
+    let (evs, partial, name) = match collect(st, &params, f, "campaigns").await {
+        Ok(x) => x,
         Err(r) => return r,
-    };
-    let (evs, partial, name) = match src {
-        Source::Memory => (st.audit.recent(&EventFilterExt::all(f)), false, "memory"),
-        Source::Index(ix) => {
-            let r = tokio::task::spawn_blocking(move || {
-                let mut v: Vec<Arc<crate::core::Event>> = Vec::new();
-                let run = ix.scan(&f, crate::audit::index::Budget::default(), |e| {
-                    v.push(e.clone());
-                    v.len() < CAMPAIGN_EVENTS
-                });
-                run.map(|r| (v, r.partial))
-            })
-            .await;
-            match r {
-                Ok(Ok((v, p))) => {
-                    let cut = v.len() >= CAMPAIGN_EVENTS;
-                    (v, p || cut, "index")
-                }
-                Ok(Err(e)) => {
-                    return err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        &format!("reading the event index: {e}"),
-                    );
-                }
-                Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-            }
-        }
-        Source::Audit(..) => {
-            return err(
-                StatusCode::BAD_REQUEST,
-                "campaigns read memory or the event index (source=memory|index)",
-            );
-        }
     };
     let n = evs.len();
     let groups = crate::audit::campaigns::group(evs.iter().map(|e| &**e), gap, min, limit);

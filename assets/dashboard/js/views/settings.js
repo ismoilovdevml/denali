@@ -3,6 +3,39 @@ import { h, mount, icon, api, store, toast, confirmBox, copyText, fmtInt, fmtTim
 
 let tab = 'protection';
 
+/**
+ * "Ready for block mode?": what block mode would stop per host (the would-block events of the last
+ * 24 hours), with the rules that look like false positives and why.
+ */
+function readinessCard(setHost) {
+  const body = h('div', { class: 'col gap8' }, h('p', { class: 'muted', text: 'Checking…' }));
+  const load = async () => {
+    let r;
+    try { r = await api('/api/readiness?source=index'); } catch { try { r = await api('/api/readiness'); } catch (e) { mount(body, h('p', { class: 'empty', text: `Could not check: ${e.message}` })); return; } }
+    if (!r.hosts.length) { mount(body, h('p', { class: 'empty', text: `No would-block events in the last 24 hours (${r.source === 'index' ? 'event index' : 'events in memory'}). A host in monitor mode with real traffic and none of these is ready.` })); return; }
+    const ready = r.hosts.filter((x) => x.verdict === 'ready');
+    mount(body,
+      h('p', { class: 'small muted', text: `${fmtInt(r.events)} would-block events in the last 24 hours on ${fmtInt(r.hosts_total)} host${r.hosts_total === 1 ? '' : 's'} (${r.source === 'index' ? 'event index' : 'events in memory'}${r.partial ? ', partial' : ''}). ${ready.length} look ready; the others have rules to look at first.` }),
+      h('div', { class: 'table-wrap' }, h('table', null,
+        h('thead', null, h('tr', null, h('th', { text: 'Host' }), h('th', { text: 'Verdict' }), h('th', { class: 'right', text: 'Would block' }), h('th', { text: 'Rules to look at' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
+        h('tbody', null, r.hosts.map((x) => h('tr', null,
+          h('td', { class: 'mono small', text: x.host }),
+          h('td', null, h('span', { class: 'badge ' + (x.verdict === 'ready' ? 'allow' : 'challenge'), text: x.verdict === 'ready' ? 'Ready' : 'Review' })),
+          h('td', { class: 'right num', text: `${fmtInt(x.events)} · ${fmtInt(x.clients)} clients` }),
+          h('td', { class: 'small' }, x.rules.filter((rl) => rl.review).slice(0, 3).map((rl) => h('div', null,
+            h('button', { class: 'linkbtn mono', type: 'button', text: rl.rule, title: 'Open these events', onclick: () => location.assign('#events?' + new URLSearchParams({ host: x.host, rule: rl.rule, action: 'monitored' })) }),
+            ` ${fmtInt(rl.events)} from ${fmtInt(rl.clients)} clients: ${rl.reasons.join('; ')}`,
+            rl.top_paths[0] ? h('span', { class: 'mono muted', text: ` (${rl.top_paths[0].path})` }) : null)),
+          x.verdict === 'ready' ? h('span', { class: 'muted', text: x.rules.map((rl) => rl.rule).slice(0, 3).join(', ') }) : null),
+          h('td', { class: 'right nowrap' }, x.verdict === 'ready' ? h('button', { class: 'btn sm', type: 'button', dataset: { need: 'set_mode' }, text: 'Block', onclick: () => setHost(x.host, 'block').catch((e) => { if (e.message) toast(e.message, true); }) }) : null)))))));
+  };
+  load();
+  return h('section', { class: 'glass card card-in' },
+    h('div', { class: 'row between wrap' }, h('div', null, h('h2', { text: 'Ready for block mode?' }), h('p', { class: 'card-sub', text: 'What block mode would stop, per host, over the last 24 hours. A rule is worth a look before blocking when it mostly hits your own clients (internal addresses, service clients) or many ordinary users that the application served normally.' })),
+      h('button', { class: 'btn sm', type: 'button', text: 'Check again', onclick: load })),
+    body);
+}
+
 export function render(root, ctx) {
   ctx.setHeader('Settings', 'Enforcement mode, changes made in the console, configuration, audit trail and look and feel.');
   const panel = h('div', { class: 'col gap16', role: 'tabpanel', id: 'settings-panel' });
@@ -171,6 +204,7 @@ export function render(root, ctx) {
         hostRows.length || patternRows.length ? h('div', { class: 'table-wrap' }, h('table', { class: 'host-modes' },
           h('thead', null, h('tr', null, h('th', { text: 'Host' }), h('th', { text: 'Mode' }), h('th', { text: 'From' }), h('th', { class: 'right', text: 'Would block' }), h('th', { class: 'right', text: 'Blocked' }))),
           h('tbody', null, patternRows, hostRows))) : h('p', { class: 'empty', text: 'No hosts seen yet. Type a host above to give it its own mode before traffic arrives.' })),
+      readinessCard(setHost),
       h('section', { class: 'glass card card-in' },
         h('div', null, h('h2', { text: 'Changes made in the console' }), h('p', { class: 'card-sub', text: ov.persisted ? 'Saved atomically to the file below, loaded at startup and kept across reloads. They win over denali.toml, so a config managed by Ansible or GitOps can differ from what runs: the table lists every such value.' : 'Not persisted: no audit path or config file to put them next to. Set [admin] state_file.' })),
         h('dl', { class: 'kv' },

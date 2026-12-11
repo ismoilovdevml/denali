@@ -60,7 +60,7 @@ pub fn gate(method: &Method, path: &str) -> Gate {
     let get = method == Method::GET || method == Method::HEAD;
     match path {
         "/api/events" | "/api/events/facets" | "/api/campaigns" | "/api/events/stream"
-        | "/api/export"
+        | "/api/export" | "/api/readiness"
             if get =>
         {
             Gate::Filter

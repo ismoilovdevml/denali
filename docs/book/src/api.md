@@ -239,6 +239,17 @@ some hosts gets no `global` and only their hosts. The Overview shows flagged ite
 Analytics shows the full list, and "What changed?" compares the hostile events of the last
 10 minutes with the hour before, by IP, network, country, path, rule and user agent.
 
+## Block-mode readiness
+
+`GET /api/readiness` (viewer) takes the would-block events of monitor mode (default: the last
+24 hours; the event filter and `source=memory|index` apply) and reports per host what block mode
+would stop: per rule the events, distinct clients, internal and service-client shares, requests the
+application served normally (2xx/3xx) and the busiest route templates. A rule is marked `review`
+with its `reasons` when most of its events come from internal addresses (private, CGNAT, loopback)
+or configured service clients, or when 20 or more clients, none above a fifth of the events, trip
+it and the application answered most of them normally. A host without such rules is `ready`.
+Settings → "Ready for block mode?" shows it with a Block button for ready hosts.
+
 ## Console change history
 
 Every change made in the console (or replicated from a cluster peer) is kept as a version: who, what

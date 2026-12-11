@@ -486,6 +486,7 @@ impl Admin {
             (&Method::GET, "/api/events") => explore::events(st, &query).await,
             (&Method::GET, "/api/events/facets") => explore::facets(st, &query).await,
             (&Method::GET, "/api/campaigns") => explore::campaigns(st, &query).await,
+            (&Method::GET, "/api/readiness") => explore::readiness(st, &query).await,
             (&Method::GET, "/api/events/stream") => self.stream(&query, &req, &auth),
             (&Method::GET, p) if p.starts_with("/api/events/") => {
                 let id = percent_decode(&p["/api/events/".len()..]);

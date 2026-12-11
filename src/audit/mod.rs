@@ -17,6 +17,7 @@ pub mod index;
 pub mod net_stats;
 pub mod pdf;
 pub mod persist;
+pub mod readiness;
 pub mod redact;
 pub mod report;
 pub mod sink;

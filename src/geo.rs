@@ -86,7 +86,7 @@ fn open(path: &Option<String>, what: &str) -> anyhow::Result<Option<Reader<Vec<u
 }
 
 /// Addresses that never have a public location.
-fn is_public(ip: &IpAddr) -> bool {
+pub fn is_public(ip: &IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             !(v.is_private()
