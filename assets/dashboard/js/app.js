@@ -11,6 +11,7 @@ import { bindApp, openEvent, openDossier, closeDrawer, banIps, explore, addFilte
 const VIEWS = {
   overview: { nav: 'Overview', icon: 'overview', load: () => import('./views/overview.js') },
   events: { nav: 'Events', icon: 'events', load: () => import('./views/events.js') },
+  alerts: { nav: 'Alerts', icon: 'bell', load: () => import('./views/alerts.js') },
   threatmap: { nav: 'Threat Map', icon: 'map', load: () => import('./views/threatmap.js') },
   bots: { nav: 'AI Bot Shield', icon: 'bot', load: () => import('./views/bots.js') },
   analytics: { nav: 'Analytics', icon: 'analytics', load: () => import('./views/analytics.js') },
@@ -41,12 +42,29 @@ async function refreshStats() {
     if (e.status !== 401 && shell.health) shell.healthLine.textContent = e.message;
   }
 }
+/** Firing alerts in the sidebar (and on the Alerts nav entry). */
+async function refreshAlerts() {
+  try {
+    const a = await api('/api/alerts');
+    const firing = a.enabled ? a.rules.filter((r) => r.firing).map((r) => r.name) : [];
+    if (shell.healthAlerts) {
+      shell.healthAlerts.hidden = !firing.length;
+      shell.healthAlerts.textContent = `${firing.length} alert${firing.length === 1 ? '' : 's'} firing`;
+      shell.healthAlerts.title = firing.join(', ');
+    }
+    const nav = shell.nav && shell.nav.querySelector('a[data-view=alerts] span');
+    if (nav) nav.textContent = firing.length ? `Alerts (${firing.length})` : 'Alerts';
+  } catch { /* shown on the Alerts page */ }
+}
+let alertsTimer = null;
 function startPolling() {
   stopPolling();
   refreshStats();
+  refreshAlerts();
   statsTimer = setInterval(() => { if (!document.hidden) refreshStats(); }, 5000);
+  alertsTimer = setInterval(() => { if (!document.hidden) refreshAlerts(); }, 15000);
 }
-function stopPolling() { if (statsTimer) clearInterval(statsTimer); statsTimer = null; }
+function stopPolling() { if (statsTimer) clearInterval(statsTimer); statsTimer = null; if (alertsTimer) clearInterval(alertsTimer); alertsTimer = null; }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && statsTimer) refreshStats(); });
 
 /** Subscribe to the live event feed (SSE). Returns a close function. */
@@ -371,7 +389,8 @@ function buildShell() {
   const healthTitle = h('span', { text: 'Protecting' });
   const healthLine = h('span');
   const healthLine2 = h('span');
-  const health = h('div', { class: 'health' }, h('b', null, healthDot, healthTitle), healthLine, healthLine2);
+  const healthAlerts = h('a', { href: '#alerts', class: 'sink-err', hidden: true });
+  const health = h('div', { class: 'health' }, h('b', null, healthDot, healthTitle), healthLine, healthLine2, healthAlerts);
   const sidebar = h('aside', { class: 'sidebar glass-dark' },
     h('a', { class: 'brand', href: '#overview', 'aria-label': 'Denali overview' }, logo(34), h('div', null, h('b', { text: 'Denali' }), h('span', { text: 'Self-hosted WAF' }))),
     nav, health);
@@ -408,7 +427,7 @@ function buildShell() {
       h('div', { class: 'head-tools' }, picker.el, searchForm.el, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
     view);
   const skip = h('a', { href: '#main', class: 'sr-only', text: 'Skip to content', onclick: (e) => { e.preventDefault(); main.focus(); } });
-  Object.assign(shell, { nav, health, healthDot, healthTitle, healthLine, healthLine2, h1, sub, view, main, picker, search: searchForm });
+  Object.assign(shell, { healthAlerts, nav, health, healthDot, healthTitle, healthLine, healthLine2, h1, sub, view, main, picker, search: searchForm });
   bindApp({ main });
   mount(root, skip, h('div', { class: 'shell' }, sidebar, main));
 }

@@ -513,6 +513,8 @@ pub struct Auditor {
     index: Option<Arc<index::Index>>,
     /// Why the index is not running although it is enabled.
     index_error: Option<String>,
+    /// The alert engine, once `[alert]` has rules (set by the app state).
+    alerts: ArcSwapOption<crate::alert::Engine>,
 }
 
 impl Auditor {
@@ -614,6 +616,7 @@ impl Auditor {
             persist_ctl,
             index,
             index_error,
+            alerts: ArcSwapOption::empty(),
         })
     }
 
@@ -634,6 +637,10 @@ impl Auditor {
         // The index holds what the audit log holds, so it can be rebuilt from it.
         if logged && let Some(i) = &self.index {
             i.offer(&ev);
+        }
+        // Alerts see every inspected request (ratios such as the 5xx share need the allowed ones).
+        if let Some(a) = &*self.alerts.load() {
+            a.offer(&ev);
         }
         self.ring.push(ev.clone());
         let _ = self.tx.send(ev);
@@ -879,6 +886,16 @@ impl Auditor {
             "stats_persistence": self.persist.json(),
             "index": self.index_json(),
         })
+    }
+
+    /// Attach the alert engine (it receives every recorded event from then on).
+    pub fn set_alerts(&self, e: Arc<crate::alert::Engine>) {
+        self.alerts.store(Some(e));
+    }
+
+    /// The alert engine, if running.
+    pub fn alerts(&self) -> Option<Arc<crate::alert::Engine>> {
+        self.alerts.load_full()
     }
 
     /// The event index, if enabled and open.

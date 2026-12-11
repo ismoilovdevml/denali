@@ -37,6 +37,8 @@ pub struct AppState {
     /// Last time (ms) a trusted proxy forwarded a request with `X-Forwarded-Proto: https` to a
     /// plain listener (0 = never since start): TLS is terminated in front of Denali.
     upstream_tls_ms: AtomicU64,
+    /// This state, for background parts started later (the alert engine on a reload).
+    me: std::sync::OnceLock<std::sync::Weak<AppState>>,
 }
 
 impl AppState {
@@ -74,7 +76,7 @@ impl AppState {
                 "console overrides loaded"
             );
         }
-        Ok(Arc::new(Self {
+        let st = Arc::new(Self {
             cfg: ArcSwap::from_pointee(cfg),
             cfg_path,
             detect: ArcSwap::from_pointee(detect),
@@ -91,7 +93,31 @@ impl AppState {
             auth,
             cluster: std::sync::OnceLock::new(),
             upstream_tls_ms: AtomicU64::new(0),
-        }))
+            me: std::sync::OnceLock::new(),
+        });
+        let _ = st.me.set(Arc::downgrade(&st));
+        st.start_alerts(&st.cfg.load())?;
+        Ok(st)
+    }
+
+    /// Start the alert engine when `[alert]` has rules or channels, or hand it a new config.
+    fn start_alerts(&self, cfg: &Config) -> anyhow::Result<()> {
+        if let Some(e) = self.audit.alerts() {
+            e.reconfigure(&cfg.alert);
+            return Ok(());
+        }
+        if cfg.alert.rules.is_empty() && cfg.alert.channels.is_empty() {
+            return Ok(());
+        }
+        let me = self.me.get().cloned().unwrap_or_default();
+        let e = crate::alert::Engine::start(&cfg.alert, me)?;
+        self.audit.set_alerts(e);
+        tracing::info!(
+            rules = cfg.alert.rules.len(),
+            channels = cfg.alert.channels.len(),
+            "alert engine started"
+        );
+        Ok(())
     }
 
     pub fn mode(&self) -> Mode {
@@ -187,6 +213,7 @@ impl AppState {
         self.bot.reconfigure(&self.effective_bot(&cfg.bot));
         self.bans.configure(&cfg.bot);
         self.set_mode(cfg.waf.mode);
+        self.start_alerts(&cfg)?;
         self.cfg.store(Arc::new(cfg));
         self.base_cfg.store(Arc::new(base));
         Ok(())

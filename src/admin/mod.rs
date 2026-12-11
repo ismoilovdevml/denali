@@ -10,6 +10,7 @@
 //!   CSRF header (blocks cross-site form posts from a browser on the same machine).
 //! * `/cluster/*` is answered before any of this, with the cluster token (see `crate::cluster`).
 
+mod alerts;
 pub mod assets;
 mod console;
 mod explore;
@@ -424,6 +425,9 @@ impl Admin {
                     ),
                 }
             }
+            (&Method::GET, "/api/alerts") => alerts::status(st),
+            (&Method::POST, "/api/alerts/test") => alerts::test(st, req, &actor).await,
+            (&Method::POST, "/api/alerts/mute") => alerts::mute(st, req, &actor).await,
             (&Method::GET, "/api/bans") => self.list_bans(),
             (&Method::POST, "/api/bans") => self.add_ban(req, &actor).await,
             (&Method::GET, "/api/geo") => json_ok(&st.audit.geo(60)),
@@ -1123,7 +1127,7 @@ pub(crate) fn filter_for_tests(q: &str) -> EventFilter {
     filter_from_query(q)
 }
 
-pub(super) fn filter_from_query(q: &str) -> EventFilter {
+pub(crate) fn filter_from_query(q: &str) -> EventFilter {
     let mut f = EventFilter::default();
     let mut not = EventFilter::default();
     for (k, v) in parse_query(q) {

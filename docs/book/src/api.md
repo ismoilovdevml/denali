@@ -190,6 +190,14 @@ curl -H "Authorization: Bearer $DENALI_TOKEN" \
 The console's Events page, its dossiers (IP, network, country, JA4, host, path, rule) and its search
 box are built on these endpoints.
 
+## Alerts
+
+| Endpoint | Role | Does |
+|---|---|---|
+| `GET /api/alerts` | viewer | `{enabled, rules, channels, history, received, dropped}`: each rule with `firing`, `value`, `fired`, `last_fired_ms`, `muted_until_ms`; each channel with `sent`, `failed`, `last_error`; the newest alerts with their delivery per channel. `{enabled: false}` without `[alert]` rules or channels. |
+| `POST /api/alerts/test` `{"channel": "ops"}` | operator | Sends a test message and answers once it was delivered (HTTP 502 with the reason otherwise). |
+| `POST /api/alerts/mute` `{"rule": "blocked-flood", "minutes": 60}` | operator | Records the rule's alerts without sending them until then; `minutes: 0` lifts the mute. |
+
 ## Role matrix
 
 The minimum role for each endpoint. Higher roles can do everything lower roles can. Endpoints not

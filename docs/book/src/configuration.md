@@ -547,6 +547,77 @@ Personal API tokens (`dnl_...`) bound to an account; see [Admin API and API toke
 | `state_file` | unset | Replicated state. Default: `denali-cluster.json` next to the console state file. |
 | `rate_scale` | `"none"` | "none" or "divide" (each node enforces limit / live nodes). See `rate`. |
 
+## `[alert]`
+
+Alerts on this node's traffic and machinery, sent to Telegram, Slack or a webhook. Every node
+evaluates its own traffic and names itself in messages. A reload applies new rules and channels;
+rules that did not change keep their state (a firing alert does not fire again). The console's
+Alerts page shows the rules, channels (with a test button), mutes and the history; every alert is
+also an admin record (`alert`) in the audit log.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `console_url` | unset | Console address for the links in messages, e.g. `https://waf.example.com:9090`. |
+| `node_name` | unset | Name of this node in messages. Default: the cluster node name, else the host name. |
+| `queue_size` | `65536` | Events waiting for evaluation; beyond it they are dropped and counted (`alert_dropped`). |
+| `history` | `500` | Alerts kept for the console's history. |
+
+### `[[alert.channel]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | Name rules refer to. |
+| `type` | `"telegram"` | `"telegram"`, `"slack"` (incoming webhook) or `"webhook"` (JSON POST). |
+| `bot_token`, `bot_token_file` | unset | telegram: the bot token (prefer the file). |
+| `chat_id` | unset | telegram: chat, group or channel id (`-100…`) or `@channelname`. |
+| `api_url` | `"https://api.telegram.org"` | telegram: API base (a proxy). |
+| `url`, `url_file` | unset | slack / webhook: target URL (Slack URLs are secrets: prefer the file). |
+| `hmac_secret`, `hmac_secret_file` | unset | webhook: HMAC-SHA256 key; the signature goes in `X-Denali-Signature: sha256=<hex>` (as the webhook sink). |
+| `headers` | `{}` | Extra HTTP headers. |
+| `ca_file` | unset | PEM file with extra CA certificates. |
+| `timeout_secs` | `10` | Per attempt. |
+| `max_attempts` | `4` | Attempts per message (1 s, 2 s, 4 s ... between them; 4xx answers other than 408/429 are not retried). |
+| `min_severity` | `"info"` | Only alerts of at least this severity go to this channel. |
+
+Secret files are read when a message is sent, so a rotated file takes effect at once. Error texts
+shown in the console never contain the URL (a Telegram URL carries the token).
+
+### `[[alert.rule]]`
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | Unique name. |
+| `kind` | `"threshold"` | `"threshold"`, `"event"`, `"ratio"` or `"ops"` (below). |
+| `filter` | `""` | Event filter in the API's query syntax (see [Event filters](api.md#event-filters)): `action=block`, `rule=sqli-*&not_ip=10.0.0.0/8`, `status=5xx&host=api.example.com`. Empty = every inspected request. |
+| `of` | `""` | ratio: the events the share is taken of. Empty = every inspected request. |
+| `threshold` | `0` | threshold: events in the window; ratio: percent; ops: count (at least 1). |
+| `window_secs` | `60` | Sliding window, 10 to 86400 seconds. |
+| `min_events` | `20` | ratio: no alert while fewer `of` events are in the window. |
+| `group_by` | `"ip"` | event: `"none"`, `"ip"`, `"rule"`, `"host"`, `"path"`, `"asn"` or `"country"`; one message per value per cooldown. |
+| `check` | unset | ops: `"audit_dropped"`, `"audit_write_errors"`, `"index_dropped"`, `"sink_failed"`, `"peer_down"` or `"alert_dropped"`. |
+| `severity` | `"warning"` | `"info"`, `"warning"` or `"critical"`. |
+| `cooldown_secs` | `900` | threshold / ratio / ops: repeat a firing alert after this long; event: per group value. |
+| `max_messages` | `10` | event: messages per cooldown for the whole rule; further matches are counted and reported in the next message. 0 = no limit. |
+| `channels` | `[]` | Channel names; empty = every channel. |
+| `notify_resolved` | `true` | Send a "resolved" message when a threshold, ratio or ops alert clears. |
+| `enabled` | `true` | |
+
+Kinds:
+
+- **threshold:** the events matching `filter` within `window_secs` reach `threshold`. The message
+  names the top IPs, paths and rules of the window and links to those events.
+- **event:** one event matching `filter` (a high score, a rule family), with its IP, request and
+  rule; `group_by` and `cooldown_secs` keep one attacker from sending a message per request, and
+  `max_messages` caps a burst from many IPs.
+- **ratio:** `filter` is at least `threshold` percent of `of` (for example the 5xx share of every
+  request), once at least `min_events` `of` events are in the window.
+- **ops:** the node itself: records dropped by the audit log, the event index or the alert engine,
+  audit write errors, SIEM sink failures, or cluster peers that are down.
+
+Alerts look at every inspected request (allowed ones too, so ratios work), on a bounded queue; the
+proxy never waits for them. Muting a rule in the console (1 h, 4 h, 1 day) records its alerts
+without sending them; mutes do not survive a restart.
+
 ## `[log]`
 
 Operational log (startup, upstream health, reloads, errors); security events go to `[audit]`.

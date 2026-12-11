@@ -161,7 +161,7 @@ impl Default for SinkConfig {
     }
 }
 
-fn read_secret(
+pub(crate) fn read_secret(
     inline: &Option<String>,
     file: &Option<String>,
     what: &str,
@@ -413,7 +413,7 @@ pub fn start(cfg: &SinkConfig, index: usize) -> anyhow::Result<SinkHandle> {
     })
 }
 
-fn local_hostname() -> String {
+pub(crate) fn local_hostname() -> String {
     std::env::var("HOSTNAME")
         .ok()
         .filter(|h| !h.is_empty())
@@ -426,7 +426,7 @@ fn local_hostname() -> String {
         .unwrap_or_else(|| "-".into())
 }
 
-fn client_tls(ca_file: Option<&str>) -> anyhow::Result<Arc<rustls::ClientConfig>> {
+pub(crate) fn client_tls(ca_file: Option<&str>) -> anyhow::Result<Arc<rustls::ClientConfig>> {
     let mut roots = rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     if let Some(p) = ca_file {

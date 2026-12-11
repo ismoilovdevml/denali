@@ -269,6 +269,34 @@ metrics_public = false
 # require_client_cert = true
 # rate_scale = "none"                   # "divide": per-node rate limits / live node count
 
+# Alerts: rules on this node's traffic, sent to Telegram, Slack or a webhook (see [alert] in the docs).
+# [alert]
+# console_url = "https://waf.example.com:9090"   # links in messages
+# [[alert.channel]]
+# name = "ops"
+# type = "telegram"                     # telegram | slack | webhook
+# bot_token_file = "/etc/denali/telegram.token"
+# chat_id = "-1001234567890"
+# [[alert.rule]]
+# name = "blocked-flood"
+# filter = "action=block"               # the API's event filter syntax
+# threshold = 500                       # events in window_secs
+# window_secs = 60
+# severity = "critical"
+# [[alert.rule]]
+# name = "upstream-5xx"
+# kind = "ratio"
+# filter = "status=5xx"
+# threshold = 5                         # percent of every request
+# [[alert.rule]]
+# name = "log4shell"
+# kind = "event"                        # one message per IP per cooldown
+# filter = "rule=jndi-*"
+# [[alert.rule]]
+# name = "audit-drops"
+# kind = "ops"
+# check = "audit_dropped"               # audit_dropped | audit_write_errors | index_dropped | sink_failed | peer_down
+
 # Custom rules: every condition present must match. action: allow | log | challenge | block
 [[rule]]
 id = "admin-internal-only"

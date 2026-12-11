@@ -1,6 +1,7 @@
 //! Denali: a fast, self-hosted web application firewall.
 
 pub mod admin;
+pub mod alert;
 pub mod audit;
 pub mod auth;
 pub mod bot;

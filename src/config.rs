@@ -22,6 +22,8 @@ pub struct Config {
     pub geoip: crate::geo::GeoConfig,
     pub cluster: crate::cluster::ClusterConfig,
     pub log: crate::logging::LogConfig,
+    /// Alert rules and notification channels (`[alert]`).
+    pub alert: crate::alert::AlertConfig,
     #[serde(rename = "route")]
     pub routes: Vec<RouteConfig>,
     #[serde(rename = "rule")]
@@ -69,6 +71,7 @@ impl Config {
         if self.server.upstream.is_empty() && self.routes.is_empty() {
             anyhow::bail!("set server.upstream or at least one [[route]]");
         }
+        self.alert.validate()?;
         for u in self.server.upstream.iter() {
             crate::net::upstream::parse_target(u, self.server.upstream_http2)?;
         }
