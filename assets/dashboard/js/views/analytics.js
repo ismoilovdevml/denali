@@ -1,5 +1,5 @@
 // Analytics: trend per metric, attack categories, week heatmap, status codes, latency, targeted paths.
-import { h, mount, fmtInt, fmtNum, fmtPct, fmtUs, fmtMs, fmtAgo, catLabel, radioGroup, userBusy, applyCoverage, RANGE_OPTIONS, RANGE_LABEL, rangeText, defaultRange, coveredSeries } from '../lib.js';
+import { h, mount, fmtInt, fmtNum, fmtPct, fmtUs, fmtMs, fmtAgo, catLabel, radioGroup, userBusy, applyCoverage, RANGE_OPTIONS, RANGE_LABEL, rangeText, defaultRange, coveredSeries, sharedRange, setSharedRange } from '../lib.js';
 import { areaChart, donut, downsample, CAT_COLORS } from '../charts.js';
 import { topHostsCard } from '../scopes.js';
 
@@ -31,8 +31,10 @@ export function render(root, ctx) {
   if (monBtn) monBtn.title = 'Requests monitor mode let through that block mode would have blocked or challenged';
   // Same choices as the Overview; until one is picked, 1 hour while the statistics are younger than an hour.
   const RANGE = { '1h': ['10s', 1], '24h': ['1m', 10], '7d': ['1h', 1], '30d': ['1d', 1] };
+  const sr = sharedRange();
+  if (sr) { range = sr; rangePicked = true; }
   let autoRange = !rangePicked;
-  const rangeSeg = radioGroup(RANGE_OPTIONS, range, (v) => { range = v; rangePicked = true; autoRange = false; update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Time range' });
+  const rangeSeg = radioGroup(RANGE_OPTIONS, range, (v) => { range = v; rangePicked = true; autoRange = false; setSharedRange(v); update(ctx.stats); }, { cls: 'seg glass-dark', label: 'Time range' });
   for (const b of rangeSeg.querySelectorAll('button')) { b.dataset.title = RANGE_LABEL[b.dataset.v]; b.title = b.dataset.title; }
   const cmp = h('input', { type: 'checkbox', checked: compare });
   cmp.addEventListener('change', () => { compare = cmp.checked; update(ctx.stats); });

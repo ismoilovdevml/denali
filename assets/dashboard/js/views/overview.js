@@ -1,5 +1,5 @@
 // Overview: KPIs, traffic, posture, live map, event stream and top lists. Every figure is real.
-import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage, RANGE_OPTIONS, rangeText, defaultRange, coveredSeries } from '../lib.js';
+import { h, s, mount, icon, api, qs, toast, confirmBox, fmtNum, fmtInt, fmtPct, fmtUs, fmtBytes, fmtDur, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, badge, barRow, radioGroup, POLICY_LABEL, userBusy, applyCoverage, RANGE_OPTIONS, rangeText, defaultRange, coveredSeries, sharedRange, setSharedRange } from '../lib.js';
 import { areaChart, sparkline, ring, downsample } from '../charts.js';
 import { setUnderAttack } from '../investigate.js';
 import { centroid, proj, arcPath } from '../geo.js';
@@ -40,6 +40,8 @@ function delta(cur, prev) {
 
 export function render(root, ctx) {
   ctx.setHeader('Overview', 'Loading…');
+  const sr = sharedRange();
+  if (sr) { range = sr; rangePicked = true; }
   const parts = {};
   let bot = null;
   let disposeChart = () => {};
@@ -47,7 +49,7 @@ export function render(root, ctx) {
   // ---------------------------------------------------------------- toolbar
   // Until a range is picked: 1 hour while the statistics are younger than an hour, else 24 hours.
   let autoRange = !rangePicked;
-  const rangeSeg = radioGroup(RANGE_OPTIONS, range, (k) => { range = k; rangePicked = true; autoRange = false; if (ctx.stats) update(ctx.stats); },
+  const rangeSeg = radioGroup(RANGE_OPTIONS, range, (k) => { range = k; rangePicked = true; autoRange = false; setSharedRange(k); if (ctx.stats) update(ctx.stats); },
     { cls: 'seg glass-dark', label: 'Time range' });
   for (const b of rangeSeg.querySelectorAll('button')) { b.dataset.title = RANGES[b.dataset.v].label; b.title = b.dataset.title; }
   const uam = h('button', { class: 'uam glass-dark', type: 'button', role: 'switch', 'aria-checked': 'false', dataset: { need: 'manage_policies' } }, icon('bolt', 16), 'Under-attack mode', h('span', { class: 'switch', 'aria-hidden': 'true' }));

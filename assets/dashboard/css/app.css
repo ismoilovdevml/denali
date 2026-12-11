@@ -624,3 +624,18 @@ table.admin-log td { vertical-align: top; }
   .paper { border: 0; border-radius: 0; }
   .paper .rep-hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
+
+/* Saved views menu, refresh selector, comfortable density. */
+.views-menu { position: relative; }
+.views-menu > summary { cursor: pointer; list-style: none; padding: 4px 8px; border: 1px solid var(--border2); border-radius: var(--r); background: var(--surface); }
+.views-pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 25; min-width: 260px; max-width: 360px; padding: 8px; border-radius: var(--r-lg); display: flex; flex-direction: column; gap: 6px; box-shadow: var(--pop); }
+.refresh-sel { min-height: 32px; font-size: 12px; }
+.density-comfortable .dn-root { font-size: 14px; }
+.density-comfortable td { height: 40px; padding: 8px 10px; }
+.density-comfortable th { padding: 8px 10px; }
+.density-comfortable .card { padding: 18px; gap: 14px; }
+.density-comfortable .btn { min-height: 36px; }
+.density-comfortable .btn.sm { min-height: 30px; }
+.density-comfortable .nav a { min-height: 38px; }
+.density-comfortable .facet-row { padding: 4px 6px; }
+.node-detail td { background: var(--surface2); }

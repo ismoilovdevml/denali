@@ -3,6 +3,7 @@ import {
   $, h, s, mount, clear, icon, logo, api, store, toast, THEMES, currentTheme, setTheme, radioGroup,
   fmtDur, fmtTime, fmtAgo, fmtUs, fmtMs, fmtInt, catLabel, countryName, copyText, confirmBox, qs,
   applyPermissions, can, cannotText, eventBadge, eventLabel, debounce,
+  currentDensity, setDensity, REFRESH_OPTIONS, currentRefresh, setRefresh, savedViews,
 } from './lib.js';
 import { hideTip } from './charts.js';
 import { hostPicker, hostParams } from './scopes.js';
@@ -61,7 +62,8 @@ function startPolling() {
   stopPolling();
   refreshStats();
   refreshAlerts();
-  statsTimer = setInterval(() => { if (!document.hidden) refreshStats(); }, 5000);
+  const every = currentRefresh();
+  if (every) statsTimer = setInterval(() => { if (!document.hidden) refreshStats(); }, every);
   alertsTimer = setInterval(() => { if (!document.hidden) refreshAlerts(); }, 15000);
 }
 function stopPolling() { if (statsTimer) clearInterval(statsTimer); statsTimer = null; if (alertsTimer) clearInterval(alertsTimer); alertsTimer = null; }
@@ -334,7 +336,8 @@ function openPalette() {
     const my = ++seq;
     const lq = q.toLowerCase();
     const match = (it) => !q || it.label.toLowerCase().includes(lq);
-    const base = [{ title: 'Pages', items: pages().filter(match) }, { title: 'Actions', items: actions().filter(match) }];
+    const views = savedViews().map((v) => ({ kind: 'go', tag: 'View', label: v.name, run: () => navigate('events', v.params) }));
+    const base = [{ title: 'Saved views', items: views.filter(match) }, { title: 'Pages', items: pages().filter(match) }, { title: 'Actions', items: actions().filter(match) }];
     if (q.length < 2) { draw(base); return; }
     const direct = [];
     if (/[a-z_]+(:|>=|<=)/i.test(q) || /^-[a-z_]+:/i.test(q)) {
@@ -419,13 +422,16 @@ function buildShell() {
 
   if (shell.picker) shell.picker.stop();
   const picker = hostPicker({ onChange: () => { store.stats = null; refreshStats(); route(); } });
+  const refreshSel = h('select', { class: 'refresh-sel', 'aria-label': 'Refresh live figures every', title: 'How often live figures refresh' },
+    REFRESH_OPTIONS.map(([ms, l]) => h('option', { value: ms, text: ms ? `⟳ ${l}` : '⟳ Off', selected: ms === currentRefresh() })));
+  refreshSel.addEventListener('change', () => { setRefresh(Number(refreshSel.value)); startPolling(); toast(Number(refreshSel.value) ? `Refreshing every ${REFRESH_OPTIONS.find(([m]) => String(m) === refreshSel.value)[1]}` : 'Live refresh paused'); });
   const h1 = h('h1', { text: 'Overview' });
   const sub = h('p');
   const view = h('div');
   const main = h('main', { class: 'main', tabindex: '-1', id: 'main' },
     h('header', { class: 'page-head' },
       h('div', null, h('span', { class: 'crumb' }, `Denali · ${location.hostname}`, store.authRequired && store.session ? h('span', { class: 'role-chip', style: { 'margin-left': '8px' }, title: 'Your role decides which actions are available', text: store.session.role } ) : null), h1, sub),
-      h('div', { class: 'head-tools' }, picker.el, searchForm.el, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
+      h('div', { class: 'head-tools' }, picker.el, refreshSel, searchForm.el, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
     view);
   const skip = h('a', { href: '#main', class: 'sr-only', text: 'Skip to content', onclick: (e) => { e.preventDefault(); main.focus(); } });
   Object.assign(shell, { healthAlerts, nav, health, healthDot, healthTitle, healthLine, healthLine2, h1, sub, view, main, picker, search: searchForm });
@@ -573,6 +579,7 @@ root.addEventListener('click', (e) => {
 
 (async function boot() {
   setTheme(currentTheme());
+  setDensity(currentDensity());
   try {
     const j = await loadSession();
     if (j.authenticated) startApp(); else showLogin();

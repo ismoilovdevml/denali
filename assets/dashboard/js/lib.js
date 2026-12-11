@@ -401,6 +401,42 @@ export function rangeText(st, key) {
   return RANGE_LABEL[key] || key;
 }
 
+// ------------------------------------------------------------------ preferences kept in the browser
+function pref(key, ok, fallback) {
+  try { const v = localStorage.getItem(key); if (v != null && ok(v)) return v; } catch { /* storage off */ }
+  return fallback;
+}
+function setPref(key, v) { try { if (v == null) localStorage.removeItem(key); else localStorage.setItem(key, v); } catch { /* storage off */ } }
+
+/** The time range shared by Overview, Analytics and Reports (null until one is picked). */
+export const sharedRange = () => pref('denali.range', (v) => !!RANGE_MS[v], null);
+export const setSharedRange = (v) => setPref('denali.range', v);
+
+/** Row height and spacing: 'compact' (default) or 'comfortable'. */
+export const currentDensity = () => pref('denali.density', (v) => v === 'compact' || v === 'comfortable', 'compact');
+export function setDensity(d) {
+  setPref('denali.density', d);
+  document.documentElement.classList.toggle('density-comfortable', d === 'comfortable');
+}
+
+/** How often live figures refresh, ms (0 = paused). */
+export const REFRESH_OPTIONS = [[5000, '5 s'], [15000, '15 s'], [30000, '30 s'], [60000, '1 min'], [0, 'Off']];
+export const currentRefresh = () => Number(pref('denali.refresh', (v) => REFRESH_OPTIONS.some(([ms]) => String(ms) === v), '5000'));
+export const setRefresh = (ms) => setPref('denali.refresh', String(ms));
+
+/** Saved explorer searches: [{name, params}], kept in this browser. */
+export function savedViews() {
+  try { const v = JSON.parse(localStorage.getItem('denali.views') || '[]'); return Array.isArray(v) ? v.filter((x) => x && x.name && x.params) : []; } catch { return []; }
+}
+export function saveView(name, params) {
+  const all = savedViews().filter((v) => v.name !== name);
+  all.unshift({ name, params, saved_ms: Date.now() });
+  setPref('denali.views', JSON.stringify(all.slice(0, 50)));
+}
+export function deleteView(name) {
+  setPref('denali.views', JSON.stringify(savedViews().filter((v) => v.name !== name)));
+}
+
 /** Range to show before the user picks one: 1 hour while the statistics are younger than an hour. */
 export const defaultRange = (st) => (st && st.now_ms - st.since_ms < 3600e3 ? '1h' : '24h');
 

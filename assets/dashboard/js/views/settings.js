@@ -1,5 +1,5 @@
 // Settings: protection mode, console overrides, configuration, session and audit, appearance.
-import { h, mount, icon, api, store, toast, confirmBox, copyText, fmtInt, fmtTime, fmtAgo, fmtDur, THEMES, currentTheme, setTheme, radioGroup, can, cannotText } from '../lib.js';
+import { h, mount, icon, api, store, toast, confirmBox, copyText, fmtInt, fmtTime, fmtAgo, fmtDur, THEMES, currentTheme, setTheme, radioGroup, can, cannotText, currentDensity, setDensity } from '../lib.js';
 
 let tab = 'protection';
 
@@ -38,8 +38,11 @@ export function render(root, ctx) {
       b.textContent = '';
       b.append(h('span', { class: 'thumb thumb-' + t[0] }), h('b', { text: t[1] }), h('small', { text: t[2] }));
     }
+    const density = radioGroup([['compact', 'Compact'], ['comfortable', 'Comfortable']], currentDensity(), (d) => { setDensity(d); toast(`Density: ${d}`); }, { label: 'Density' });
     mount(panel, h('section', { class: 'glass card card-in' },
-      h('div', null, h('h2', { text: 'Theme' }), h('p', { class: 'card-sub', text: 'Applies at once and is remembered in this browser. Animations follow your system’s reduced-motion setting.' })), group));
+      h('div', null, h('h2', { text: 'Theme' }), h('p', { class: 'card-sub', text: 'Applies at once and is remembered in this browser. Animations follow your system’s reduced-motion setting.' })), group),
+    h('section', { class: 'glass card' },
+      h('div', null, h('h2', { text: 'Density' }), h('p', { class: 'card-sub', text: 'Compact fits the most rows on a screen (32 px); Comfortable adds room for touch screens and long shifts.' })), density));
   }
 
   async function protection() {

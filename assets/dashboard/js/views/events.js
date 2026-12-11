@@ -1,7 +1,7 @@
 // Events explorer: query bar, time window, facets, outcome histogram (drag to zoom), a paged
 // sortable table with column choice and bulk ban, and a live tail. Everything here pivots: a facet
 // value filters or excludes, a row opens the event, the event opens dossiers.
-import { h, mount, icon, api, qs, toast, fmtInt, fmtTime, fmtAgo, fmtUs, fmtBytes, eventBadge, eventTitle, midTrunc, radioGroup, can, store } from '../lib.js';
+import { h, mount, icon, api, qs, toast, fmtInt, fmtTime, fmtAgo, fmtUs, fmtBytes, eventBadge, eventTitle, midTrunc, radioGroup, can, store, savedViews, saveView, deleteView } from '../lib.js';
 import { histChart } from '../charts.js';
 import { FKEYS, SCOPE_KEYS, conditions, parseQuery, toQuery, valueLabel, facetBox, outcomeStrip, banIps } from '../investigate.js';
 
@@ -95,6 +95,27 @@ export function render(root, ctx, params) {
   srcSeg.querySelector('[data-v=audit]').title = 'Every logged event in the audit log files on disk: slower, reaches further back';
   const liveBtn = h('button', { class: 'btn sm', type: 'button', 'aria-pressed': 'false', title: 'Stream new matching events into the table as they happen' }, h('span', { class: 'live paused' }, h('span', { class: 'dot' }), 'LIVE'), 'Live tail');
   const exportA = h('a', { class: 'btn sm', dataset: { need: 'export' } }, icon('download', 14), 'Export');
+  const viewsBox = h('details', { class: 'small views-menu' });
+  const drawViews = () => {
+    const all = savedViews();
+    mount(viewsBox, h('summary', { text: `Saved views${all.length ? ` (${all.length})` : ''}` }),
+      h('div', { class: 'views-pop glass' },
+        all.length ? all.map((v) => h('div', { class: 'row between' },
+          h('button', { class: 'linkbtn', type: 'button', text: v.name, title: new URLSearchParams(v.params).toString(), onclick: () => go(v.params) }),
+          h('button', { class: 'xbtn', type: 'button', 'aria-label': `Delete the view ${v.name}`, text: '×', onclick: () => { deleteView(v.name); drawViews(); } })))
+          : h('p', { class: 'small muted', text: 'None yet. Save the current search to come back to it (also in Ctrl/Cmd+K).' }),
+        h('button', { class: 'btn xs', type: 'button', text: 'Save this view…', onclick: async () => {
+          const name = h('input', { type: 'text', id: 'view-name', maxlength: 60, required: true, placeholder: 'Payment 5xx, SQLi high score…' });
+          const n = await ctx.formDialog('Save this view', h('label', { class: 'field', for: 'view-name' }, h('span', { text: 'Name' }), name), 'Save', () => name.value.trim());
+          if (!n) return;
+          const p = { ...cond, ...scope() };
+          for (const k of Object.keys(p)) if (p[k] === '' || p[k] == null) delete p[k];
+          saveView(n, p);
+          toast(`Saved view “${n}”`);
+          drawViews();
+        } })));
+  };
+  drawViews();
   const colsBtn = h('details', { class: 'small' }, h('summary', { text: 'Columns' }), h('div', { class: 'cols-menu', style: { 'margin-top': '6px' } }, COLS.map(([k, l]) => {
     const cb = h('input', { type: 'checkbox', checked: cols.has(k) });
     cb.addEventListener('change', () => { if (cb.checked) cols.add(k); else cols.delete(k); try { localStorage.setItem(COL_KEY, JSON.stringify([...cols])); } catch { /* private mode */ } drawTable(); });
@@ -112,7 +133,7 @@ export function render(root, ctx, params) {
   const info = h('p', { class: 'small muted', 'aria-live': 'polite' });
   mount(root,
     h('div', { class: 'col gap12' },
-      h('div', { class: 'toolbar' }, h('div', { class: 'tools' }, rangeSeg, custom), h('div', { class: 'tools' }, srcSeg, liveBtn, exportA)),
+      h('div', { class: 'toolbar' }, h('div', { class: 'tools' }, rangeSeg, custom), h('div', { class: 'tools' }, viewsBox, srcSeg, liveBtn, exportA)),
       qbar,
       h('p', { class: 'qhelp' }, 'Fields: ', ...Object.keys(FKEYS).filter((k) => !FKEYS[k].op).flatMap((k, i) => [i ? ' ' : '', h('code', { text: k + ':' })]), ' · numbers: ', h('code', { text: 'score>=5' }), ' ', h('code', { text: 'waf_us>=1000' }), ' · exclude with ', h('code', { text: '-' }), ' · several values: ', h('code', { text: 'status:4xx,5xx' })),
       qerr),

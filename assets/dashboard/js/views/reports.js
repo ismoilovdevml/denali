@@ -1,6 +1,6 @@
 // Reports & export: printable report (browser "Save as PDF"), event export (CSV / JSON) with
 // filters, event explorer and the audit chain head.
-import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtBytes, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL, applyCoverage, rangeText, MONITORED_LABEL } from '../lib.js';
+import { h, s, mount, icon, api, toast, copyText, fmtInt, fmtNum, fmtBytes, fmtPct, fmtUs, fmtTime, fmtAgo, countryName, catLabel, eventTitle, eventBadge, midTrunc, radioGroup, debounce, qs, CATEGORY, POLICY_LABEL, applyCoverage, rangeText, MONITORED_LABEL, sharedRange, setSharedRange } from '../lib.js';
 import { downsample } from '../charts.js';
 
 const PERIODS = { '1h': ['Last hour', '10s', 3600e3], '24h': ['Last 24 hours', '1m', 86400e3], '7d': ['Last 7 days', '1h', 7 * 86400e3], '30d': ['Last 30 days', '1d', 30 * 86400e3] };
@@ -11,13 +11,13 @@ const FILTERS = [['host', 'Host'], ['ip', 'IP'], ['path', 'Path'], ['rule', 'Rul
 
 export function render(root, ctx, params) {
   ctx.setHeader('Reports & export', 'A summary for a period as XLSX, PDF or print, and the raw events as CSV or JSON.');
-  let period = '24h';
+  let period = sharedRange() || '24h';
   const on = new Set(SECTIONS.map((x) => x[0]));
   let audit = null;
   const paper = h('article', { class: 'paper', 'aria-label': 'Report preview' });
 
   // ---------------------------------------------------------------- builder
-  const periodSeg = radioGroup(Object.entries(PERIODS).map(([k, v]) => [k, v[0]]), period, (v) => { period = v; drawPaper(); }, { label: 'Report period' });
+  const periodSeg = radioGroup(Object.entries(PERIODS).map(([k, v]) => [k, v[0]]), period, (v) => { period = v; setSharedRange(v); drawPaper(); }, { label: 'Report period' });
   let repSource = 'memory';
   const repSrcSeg = radioGroup([['memory', 'Recent (memory)'], ['audit', 'Audit log on disk']], repSource, (v) => { repSource = v; setReportLinks(); }, { label: 'Event table source' });
   const xlsxBtn = h('a', { class: 'btn', download: '', dataset: { need: 'export' } }, icon('download', 16), 'Download XLSX');
