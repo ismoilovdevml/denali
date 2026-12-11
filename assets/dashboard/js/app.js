@@ -373,7 +373,7 @@ function buildShell() {
   const who = user.display_name || user.username || 'Admin';
   const initials = who.split(/[\s._@-]+/).filter(Boolean).slice(0, 2).map((w) => w[0].toUpperCase()).join('') || 'AD';
   const menu = h('div', { class: 'menu glass-dark', role: 'menu', hidden: true },
-    h('div', { class: 'small', style: { padding: '8px 12px', color: '#fff' } }, h('b', { text: who }), h('div', { text: `${sess.role || 'admin'}${user.provider ? ' · ' + user.provider : ''}` })),
+    h('div', { class: 'small', style: { padding: '6px 10px' } }, h('b', { text: who }), h('div', { text: `${sess.role || 'admin'}${user.provider ? ' · ' + user.provider : ''}` })),
     h('a', { href: '#settings', role: 'menuitem', text: 'Settings' }),
     h('button', { type: 'button', role: 'menuitem', text: 'Sign out', hidden: !store.authRequired, onclick: signOut }),
     h('button', { type: 'button', role: 'menuitem', text: 'Sign out everywhere', hidden: !store.authRequired || !sess.session_id, onclick: signOutEverywhere }));

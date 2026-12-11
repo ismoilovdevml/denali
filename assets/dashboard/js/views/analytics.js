@@ -13,7 +13,7 @@ export function render(root, ctx) {
   ctx.setHeader('Analytics', headerSub());
   const chart = h('div', { class: 'chart-box' });
   const totals = h('div', { class: 'row wrap gap16' });
-  const cmpWrap = h('label', { class: 'row small', style: { color: '#fff', 'font-weight': '700' } });
+  const cmpWrap = h('label', { class: 'row small muted' });
   const cats = h('div', { class: 'row top wrap gap16' });
   const heat = h('div', { class: 'col gap12' });
   const heatSub = h('p', { class: 'card-sub', text: 'Blocked and challenged requests per hour, last 7 days (local time)' });

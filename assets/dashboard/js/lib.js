@@ -81,12 +81,11 @@ export function icon(name, size = 18, extra = {}) {
     parts.map(([t, a]) => s(t, a)));
 }
 
-export function logo(size = 34) {
+export function logo(size = 28) {
   return s('svg', { width: size, height: size, viewBox: '0 0 32 32', 'aria-hidden': 'true' },
-    s('rect', { width: 32, height: 32, rx: 9, style: { fill: 'var(--deep)' } }),
-    s('circle', { cx: 21.5, cy: 14, r: 5, style: { fill: 'var(--acc2)' } }),
-    s('path', { d: 'M3 27 L13 9.5 L17.5 17 L20.5 13.5 L29 27 Z', style: { fill: '#F6E9E4' } }),
-    s('path', { d: 'M13 9.5 L10.4 14 L12.6 13 L14.6 15.2 Z', style: { fill: '#F58A55' } }));
+    s('rect', { width: 32, height: 32, rx: 7, style: { fill: 'var(--deep)' } }),
+    s('path', { d: 'M4 26 L13 10 L17.5 17.5 L20.5 13.5 L28 26 Z', style: { fill: '#F8FAFC' } }),
+    s('path', { d: 'M13 10 L10.6 14.3 L12.7 13.3 L14.6 15.4 Z', style: { fill: '#93C5FD' } }));
 }
 
 // ------------------------------------------------------------------ formatting
@@ -204,21 +203,24 @@ export function eventTitle(ev) {
 
 // ------------------------------------------------------------------ themes
 export const THEMES = [
-  ['sunrise', 'Denali Sunrise', 'Light cards, dawn on the peak'],
-  ['ocean', 'Ocean Deep', 'Dark, bioluminescent teal'],
-  ['hawaii', 'Hawaii', 'Light, lagoon and cliffs'],
-  ['cosmos', 'Cosmos', 'Dark, nebula and stars'],
-  ['hills', 'Green Hills', 'Light, rolling meadows'],
-  ['cyber', 'Cyber Attack', 'Dark, monospace, neon'],
+  ['dark', 'Obsidian', 'Dark, high contrast. The default.'],
+  ['light', 'Slate', 'Light, for bright rooms and printing.'],
 ];
 const THEME_KEY = 'denali-theme';
+/** Themes of older versions: the dark ones become Obsidian, the light ones Slate. */
+const OLD_THEMES = { ocean: 'dark', cosmos: 'dark', cyber: 'dark', sunrise: 'light', hawaii: 'light', hills: 'light' };
 export function currentTheme() {
-  try { const t = localStorage.getItem(THEME_KEY); if (THEMES.some((x) => x[0] === t)) return t; } catch { /* storage off */ }
-  return 'sunrise';
+  try {
+    const t = localStorage.getItem(THEME_KEY);
+    if (THEMES.some((x) => x[0] === t)) return t;
+    if (OLD_THEMES[t]) return OLD_THEMES[t];
+  } catch { /* storage off */ }
+  return 'dark';
 }
 export function setTheme(t) {
+  if (!THEMES.some((x) => x[0] === t)) t = OLD_THEMES[t] || 'dark';
   const root = $('#root');
-  for (const [id] of THEMES) root.classList.remove('th-' + id);
+  for (const c of [...root.classList]) if (c.startsWith('th-')) root.classList.remove(c);
   root.classList.add('th-' + t);
   document.documentElement.dataset.theme = t;
   try { localStorage.setItem(THEME_KEY, t); } catch { /* storage off */ }

@@ -60,21 +60,15 @@ export function areaChart(box, { series, startMs, stepMs, height = 240, unit = '
       if (sx.area) {
         const gid = `g${uid}${idx}`;
         const g = s('linearGradient', { id: gid, x1: 0, y1: 0, x2: 0, y2: 1 },
-          s('stop', { offset: 0, 'stop-opacity': 0.38, style: { 'stop-color': sx.color } }),
+          s('stop', { offset: 0, 'stop-opacity': 0.22, style: { 'stop-color': sx.color } }),
           s('stop', { offset: 1, 'stop-opacity': 0, style: { 'stop-color': sx.color } }));
         defs.appendChild(g);
-        svg.appendChild(s('path', { class: 'fade', d: `${d}L${X(n - 1).toFixed(1)} ${Y(0)}L${X(0).toFixed(1)} ${Y(0)}Z`, fill: `url(#${gid})` }));
+        svg.appendChild(s('path', { d: `${d}L${X(n - 1).toFixed(1)} ${Y(0)}L${X(0).toFixed(1)} ${Y(0)}Z`, fill: `url(#${gid})` }));
       }
       if (sx.dashed) {
         svg.appendChild(s('path', { class: 'ln', d, style: { stroke: sx.color, 'stroke-dasharray': '4 4' } }));
       } else {
-        // The draw-in animation dashes the stroke; the dash must be the path's own length, or a long
-        // spiky line (24 h at 5-minute steps) breaks into visible gaps where the dash pattern repeats.
-        const ln = s('path', { class: 'ln draw', d, style: { stroke: sx.color } });
-        svg.appendChild(ln);
-        const len = Math.ceil(ln.getTotalLength ? ln.getTotalLength() : 0);
-        if (len > 0) { ln.style.strokeDasharray = `${len} ${len}`; ln.style.setProperty('--len', len); } else ln.classList.remove('draw');
-        ln.addEventListener('animationend', () => { ln.style.strokeDasharray = 'none'; }, { once: true });
+        svg.appendChild(s('path', { class: 'ln', d, style: { stroke: sx.color } }));
       }
     });
     const cross = s('line', { class: 'cross', x1: 0, x2: 0, y1: m.t, y2: m.t + ih, visibility: 'hidden' });
@@ -137,20 +131,18 @@ export function sparkline(values, color) {
   const line = 'M' + pts.map((p) => p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' L');
   return s('svg', { viewBox: `0 0 ${w} ${hgt}`, preserveAspectRatio: 'none', 'aria-hidden': 'true' },
     s('path', { d: line + ` L${w} ${hgt} L0 ${hgt} Z`, style: { fill: `color-mix(in srgb, ${color} 18%, transparent)` } }),
-    s('path', { class: 'draw', d: line, fill: 'none', 'stroke-width': 2, style: { stroke: color } }));
+    s('path', { d: line, fill: 'none', 'stroke-width': 1.5, style: { stroke: color } }));
 }
 
-/** Score ring 0-100. */
+/** Score ring 0-100, coloured by level (good / fair / poor). */
 export function ring(score) {
-  const r = 54, c = 2 * Math.PI * r;
-  const id = 'rg' + Math.random().toString(36).slice(2, 7);
-  return s('svg', { width: 132, height: 132, viewBox: '0 0 132 132', role: 'img', 'aria-label': `Posture score ${score} of 100` },
-    s('defs', null, s('linearGradient', { id, x1: 0, y1: 0, x2: 1, y2: 1 },
-      s('stop', { offset: 0, style: { 'stop-color': 'var(--acc2)' } }), s('stop', { offset: 1, style: { 'stop-color': 'var(--c-exploit)' } }))),
-    s('circle', { cx: 66, cy: 66, r, fill: 'none', 'stroke-width': 12, 'stroke-opacity': 0.1, style: { stroke: 'var(--ink)' } }),
-    s('circle', { class: 'draw', cx: 66, cy: 66, r, fill: 'none', stroke: `url(#${id})`, 'stroke-width': 12, 'stroke-linecap': 'round', 'stroke-dasharray': `${(c * score / 100).toFixed(1)} ${c.toFixed(1)}`, transform: 'rotate(-90 66 66)' }),
-    s('text', { class: 'ring-txt', x: 66, y: 70, 'text-anchor': 'middle', 'font-size': 32 }, String(score)),
-    s('text', { class: 'ring-sub', x: 66, y: 90, 'text-anchor': 'middle', 'font-size': 12 }, 'of 100'));
+  const r = 46, c = 2 * Math.PI * r;
+  const col = score >= 80 ? 'var(--c-allow)' : score >= 50 ? 'var(--c-challenge)' : 'var(--c-block)';
+  return s('svg', { width: 108, height: 108, viewBox: '0 0 108 108', role: 'img', 'aria-label': `Posture score ${score} of 100` },
+    s('circle', { cx: 54, cy: 54, r, fill: 'none', 'stroke-width': 8, style: { stroke: 'var(--surface2)' } }),
+    s('circle', { cx: 54, cy: 54, r, fill: 'none', 'stroke-width': 8, 'stroke-linecap': 'round', 'stroke-dasharray': `${(c * score / 100).toFixed(1)} ${c.toFixed(1)}`, transform: 'rotate(-90 54 54)', style: { stroke: col } }),
+    s('text', { class: 'ring-txt', x: 54, y: 58, 'text-anchor': 'middle', 'font-size': 26 }, String(score)),
+    s('text', { class: 'ring-sub', x: 54, y: 75, 'text-anchor': 'middle', 'font-size': 10 }, 'of 100'));
 }
 
 /** Donut from [{label, value, color}]. */

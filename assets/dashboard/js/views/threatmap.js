@@ -25,7 +25,7 @@ export function render(root, ctx, params) {
   const listTitle = h('h2', { text: 'Source countries' });
   mount(root,
     stats,
-    h('div', { class: 'toolbar' }, chipBar, h('span', { class: 'small', style: { color: '#fff' }, text: 'Filters dim the countries without that kind of attack.' })),
+    h('div', { class: 'toolbar' }, chipBar, h('span', { class: 'small muted', text: 'Filters dim the countries without that kind of attack.' })),
     h('div', { class: 'grid g-2-1' },
       h('section', { class: 'glass card card-in wide' }, mapBox, replay),
       h('section', { class: 'glass card card-in' }, h('div', null, listTitle, listSub), list)),
@@ -254,7 +254,7 @@ export function render(root, ctx, params) {
   }
 
   async function challengeAsn(a) {
-    const ok = await confirmBox(`Challenge AS${a.asn}?`, `Creates the rule challenge-as${a.asn}: browsers from ${a.org || 'this network'} must pass the proof-of-work page; requests that cannot run it are not challenged.`, 'Create rule');
+    const ok = await confirmBox(`Challenge AS${a.asn}?`, `Creates the rule challenge-as${a.asn}: browsers from ${a.org || 'this network'} must pass the proof-of-work page; scripts and API clients from it that cannot run the page are refused (403).`, 'Create rule');
     if (!ok) return;
     await createRule({ id: `challenge-as${a.asn}`, description: `Challenge AS${a.asn}${a.org ? ' ' + a.org : ''} (from the threat map)`, action: 'challenge', asns: [a.asn] });
   }

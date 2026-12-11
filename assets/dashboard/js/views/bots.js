@@ -4,7 +4,7 @@ import { h, mount, icon, api, toast, confirmBox, fmtInt, fmtNum, fmtPct, switchE
 const POLICIES = [
   ['allow', 'Allow', 'Let AI crawlers and agents through; they are still counted.'],
   ['log', 'Log', 'Let them through and record each request in the audit log.'],
-  ['challenge', 'Challenge', 'Browsers must solve the proof-of-work page; plain crawlers that cannot run it are not challenged and pass.'],
+  ['challenge', 'Challenge', 'Browsers must solve the proof-of-work page. Crawlers and clients that cannot run it are blocked (set [bot] challenge_non_html = "allow" to let them pass).'],
   ['block', 'Block', 'Refuse every AI crawler and agent that is not explicitly allowed below.'],
 ];
 

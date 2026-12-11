@@ -465,7 +465,7 @@ export function render(root, ctx, params) {
       rl.paths.map((p) => cardL(p.path, [`${p.rps} requests/s, bursts up to ${p.burst}.`, p.methods.length ? `Counts ${p.methods.join(', ')} only.` : 'Counts every method.',
         (rl.path_exempt_networks || []).length ? `Not applied to ${rl.path_exempt_networks.join(', ')}.` : null].filter(Boolean),
         [rl.mode === 'monitor' ? 'Would have been limited' : 'Limited since start', fmtInt(p.limited || 0)])),
-      h('p', { class: 'small', style: { color: '#fff' }, text: 'Limits come from [bot] rate_rps, rate_burst, path_limits and path_limit_exempt_networks in denali.toml; switch them on or off in AI Bot Shield.' + (rl.mode === 'monitor' ? ' In monitor mode nothing is refused: the counts show what block mode would have limited.' : '') }));
+      h('p', { class: 'small muted', text: 'Limits come from [bot] rate_rps, rate_burst, path_limits and path_limit_exempt_networks in denali.toml; switch them on or off in AI Bot Shield.' + (rl.mode === 'monitor' ? ' In monitor mode nothing is refused: the counts show what block mode would have limited.' : '') }));
   }
 
   // ---------------------------------------------------------------- bans
