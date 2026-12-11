@@ -343,7 +343,7 @@ pub fn validate(c: &Change) -> Result<(), String> {
         return Ok(());
     }
     if let Some(h) = c.key.strip_prefix(HOSTMODE) {
-        crate::config::normalize_host_pattern(h).map_err(|e| format!("{}: {e}", c.key))?;
+        crate::config::normalize_host_glob(h).map_err(|e| format!("{}: {e}", c.key))?;
         if !c.value.is_null() {
             serde_json::from_value::<crate::core::Mode>(c.value.clone())
                 .map_err(|e| format!("{}: {e}", c.key))?;

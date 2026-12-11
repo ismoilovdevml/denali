@@ -1198,7 +1198,7 @@ pub async fn set_mode(st: &Arc<AppState>, req: Request<Incoming>, actor: &str) -
     };
     let host = match b.host.as_deref().map(str::trim).filter(|h| !h.is_empty()) {
         None => None,
-        Some(h) => match crate::config::normalize_host_pattern(h) {
+        Some(h) => match crate::config::normalize_host_glob(h) {
             Ok(h) => Some(h),
             Err(e) => return err(StatusCode::BAD_REQUEST, &e),
         },

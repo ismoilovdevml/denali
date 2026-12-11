@@ -119,7 +119,7 @@ it follows the largest `inspect_body_bytes` here, so compressed bodies get the s
 | Key | Default | Meaning |
 |---|---|---|
 | `mode` | `"block"` | `"block"` or `"monitor"` (log what would be blocked or challenged, forward everything, no automatic bans). Hosts with a mode of their own (`host_mode`, `[[route]] mode`) are not affected. |
-| `host_mode` | `{}` | Mode per Host header: `"app.example.com" = "block"`, `"*.example.org" = "monitor"`. An exact host wins over a wildcard, the longest wildcard over a shorter one, and any entry here over the `mode` of a `[[route]]`. Hosts not listed follow the route's mode, else `mode`. Keys are matched case-insensitively, without the port. |
+| `host_mode` | `{}` | Mode per Host header: `"app.example.com" = "block"`, `"*.example.org" = "monitor"`, `"stage-*" = "monitor"`. `*` is one or more characters anywhere in the name (at most four). An exact host wins over a pattern, a pattern that starts with a name (`stage-*`) over one that starts with `*` (`*.example.org`), then the one with more literal characters; any entry here wins over the `mode` of a `[[route]]`. Hosts not listed follow the route's mode, else `mode`. Keys are matched case-insensitively, without the port. |
 | `block_threshold` | `5` | Anomaly score at or above which a request is blocked. |
 | `log_threshold` | `4` | Score at or above which a request is logged (but allowed). Any finding other than a low-signal `bot-suspicion` notice is logged regardless of its score; a request whose only findings are such notices is logged only when their total reaches this threshold. Default 4: above the largest suspicion score (3), so plain HTTP-library traffic (okhttp, axios, Dart) is counted as allowed instead of flooding the audit log. |
 

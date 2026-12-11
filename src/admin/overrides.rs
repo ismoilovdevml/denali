@@ -217,7 +217,7 @@ impl Overrides {
             return self.mode.take().is_some();
         }
         if let Some(h) = key.strip_prefix("host_mode/") {
-            let h = crate::config::normalize_host_pattern(h).unwrap_or_else(|_| h.to_string());
+            let h = crate::config::normalize_host_glob(h).unwrap_or_else(|_| h.to_string());
             return self.host_modes.remove(&h).is_some();
         }
         if key == "bot.ai_default_action" {

@@ -64,7 +64,7 @@ impl Config {
             let hm = std::mem::take(&mut self.waf.host_mode);
             self.waf.host_mode = hm
                 .into_iter()
-                .map(|(k, v)| (normalize_host_pattern(&k).unwrap_or(k), v))
+                .map(|(k, v)| (normalize_host_glob(&k).unwrap_or(k), v))
                 .collect();
         }
         // A compressed body gets the same room as the same body sent plain: a 600 KiB JSON must
@@ -140,7 +140,7 @@ impl Config {
             anyhow::bail!("server.api_path_prefixes: every prefix must start with '/'");
         }
         for k in self.waf.host_mode.keys() {
-            normalize_host_pattern(k).map_err(|e| anyhow::anyhow!("waf.host_mode: {e}"))?;
+            normalize_host_glob(k).map_err(|e| anyhow::anyhow!("waf.host_mode: {e}"))?;
         }
         if let Some(t) = &self.tls {
             t.entries()?;
@@ -190,10 +190,18 @@ impl Config {
         if let Some(m) = hm.get(&h) {
             return Some((*m, ModeSource::Host(h)));
         }
+        // The most specific pattern: one that starts with a name (`stage-*`, picking an environment)
+        // beats one that starts with `*` (`*.trk.uz`, a whole domain); then the most literal
+        // characters.
         let wild = hm
             .iter()
-            .filter(|(p, _)| p.starts_with("*.") && host_matches(p, &h))
-            .max_by_key(|(p, _)| p.len());
+            .filter(|(p, _)| p.contains('*') && host_glob_matches(p, &h))
+            .max_by_key(|(p, _)| {
+                (
+                    !p.starts_with('*'),
+                    p.bytes().filter(|b| *b != b'*').count(),
+                )
+            });
         if let Some((p, m)) = wild {
             return Some((*m, ModeSource::Host(p.clone())));
         }
@@ -244,6 +252,49 @@ pub fn normalize_host_pattern(p: &str) -> Result<String, String> {
         ));
     }
     Ok(n)
+}
+
+/// A `waf.host_mode` key: a host name, or a pattern with `*` (one or more characters) anywhere:
+/// `*.example.com`, `stage-*`, `stage-*.example.com`, `*-test.example.com`. Lowercase, no port, no
+/// trailing dot; at most four `*` and at least three other characters. Err = a user-facing reason.
+pub fn normalize_host_glob(p: &str) -> Result<String, String> {
+    let raw = p.trim();
+    let bad = || {
+        format!(
+            "{p:?}: expected a host name or a pattern such as *.example.com or stage-* (no scheme, path or spaces)"
+        )
+    };
+    if raw.contains(['/', '@', ' ', '?', '#']) {
+        return Err(bad());
+    }
+    let n = crate::net::host::normalized_host(raw);
+    let stars = n.bytes().filter(|b| *b == b'*').count();
+    let literal = n.len() - stars;
+    if n.is_empty()
+        || n.len() > 253
+        || stars > 4
+        || (stars > 0 && literal < 3)
+        || n.contains("**")
+        || !n
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-.:_*".contains(&b))
+    {
+        return Err(bad());
+    }
+    Ok(n)
+}
+
+/// A [`normalize_host_glob`] pattern against an already normalized host (`*` = one or more
+/// characters, dots included).
+pub(crate) fn host_glob_matches(pattern: &str, host: &str) -> bool {
+    fn m(p: &[u8], h: &[u8]) -> bool {
+        match p.split_first() {
+            None => h.is_empty(),
+            Some((b'*', rest)) => (1..=h.len()).any(|i| m(rest, &h[i..])),
+            Some((c, rest)) => h.first() == Some(c) && m(rest, &h[1..]),
+        }
+    }
+    m(pattern.as_bytes(), host.as_bytes())
 }
 
 /// `pattern` (exact or `*.suffix`) against an already normalized host.
@@ -559,9 +610,11 @@ pub struct WafConfig {
     /// Default 4: above the largest suspicion score (3), so plain HTTP-library traffic
     /// (okhttp, axios, Dart) is counted as allowed instead of flooding the audit log.
     pub log_threshold: u32,
-    /// Mode per Host header: `"app.example.com" = "block"`, `"*.example.org" = "monitor"`.
-    /// An exact host wins over a wildcard, the longest wildcard over a shorter one, and any entry
-    /// here over the `mode` of a `[[route]]`. Hosts not listed follow the route's mode, else `mode`.
+    /// Mode per Host header: `"app.example.com" = "block"`, `"*.example.org" = "monitor"`,
+    /// `"stage-*" = "monitor"`. `*` stands for one or more characters anywhere in the name. An
+    /// exact host wins over a pattern, a pattern starting with a name (`stage-*`) over one starting
+    /// with `*` (`*.example.org`), then the one with more literal characters, and any entry here
+    /// over the `mode` of a `[[route]]`. Hosts not listed follow the route's mode, else `mode`.
     pub host_mode: std::collections::BTreeMap<String, Mode>,
 }
 
@@ -770,6 +823,31 @@ upstream = "http://r:3"
         assert!(bad("\"a.test\" = \"off\""));
         assert!(bad("\"*.\" = \"block\""));
         assert!(!bad("\"*.a.test\" = \"block\""));
+        assert!(!bad("\"stage-*\" = \"monitor\""));
+        assert!(bad("\"*\" = \"monitor\""));
+        assert!(bad("\"a**\" = \"monitor\""));
+    }
+
+    #[test]
+    fn host_mode_patterns_anywhere() {
+        let c = Config::parse(
+            "[server]\nupstream = \"http://d:1\"\n[waf]\nmode = \"block\"\n[waf.host_mode]\n\"stage-*\" = \"monitor\"\n\"*.trk.uz\" = \"block\"\n\"stage-pay.trk.uz\" = \"block\"\n\"*-test.trk.uz\" = \"monitor\"\n",
+        )
+        .unwrap();
+        let m = |h: &str| c.mode_override(h).map(|(m, _)| m);
+        // `stage-*` picks an environment: it beats the domain-wide `*.trk.uz`...
+        assert_eq!(m("stage-app.trk.uz"), Some(Mode::Monitor));
+        assert_eq!(m("app.trk.uz"), Some(Mode::Block));
+        assert_eq!(m("stage-app.edcom.uz"), Some(Mode::Monitor));
+        // ...and an exact host beats every pattern.
+        assert_eq!(m("stage-pay.trk.uz"), Some(Mode::Block));
+        assert_eq!(m("api-test.trk.uz"), Some(Mode::Monitor));
+        assert_eq!(m("STAGE-X.example.org:443"), Some(Mode::Monitor));
+        assert_eq!(m("prod.example.org"), None);
+        // `*` is one or more characters.
+        assert!(!host_glob_matches("stage-*", "stage-"));
+        assert!(host_glob_matches("*.trk.uz", "a.b.trk.uz"));
+        assert!(!host_glob_matches("*.trk.uz", "trk.uz"));
     }
 
     #[test]
