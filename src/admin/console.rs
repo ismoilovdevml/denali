@@ -1484,6 +1484,146 @@ pub async fn clear_overrides(st: &Arc<AppState>, section: &str, actor: &str) -> 
     }
 }
 
+/// `POST /api/rules/{id}/toggle` `{"enabled": bool}`: switch a custom rule on or off without
+/// deleting it (console rules in place, file rules through an override).
+pub async fn toggle_rule(
+    st: &Arc<AppState>,
+    id: &str,
+    req: Request<Incoming>,
+    actor: &str,
+) -> Resp {
+    #[derive(Deserialize)]
+    struct B {
+        enabled: bool,
+    }
+    let b: B = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let console = st.overrides.lock().rules.iter().any(|r| r.id == id);
+    let in_file = st.base_cfg.load().rules.iter().any(|r| r.id == id);
+    if !console && !in_file {
+        return err(StatusCode::NOT_FOUND, "no custom rule with this id");
+    }
+    let res = st.update_overrides(|o| {
+        if let Some(r) = o.rules.iter_mut().find(|r| r.id == id) {
+            r.enabled = Some(b.enabled);
+        } else {
+            o.rule_enabled.insert(id.to_string(), b.enabled);
+        }
+    });
+    match res {
+        Ok(()) => {
+            st.audit
+                .record_admin(
+                    actor,
+                    "rule_toggle",
+                    json!({ "id": id, "enabled": b.enabled }),
+                )
+                .await;
+            json_ok(&rules(st))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// `POST /api/rules/{id}/move` `{"dir": "up" | "down"}`: change a console rule's place among the
+/// console rules (they run after the file's `[[rule]]`s, top to bottom).
+pub async fn move_rule(st: &Arc<AppState>, id: &str, req: Request<Incoming>, actor: &str) -> Resp {
+    #[derive(Deserialize)]
+    struct B {
+        dir: String,
+    }
+    let b: B = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let up = match b.dir.as_str() {
+        "up" => true,
+        "down" => false,
+        _ => return err(StatusCode::BAD_REQUEST, "dir must be up or down"),
+    };
+    let Some(i) = st.overrides.lock().rules.iter().position(|r| r.id == id) else {
+        return err(
+            StatusCode::NOT_FOUND,
+            "only rules created in the console can be moved; reorder [[rule]]s in denali.toml",
+        );
+    };
+    let n = st.overrides.lock().rules.len();
+    let j = if up {
+        i.checked_sub(1)
+    } else {
+        (i + 1 < n).then_some(i + 1)
+    };
+    let Some(j) = j else {
+        return json_ok(&rules(st));
+    };
+    match st.update_overrides(|o| o.rules.swap(i, j)) {
+        Ok(()) => {
+            st.audit
+                .record_admin(actor, "rule_move", json!({ "id": id, "dir": b.dir }))
+                .await;
+            json_ok(&rules(st))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+/// `PUT /api/detect/rules/{id}` `{"enabled": bool}`: switch a detection rule on or off
+/// everywhere (an override of `[detect] disabled_rules`; per path or host, use an exception).
+pub async fn toggle_detect_rule(
+    st: &Arc<AppState>,
+    id: &str,
+    req: Request<Incoming>,
+    actor: &str,
+) -> Resp {
+    #[derive(Deserialize)]
+    struct B {
+        enabled: bool,
+    }
+    let b: B = match read_json(req).await {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let known = st
+        .detect
+        .load()
+        .catalog()
+        .iter()
+        .any(|r| r.id.eq_ignore_ascii_case(id));
+    if !known {
+        return err(StatusCode::NOT_FOUND, "no detection rule with this id");
+    }
+    let file_off = st
+        .base_cfg
+        .load()
+        .detect
+        .disabled_rules
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(id));
+    let res = st.update_overrides(|o| {
+        // Back to what the file says: no override needed.
+        if b.enabled != file_off {
+            o.detect_disabled.remove(id);
+        } else {
+            o.detect_disabled.insert(id.to_string(), !b.enabled);
+        }
+    });
+    match res {
+        Ok(()) => {
+            st.audit
+                .record_admin(
+                    actor,
+                    "detect_rule_toggle",
+                    json!({ "id": id, "enabled": b.enabled }),
+                )
+                .await;
+            json_ok(&rules(st))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,6 @@
 // Rules & policies: detection catalog, custom rules + builder (dry run, TOML), request tester,
 // rate limits and IP bans.
-import { h, mount, icon, api, toast, confirmBox, copyText, fmtInt, fmtNum, fmtAgo, fmtDur, fmtTime, catLabel, badge, radioGroup, debounce, POLICY_LABEL, can, cannotText } from '../lib.js';
+import { h, mount, icon, api, toast, confirmBox, copyText, fmtInt, fmtNum, fmtAgo, fmtDur, fmtTime, catLabel, badge, radioGroup, debounce, POLICY_LABEL, can, cannotText, switchEl, append } from '../lib.js';
 
 // Condition fields of a [[rule]] (src/rules.rs). list = comma-separated values, map = header name + regex.
 const FIELDS = [
@@ -173,7 +173,15 @@ export function render(root, ctx, params) {
           r.rule.action ? badge(r.rule.action, POLICY_LABEL[r.rule.action]) : h('span', { class: 'badge soft', text: `score +${r.rule.score}` })),
         r.rule.description ? h('p', { class: 'muted', text: r.rule.description }) : null,
         h('div', { class: 'col' }, h('b', { class: 'small', text: 'When the request matches' }), h('p', { class: 'mono small', text: exprOf(r.rule) })),
-        h('dl', { class: 'kv' }, h('dt', { text: 'Priority' }), h('dd', { text: String(r.priority) }), h('dt', { text: 'Hits since start' }), h('dd', null, h('button', { class: 'linkbtn', type: 'button', title: 'Events this rule matched (in memory)', text: `${fmtInt(r.hits)} · show events`, onclick: () => ctx.explore({ rule: r.id }) })), h('dt', { text: 'State' }), h('dd', { text: r.enabled ? 'enabled' : 'disabled (enabled = false)' })),
+        h('dl', { class: 'kv' }, h('dt', { text: 'Priority' }), h('dd', { text: String(r.priority) }), h('dt', { text: 'Hits since start' }), h('dd', null, h('button', { class: 'linkbtn', type: 'button', title: 'Events this rule matched (in memory)', text: `${fmtInt(r.hits)} · show events`, onclick: () => ctx.explore({ rule: r.id }) })), h('dt', { text: 'State' }), h('dd', null, switchEl({ checked: r.enabled, label: `Rule ${r.id} enabled`, onchange: async (on) => {
+            data = await api(`/api/rules/${encodeURIComponent(r.id)}/toggle`, { method: 'POST', json: { enabled: on } });
+            toast(`${r.id}: ${on ? 'enabled' : 'disabled'}`);
+            drawList(); drawEditor();
+          } }), ' ', h('span', { class: 'small muted', text: r.enabled ? 'enabled' : 'disabled: kept, not evaluated' })),
+          r.source === 'console' ? [h('dt', { text: 'Order' }), h('dd', null,
+            h('button', { class: 'btn xs', type: 'button', dataset: { need: 'manage_rules' }, text: '↑ Earlier', onclick: () => move(r.id, 'up') }), ' ',
+            h('button', { class: 'btn xs', type: 'button', dataset: { need: 'manage_rules' }, text: '↓ Later', onclick: () => move(r.id, 'down') }),
+            h('span', { class: 'small muted', text: ' console rules run after the file’s, top to bottom' }))] : null),
         h('div', { class: 'col' }, h('div', { class: 'row between' }, h('b', { class: 'small', text: 'As TOML' }), h('button', { class: 'btn sm', type: 'button', onclick: () => copyText(r.toml) }, icon('copy', 15), 'Copy')), h('pre', { class: 'code', text: r.toml })),
         h('div', { class: 'row wrap' },
           r.source === 'console' ? h('button', { class: 'btn primary', type: 'button', dataset: { need: 'manage_rules' }, onclick: () => { draft = fromRule(r.rule); draft.id = r.id; editing = r.id; selected = null; drawList(); drawEditor(); } }, 'Edit') : null,
@@ -397,6 +405,9 @@ export function render(root, ctx, params) {
     return { id: r.id, description: r.description || '', action: r.action || 'score', score: r.score || 5, conds: conds.length ? conds : [{ field: 'paths', value: '' }] };
   }
 
+  async function move(id, dir) {
+    try { data = await api(`/api/rules/${encodeURIComponent(id)}/move`, { method: 'POST', json: { dir } }); drawList(); drawEditor(); } catch (e) { toast(e.message, true); }
+  }
   async function del(id) {
     if (!(await confirmBox(`Delete rule ${id}?`, 'It stops matching immediately.', 'Delete', true))) return;
     try { data = await api('/api/rules/' + encodeURIComponent(id), { method: 'DELETE' }); selected = null; toast(`Rule ${id} deleted`); drawList(); drawEditor(); } catch (e) { toast(e.message, true); }
@@ -437,6 +448,7 @@ export function render(root, ctx, params) {
   }
 
   // ---------------------------------------------------------------- catalog
+  const openCats = new Set();
   function drawCatalog() {
     const dc = data.detect_config;
     const groups = {};
@@ -449,12 +461,20 @@ export function render(root, ctx, params) {
         const rows = groups[c].filter((r) => !q || r.id.toLowerCase().includes(q) || (r.description || '').toLowerCase().includes(q));
         if (!rows.length) return null;
         const on = rows.filter((r) => r.enabled).length;
-        return h('details', { open: !!q },
+        const det = h('details', { open: !!q || openCats.has(c) });
+        det.addEventListener('toggle', () => { if (det.open) openCats.add(c); else openCats.delete(c); });
+        return append(det, [
           h('summary', { class: 'row between', style: { cursor: 'pointer', padding: '10px 4px', 'min-height': '44px' } }, h('b', { text: catLabel(c) }), h('span', { class: 'small muted', text: `${on} of ${rows.length} active` })),
           h('div', { class: 'table-wrap' }, h('table', null,
             h('thead', null, h('tr', null, h('th', { text: 'Rule' }), h('th', { class: 'right', text: 'Score' }), h('th', { class: 'right', text: 'Paranoia' }), h('th', { text: 'State' }), h('th', { text: 'Description' }))),
             h('tbody', null, rows.map((r) => h('tr', null, h('td', { class: 'nowrap' }, ctx.pivot('rule', r.id)), h('td', { class: 'right num', text: r.score }), h('td', { class: 'right num', text: r.paranoia }),
-              h('td', { class: 'small', text: r.enabled ? 'active' : r.paranoia > dc.paranoia ? `needs paranoia ${r.paranoia}` : 'disabled' }), h('td', { class: 'small', text: r.description })))))));
+              h('td', { class: 'small nowrap' }, r.paranoia > dc.paranoia ? h('span', { class: 'muted', title: 'Raise [detect] paranoia to use it', text: `needs paranoia ${r.paranoia}` })
+                : [switchEl({ checked: r.enabled, label: `Detection rule ${r.id}`, onchange: async (on) => {
+                  data = await api(`/api/detect/rules/${encodeURIComponent(r.id)}`, { method: 'PUT', json: { enabled: on } });
+                  toast(`${r.id}: ${on ? 'on' : 'off'} everywhere`);
+                  drawCatalog();
+                } }), ' ', h('button', { class: 'btn xs', type: 'button', dataset: { need: 'manage_rules' }, title: 'Skip this rule on one host (a detection exception)', text: 'Skip on a host…', onclick: () => skipOnHost(r.id) })]),
+              h('td', { class: 'small', text: r.description }))))))]);
       }));
     };
     search.addEventListener('input', draw);
@@ -464,6 +484,22 @@ export function render(root, ctx, params) {
         h('p', { class: 'card-sub', text: `${data.detect.length} rules · paranoia ${dc.paranoia} of 4 · ${dc.enabled ? 'enabled' : 'disabled'} · blocks at score ${data.waf.block_threshold}. Change paranoia and disabled_rules in [detect].` })), search),
       box);
     draw();
+  }
+
+  async function skipOnHost(rule) {
+    const host = h('input', { type: 'text', id: 'skip-host', class: 'mono', placeholder: 'app.example.com or *.example.com', required: true });
+    const paths = h('input', { type: 'text', id: 'skip-paths', class: 'mono', value: '/*', required: true });
+    const r = await ctx.formDialog(`Skip ${rule} on a host?`, h('div', { class: 'col gap12' },
+      h('p', { class: 'muted', text: 'Creates a detection exception: the rule is not evaluated for these paths on this host. Other hosts keep it.' }),
+      h('label', { class: 'field', for: 'skip-host' }, h('span', { text: 'Host' }), host),
+      h('label', { class: 'field', for: 'skip-paths' }, h('span', { text: 'Paths (globs, comma-separated)' }), paths)), 'Create exception', () => ({ host: host.value.trim(), paths: paths.value.split(',').map((x) => x.trim()).filter(Boolean) }));
+    if (!r || !r.host) return;
+    try {
+      await api('/api/exclusions', { method: 'POST', json: { id: `skip-${rule}-${r.host.replace(/[^a-z0-9.-]/gi, '')}`.slice(0, 64), exclusion: { rules: [rule], hosts: [r.host], paths: r.paths, description: `skip ${rule} on ${r.host} (from the catalog)` } } });
+      toast(`${rule} is skipped on ${r.host}`);
+      data = await api('/api/rules');
+      drawExclusions();
+    } catch (e) { toast(e.message, true); }
   }
 
   // ---------------------------------------------------------------- rate limits

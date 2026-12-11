@@ -57,6 +57,12 @@ pub struct Overrides {
     pub host_modes: BTreeMap<String, Mode>,
     /// Detection exceptions made in the console, by id; added to `[[detect.exclusion]]`.
     pub exclusions: BTreeMap<String, Exclusion>,
+    /// Detection rules switched off (true) or back on (false) in the console, by rule id; layered
+    /// over `[detect] disabled_rules`.
+    pub detect_disabled: BTreeMap<String, bool>,
+    /// `[[rule]]`s of the file switched on or off in the console, by id (console rules carry
+    /// their own `enabled`).
+    pub rule_enabled: BTreeMap<String, bool>,
 }
 
 impl BotOverrides {
@@ -122,6 +128,8 @@ impl Overrides {
             && self.bans.is_empty()
             && self.host_modes.is_empty()
             && self.exclusions.is_empty()
+            && self.detect_disabled.is_empty()
+            && self.rule_enabled.is_empty()
     }
 
     /// Every value the console sets in place of a `denali.toml` value, with the file's value:
@@ -262,6 +270,19 @@ impl Overrides {
             // The bot module matches names case-insensitively: drop any spelling from the file.
             bc.ai_crawlers.retain(|k, _| !k.eq_ignore_ascii_case(name));
             bc.ai_crawlers.insert(name.clone(), *action);
+        }
+        for (id, off) in &self.detect_disabled {
+            cfg.detect
+                .disabled_rules
+                .retain(|r| !r.eq_ignore_ascii_case(id));
+            if *off {
+                cfg.detect.disabled_rules.push(id.clone());
+            }
+        }
+        for r in cfg.rules.iter_mut() {
+            if let Some(on) = self.rule_enabled.get(&r.id) {
+                r.enabled = Some(*on);
+            }
         }
         cfg.rules.extend(self.rules.iter().cloned());
     }

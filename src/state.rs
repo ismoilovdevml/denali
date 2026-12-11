@@ -283,7 +283,7 @@ impl AppState {
             c.record_overrides(&guard, &next);
         }
         // Console exceptions (`[[detect.exclusion]]`) live in the detection engine.
-        if guard.exclusions != next.exclusions {
+        if guard.exclusions != next.exclusions || guard.detect_disabled != next.detect_disabled {
             self.detect
                 .store(Arc::new(detect::Engine::new(&cfg.detect)));
         }

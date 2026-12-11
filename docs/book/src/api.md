@@ -190,6 +190,16 @@ curl -H "Authorization: Bearer $DENALI_TOKEN" \
 The console's Events page, its dossiers (IP, network, country, JA4, host, path, rule) and its search
 box are built on these endpoints.
 
+## Rule switches
+
+| Endpoint | Role | Does |
+|---|---|---|
+| `POST /api/rules/{id}/toggle` `{"enabled": false}` | operator | Switches a custom rule off or on without deleting it: a console rule in place, a `[[rule]]` of the file through a console override. |
+| `POST /api/rules/{id}/move` `{"dir": "up"}` | operator | Moves a console rule one place earlier or later among the console rules (they run after the file's rules, top to bottom). |
+| `PUT /api/detect/rules/{id}` `{"enabled": false}` | operator | Switches a detection rule off (or back on) everywhere, layered over `[detect] disabled_rules`; switching it back to what the file says removes the override. To skip a rule on one host or path only, create an exception (`POST /api/exclusions`). |
+
+Every change is an admin record in the audit log and replicates to cluster peers.
+
 ## Under-attack mode
 
 `PUT /api/bot/policy` with `{"challenge_all": true, "minutes": 60}` (operator) switches under-attack

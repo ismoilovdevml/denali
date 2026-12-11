@@ -6,7 +6,7 @@ import {
 } from './lib.js';
 import { hideTip } from './charts.js';
 import { hostPicker, hostParams } from './scopes.js';
-import { bindApp, openEvent, openDossier, closeDrawer, banIps, explore, addFilter, pivot, parseQuery, indexOn } from './investigate.js';
+import { bindApp, openEvent, openDossier, closeDrawer, banIps, explore, addFilter, pivot, parseQuery, indexOn, formDialog } from './investigate.js';
 
 const VIEWS = {
   overview: { nav: 'Overview', icon: 'overview', load: () => import('./views/overview.js') },
@@ -118,6 +118,7 @@ const ctx = {
   explore,
   addFilter,
   pivot,
+  formDialog,
   navigate,
   /** The global host filter ('' = all hosts) and the matching API query parameters. */
   get host() { return store.host || ''; },

@@ -440,6 +440,18 @@ impl Admin {
             (&Method::POST, "/api/rules") => console::create_rule(st, req, &actor).await,
             (&Method::POST, "/api/rules/dry-run") => console::dry_run(st, req).await,
             (&Method::POST, "/api/rules/toml") => console::toml_preview(req).await,
+            (&Method::POST, p) if p.starts_with("/api/rules/") && p.ends_with("/toggle") => {
+                let id = percent_decode(&p["/api/rules/".len()..p.len() - "/toggle".len()]);
+                console::toggle_rule(st, &id, req, &actor).await
+            }
+            (&Method::POST, p) if p.starts_with("/api/rules/") && p.ends_with("/move") => {
+                let id = percent_decode(&p["/api/rules/".len()..p.len() - "/move".len()]);
+                console::move_rule(st, &id, req, &actor).await
+            }
+            (&Method::PUT, p) if p.starts_with("/api/detect/rules/") => {
+                let id = percent_decode(&p["/api/detect/rules/".len()..]);
+                console::toggle_detect_rule(st, &id, req, &actor).await
+            }
             (&Method::DELETE, p) if p.starts_with("/api/rules/") => {
                 let id = percent_decode(&p["/api/rules/".len()..]);
                 console::delete_rule(st, &id, &actor).await

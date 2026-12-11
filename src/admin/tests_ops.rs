@@ -135,3 +135,119 @@ async fn alerts_endpoints_without_and_with_rules() {
     assert_eq!(r.status, 502);
     assert!(r.body.contains("no alert channel"), "{}", r.body);
 }
+
+#[tokio::test]
+async fn rules_toggle_move_and_detection_switches() {
+    let (state, base, c) = start(Some(TOKEN), |cfg| {
+        cfg.rules.push(crate::rules::RuleConfig {
+            id: "file-rule".into(),
+            action: Some(crate::core::Action::Log),
+            paths: vec!["/f".into()],
+            ..Default::default()
+        });
+    })
+    .await;
+    let (k, v) = bearer();
+    let h = [(k, v.as_str()), ("content-type", "application/json")];
+    let post = |path: &str, body: &'static str| {
+        let c = c.clone();
+        let url = format!("{base}{path}");
+        async move { call(&c, "POST", &url, &h, Some(body)).await }
+    };
+    for id in ["c1", "c2", "c3"] {
+        let body: &'static str = Box::leak(
+            format!(r#"{{"rule":{{"id":"{id}","action":"log","paths":["/{id}"]}}}}"#)
+                .into_boxed_str(),
+        );
+        assert_eq!(post("/api/rules", body).await.status, 200);
+    }
+    let ids = |j: &serde_json::Value| -> Vec<String> {
+        j["custom"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    // Move c3 up twice: c3 before c1; file rules stay first.
+    post("/api/rules/c3/move", r#"{"dir":"up"}"#).await;
+    let r = post("/api/rules/c3/move", r#"{"dir":"up"}"#).await.json();
+    assert_eq!(ids(&r), ["file-rule", "c3", "c1", "c2"]);
+    assert_eq!(
+        post("/api/rules/file-rule/move", r#"{"dir":"down"}"#)
+            .await
+            .status,
+        404
+    );
+    // Toggle a console rule and a file rule.
+    let r = post("/api/rules/c1/toggle", r#"{"enabled":false}"#)
+        .await
+        .json();
+    assert_eq!(r["custom"][2]["enabled"], false);
+    let r = post("/api/rules/file-rule/toggle", r#"{"enabled":false}"#)
+        .await
+        .json();
+    assert_eq!(r["custom"][0]["enabled"], false);
+    assert_eq!(
+        state.overrides.lock().rule_enabled.get("file-rule"),
+        Some(&false)
+    );
+    assert_eq!(
+        post("/api/rules/nope/toggle", r#"{"enabled":false}"#)
+            .await
+            .status,
+        404
+    );
+
+    // A detection rule off everywhere, then back on (no override left).
+    let id = state.detect.load().catalog()[0].id.clone();
+    let url = format!("{base}/api/detect/rules/{id}");
+    let r = call(&c, "PUT", &url, &h, Some(r#"{"enabled":false}"#)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        !state
+            .detect
+            .load()
+            .catalog()
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .enabled
+    );
+    assert!(state.cfg.load().detect.disabled_rules.contains(&id));
+    let r = call(&c, "PUT", &url, &h, Some(r#"{"enabled":true}"#)).await;
+    assert_eq!(r.status, 200);
+    assert!(
+        state
+            .detect
+            .load()
+            .catalog()
+            .iter()
+            .find(|r| r.id == id)
+            .unwrap()
+            .enabled
+    );
+    assert!(state.overrides.lock().detect_disabled.is_empty());
+    let r = call(
+        &c,
+        "PUT",
+        &format!("{base}/api/detect/rules/nope-1"),
+        &h,
+        Some(r#"{"enabled":false}"#),
+    )
+    .await;
+    assert_eq!(r.status, 404);
+    // The roles table: a viewer may not switch rules.
+    assert_eq!(
+        crate::auth::required_action("POST", "/api/rules/c1/toggle"),
+        crate::auth::Action::ManageRules
+    );
+    assert_eq!(
+        crate::auth::required_action("PUT", "/api/detect/rules/x"),
+        crate::auth::Action::ManageRules
+    );
+    assert_eq!(
+        crate::auth::required_action("POST", "/api/rules/dry-run"),
+        crate::auth::Action::Analyze
+    );
+}
