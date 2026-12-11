@@ -139,6 +139,10 @@ pub struct TokenRecord {
     pub last_used_ms: Option<u64>,
     #[serde(default)]
     pub last_ip: Option<IpAddr>,
+    /// Hosts the token may see and change (a host-scoped owner's tokens always carry the owner's
+    /// scope or a part of it); `None` = every host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<String>>,
 }
 
 impl TokenRecord {
@@ -181,6 +185,7 @@ impl TokenRecord {
             "revoked_by": self.revoked_by,
             "status": self.status(now),
             "prefix": format!("{PREFIX}{}_", self.id),
+            "hosts": self.hosts,
         })
     }
 
@@ -355,6 +360,19 @@ impl TokenStore {
         expires_ms: Option<u64>,
         now: u64,
     ) -> anyhow::Result<NewToken> {
+        self.create_scoped(owner, name, role, expires_ms, now, None)
+    }
+
+    /// [`create`](Self::create) with a host scope.
+    pub fn create_scoped(
+        &self,
+        owner: TokenOwner,
+        name: String,
+        role: Role,
+        expires_ms: Option<u64>,
+        now: u64,
+        hosts: Option<Vec<String>>,
+    ) -> anyhow::Result<NewToken> {
         let mut map = self.inner.write();
         let id = loop {
             let id = random_id();
@@ -376,6 +394,7 @@ impl TokenStore {
             hash: hash_hex(&token),
             last_used_ms: None,
             last_ip: None,
+            hosts,
         };
         map.insert(id.clone(), record.clone());
         drop(map);

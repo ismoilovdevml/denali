@@ -108,8 +108,12 @@ fn build(
         .unwrap_or_default();
     attacks.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
     attacks.truncate(20);
+    // AI-agent, low-signal and service counters are kept for all hosts together: a host report
+    // leaves them out rather than show another host's traffic as this one's.
+    let all_hosts = host.is_none();
     let mut bots: Vec<(String, u64)> = st.bot.stats()["ai_crawlers"]
         .as_object()
+        .filter(|_| all_hosts)
         .map(|m| {
             m.iter()
                 .map(|(k, v)| (k.clone(), v.as_u64().unwrap_or(0)))
@@ -210,15 +214,17 @@ fn build(
                 p95.map(fmt_us).unwrap_or_else(|| "-".into()),
                 "time inside the WAF".into(),
             ),
+        ]
+        .into_iter()
+        .chain(all_hosts.then(|| {
             (
                 "Allowed, low bot signal".into(),
                 fmt_int(st.audit.low_signal()),
                 format!("since {since_txt} · bot hints, not counted as attacks"),
-            ),
-        ]
-        .into_iter()
+            )
+        }))
         .chain(
-            (service_total > 0 || !cfg.bot.service_clients.is_empty()).then(|| {
+            (all_hosts && (service_total > 0 || !cfg.bot.service_clients.is_empty())).then(|| {
                 (
                     "Internal service requests".into(),
                     fmt_int(service_total),

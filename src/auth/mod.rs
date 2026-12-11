@@ -613,6 +613,7 @@ pub async fn password_login(
                         provider: BREAK_GLASS_ID.into(),
                         kind: ProviderKind::BreakGlass,
                         groups: vec![],
+                        hosts: None,
                     },
                     Role::Admin,
                 )),
@@ -696,6 +697,7 @@ pub fn bearer(svc: &AuthService, authorization: Option<&str>) -> Option<(Identit
                 provider: BREAK_GLASS_ID.into(),
                 kind: ProviderKind::BreakGlass,
                 groups: vec![],
+                hosts: None,
             },
             Role::Admin,
         )
@@ -755,6 +757,7 @@ pub fn bearer_auth(svc: &AuthService, authorization: &str, ip: IpAddr) -> (Beare
                     provider: rec.owner.provider.clone(),
                     kind: rec.owner.kind,
                     groups: vec![],
+                    hosts: rec.hosts.clone(),
                 };
                 (BearerOutcome::Token(Box::new(rec), Box::new(id)), flush)
             }

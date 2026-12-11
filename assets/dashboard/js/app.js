@@ -3,7 +3,7 @@ import {
   $, h, s, mount, clear, icon, logo, api, store, toast, THEMES, currentTheme, setTheme, radioGroup,
   fmtDur, fmtTime, fmtAgo, fmtUs, fmtMs, fmtInt, catLabel, countryName, copyText, confirmBox, qs,
   applyPermissions, can, cannotText, eventBadge, eventLabel, debounce,
-  currentDensity, setDensity, REFRESH_OPTIONS, currentRefresh, setRefresh, savedViews,
+  currentDensity, setDensity, REFRESH_OPTIONS, currentRefresh, setRefresh, savedViews, scopedHosts,
 } from './lib.js';
 import { hideTip } from './charts.js';
 import { hostPicker, hostParams } from './scopes.js';
@@ -12,14 +12,14 @@ import { bindApp, openEvent, openDossier, closeDrawer, banIps, explore, addFilte
 const VIEWS = {
   overview: { nav: 'Overview', icon: 'overview', load: () => import('./views/overview.js') },
   events: { nav: 'Events', icon: 'events', load: () => import('./views/events.js') },
-  alerts: { nav: 'Alerts', icon: 'bell', load: () => import('./views/alerts.js') },
-  threatmap: { nav: 'Threat Map', icon: 'map', load: () => import('./views/threatmap.js') },
-  bots: { nav: 'AI Bot Shield', icon: 'bot', load: () => import('./views/bots.js') },
+  alerts: { nav: 'Alerts', icon: 'bell', load: () => import('./views/alerts.js'), when: () => !scopedHosts() },
+  threatmap: { nav: 'Threat Map', icon: 'map', load: () => import('./views/threatmap.js'), when: () => !scopedHosts() },
+  bots: { nav: 'AI Bot Shield', icon: 'bot', load: () => import('./views/bots.js'), when: () => !scopedHosts() },
   analytics: { nav: 'Analytics', icon: 'analytics', load: () => import('./views/analytics.js') },
   apis: { nav: 'APIs', icon: 'api', load: () => import('./views/apis.js') },
   rules: { nav: 'Rules & Policies', icon: 'rules', load: () => import('./views/rules.js') },
   reports: { nav: 'Reports & Export', icon: 'reports', load: () => import('./views/reports.js') },
-  nodes: { nav: 'Nodes', icon: 'nodes', load: () => import('./views/nodes.js'), manage: true, when: () => !!(store.system && store.system.cluster && store.system.cluster.enabled) },
+  nodes: { nav: 'Nodes', icon: 'nodes', load: () => import('./views/nodes.js'), manage: true, when: () => !scopedHosts() && !!(store.system && store.system.cluster && store.system.cluster.enabled) },
   settings: { nav: 'Settings', icon: 'settings', load: () => import('./views/settings.js'), manage: true },
 };
 
@@ -431,7 +431,7 @@ function buildShell() {
   const view = h('div');
   const main = h('main', { class: 'main', tabindex: '-1', id: 'main' },
     h('header', { class: 'page-head' },
-      h('div', null, h('span', { class: 'crumb' }, `Denali · ${location.hostname}`, store.authRequired && store.session ? h('span', { class: 'role-chip', style: { 'margin-left': '8px' }, title: 'Your role decides which actions are available', text: store.session.role } ) : null), h1, sub),
+      h('div', null, h('span', { class: 'crumb' }, `Denali · ${location.hostname}`, store.authRequired && store.session ? h('span', { class: 'role-chip', style: { 'margin-left': '8px' }, title: scopedHosts() ? `Your access is limited to ${scopedHosts().join(', ')}` : 'Your role decides which actions are available', text: store.session.role + (scopedHosts() ? ' · ' + scopedHosts().join(', ') : '') } ) : null), h1, sub),
       h('div', { class: 'head-tools' }, picker.el, refreshSel, searchForm.el, h('div', { class: 'no-print', style: { position: 'relative' } }, avatar, menu))),
     view);
   const skip = h('a', { href: '#main', class: 'sr-only', text: 'Skip to content', onclick: (e) => { e.preventDefault(); main.focus(); } });

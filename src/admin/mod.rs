@@ -20,6 +20,7 @@ mod http_util;
 mod identity;
 pub mod overrides;
 mod report;
+pub(crate) mod scope;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -30,6 +31,8 @@ mod tests_explore;
 mod tests_hosts;
 #[cfg(test)]
 mod tests_ops;
+#[cfg(test)]
+mod tests_scope;
 #[cfg(test)]
 mod tests_tokens;
 #[cfg(test)]
@@ -149,6 +152,15 @@ struct TokenAuth {
 }
 
 impl Auth {
+    /// Host scope (`role_map.hosts`, token hosts); `None` = every host.
+    fn hosts(&self) -> Option<&[String]> {
+        match self {
+            Auth::Open | Auth::Bearer => None,
+            Auth::Session(s) => s.identity.hosts.as_deref(),
+            Auth::Token(t) => t.record.hosts.as_deref(),
+        }
+    }
+
     fn role(&self) -> auth::Role {
         match self {
             Auth::Open | Auth::Bearer => auth::Role::Admin,
@@ -320,7 +332,12 @@ impl Admin {
         }
     }
 
-    async fn route(self: &Arc<Self>, req: Request<Incoming>, peer: SocketAddr, path: &str) -> Resp {
+    async fn route(
+        self: &Arc<Self>,
+        mut req: Request<Incoming>,
+        peer: SocketAddr,
+        path: &str,
+    ) -> Resp {
         // Cluster replication carries its own token and is answered before console sign-in.
         if crate::cluster::is_cluster_path(path) {
             let r = match self.state.cluster() {
@@ -404,12 +421,45 @@ impl Admin {
         }
         let actor = auth.actor(&peer);
         let st = &self.state;
-        let query = req.uri().query().unwrap_or("").to_string();
+        let mut query = req.uri().query().unwrap_or("").to_string();
+        let host_scope: Option<Arc<[String]>> = auth.hosts().map(Arc::from);
+        if let Some(sc) = &host_scope {
+            match scope::gate(&method, path) {
+                scope::Gate::Deny => {
+                    return json_resp(
+                        StatusCode::FORBIDDEN,
+                        &json!({
+                            "error": format!(
+                                "your access is limited to {}; this is a setting for every host",
+                                sc.join(", ")
+                            ),
+                            "hosts": &**sc,
+                        }),
+                    );
+                }
+                scope::Gate::Filter => query = scope::with_scope(&query, sc),
+                scope::Gate::OneHost => match scope::one_host(&query, sc) {
+                    Ok(q) => query = q,
+                    Err(e) => return err(StatusCode::FORBIDDEN, &e),
+                },
+                scope::Gate::Pass => {
+                    if let Err(e) = scope::check_target(&self.state, &method, path, sc) {
+                        return err(StatusCode::FORBIDDEN, &e);
+                    }
+                }
+            }
+            req.extensions_mut().insert(scope::HostScope(sc.clone()));
+        }
         match (&method, path) {
             (&Method::GET, "/metrics") => self.metrics(),
-            (&Method::GET, "/api/stats") => self.stats(&query),
+            (&Method::GET, "/api/stats") => self.stats(&query, host_scope.as_deref()),
             (&Method::GET, "/api/hosts") => match st.audit.hosts_json(usize::MAX) {
-                Some(v) => json_ok(&v),
+                Some(mut v) => {
+                    if let Some(sc) = &host_scope {
+                        scope::retain_hosts(&mut v, sc);
+                    }
+                    json_ok(&v)
+                }
                 None => err(
                     StatusCode::NOT_FOUND,
                     "per-host statistics are off (audit.host_capacity = 0)",
@@ -422,6 +472,13 @@ impl Admin {
             (&Method::GET, p) if p.starts_with("/api/events/") => {
                 let id = percent_decode(&p["/api/events/".len()..]);
                 match st.audit.get(&id) {
+                    Some(e)
+                        if host_scope
+                            .as_deref()
+                            .is_some_and(|sc| !crate::audit::host_in_scope(sc, &e.host)) =>
+                    {
+                        err(StatusCode::NOT_FOUND, "no such event in your hosts")
+                    }
                     Some(e) => json_ok(&json!(&*e)),
                     None => err(
                         StatusCode::NOT_FOUND,
@@ -846,17 +903,17 @@ impl Admin {
             Some(Auth::Open) => json_ok(&json!({
                 "auth_required": false, "authenticated": true, "csrf": self.open_csrf,
                 "role": "admin", "user": { "username": "local", "provider": "open" },
-                "permissions": permissions(auth::Role::Admin),
+                "permissions": permissions(auth::Role::Admin, false),
             })),
             Some(Auth::Session(s)) => json_ok(&json!({
                 "auth_required": true, "authenticated": true, "csrf": s.csrf, "role": s.role,
                 "user": user_json(&s), "session_id": s.id, "expires_ms": s.expires_ms,
-                "permissions": permissions(s.role),
+                "permissions": permissions(s.role, s.identity.hosts.is_some()), "hosts": s.identity.hosts,
             })),
             Some(Auth::Bearer) => json_ok(&json!({
                 "auth_required": true, "authenticated": true, "role": "admin",
                 "user": { "username": "bearer-token", "provider": auth::BREAK_GLASS_ID },
-                "permissions": permissions(auth::Role::Admin),
+                "permissions": permissions(auth::Role::Admin, false),
             })),
             Some(Auth::Token(t)) => json_ok(&json!({
                 "auth_required": true, "authenticated": true, "role": t.record.role,
@@ -865,13 +922,13 @@ impl Admin {
                     "provider": t.identity.provider, "kind": t.identity.kind,
                 },
                 "token": { "id": t.record.id, "name": t.record.name, "expires_ms": t.record.expires_ms },
-                "permissions": permissions(t.record.role),
+                "permissions": permissions(t.record.role, t.record.hosts.is_some()), "hosts": t.record.hosts,
             })),
             None => json_ok(&json!({ "auth_required": true, "authenticated": false })),
         }
     }
 
-    fn stats(&self, query: &str) -> Resp {
+    fn stats(&self, query: &str, host_scope: Option<&[String]>) -> Resp {
         let st = &self.state;
         let host = parse_query(query)
             .into_iter()
@@ -893,6 +950,9 @@ impl Admin {
             "ai_crawlers": st.bot.stats()["ai_crawlers"],
             "challenge_all": st.cfg.load().bot.under_attack(),
         });
+        if let Some(sc) = host_scope {
+            scope::trim_stats(&mut v, sc);
+        }
         json_ok(&v)
     }
 
@@ -1074,7 +1134,8 @@ impl SessionCheck {
 }
 
 /// Every action and whether `role` may perform it (the console greys out the rest).
-fn permissions(role: auth::Role) -> Value {
+/// What the console may offer: the role's actions, minus the global ones for a host-scoped caller.
+fn permissions(role: auth::Role, scoped: bool) -> Value {
     use auth::Action as A;
     let all = [
         A::Read,
@@ -1099,7 +1160,7 @@ fn permissions(role: auth::Role) -> Value {
                         .ok()
                         .and_then(|v| v.as_str().map(String::from))
                         .unwrap_or_default(),
-                    json!(role.can(*a)),
+                    json!(role.can(*a) && !(scoped && !scope::SCOPED_ACTIONS.contains(a))),
                 )
             })
             .collect(),
@@ -1191,6 +1252,8 @@ pub(crate) fn filter_from_query(q: &str) -> EventFilter {
             "offset" => f.offset = v.and_then(|x| x.parse().ok()),
             "since_ms" => f.since_ms = v.and_then(|x| x.parse().ok()),
             "until_ms" => f.until_ms = v.and_then(|x| x.parse().ok()),
+            // Added by the dispatcher for host-scoped callers (user-supplied values are removed).
+            scope::PARAM => f.allowed_hosts = Some(scope::parse_param(v.as_deref())),
             k => match k.strip_prefix("not_") {
                 Some(k) => set_condition(&mut not, k, v),
                 None => set_condition(&mut f, k, v),

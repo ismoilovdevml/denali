@@ -16,7 +16,7 @@ use super::config::{JwsAlg, OidcConfig, Secret, resolve_secret};
 use super::cookie::{FLOW_TTL_SECS, FlowState, Sealer};
 use super::http::{HttpClient, form_encode, parse_query};
 use super::jwt::{self, Jwk, JwkSet};
-use super::roles::{Role, map_role};
+use super::roles::{Role, map_hosts, map_role};
 use super::session::{Identity, ProviderKind};
 use crate::audit::chain::ct_eq;
 use base64::Engine;
@@ -472,6 +472,7 @@ impl OidcProvider {
             trusted_email,
         )
         .ok_or(AuthError::NoRole)?;
+        let hosts = map_hosts(&self.cfg.role_map, role, &groups, trusted_email);
         Ok(OidcLogin {
             identity: Identity {
                 subject: format!("oidc:{}:{}", self.cfg.id, sub),
@@ -481,6 +482,7 @@ impl OidcProvider {
                 provider: self.cfg.id.clone(),
                 kind: ProviderKind::Oidc,
                 groups,
+                hosts,
             },
             role,
             return_to: "/".into(),

@@ -618,6 +618,7 @@ pub struct RuleBody {
 }
 
 pub async fn create_rule(st: &Arc<AppState>, req: Request<Incoming>, actor: &str) -> Resp {
+    let sc = super::scope::of(&req);
     let b: RuleBody = match read_json(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -626,6 +627,11 @@ pub async fn create_rule(st: &Arc<AppState>, req: Request<Incoming>, actor: &str
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e),
     };
+    if let Some(sc) = &sc
+        && let Err(e) = super::scope::check_hosts(sc, "rule", &r.hosts)
+    {
+        return err(StatusCode::FORBIDDEN, &e);
+    }
     if r.id.is_empty()
         || r.id.len() > 64
         || !r
@@ -658,6 +664,7 @@ pub async fn update_rule(
     req: Request<Incoming>,
     actor: &str,
 ) -> Resp {
+    let sc = super::scope::of(&req);
     let b: RuleBody = match read_json(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -682,6 +689,11 @@ pub async fn update_rule(
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e),
     };
+    if let Some(sc) = &sc
+        && let Err(e) = super::scope::check_hosts(sc, "rule", &r.hosts)
+    {
+        return err(StatusCode::FORBIDDEN, &e);
+    }
     let before = st
         .overrides
         .lock()
@@ -851,6 +863,7 @@ pub fn dry_run_events(
 }
 
 pub async fn dry_run(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
+    let sc = super::scope::of(&req);
     let b: RuleBody = match read_json(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -863,7 +876,7 @@ pub async fn dry_run(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
         Ok(r) => r,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e),
     };
-    let events = st.audit.ring_events();
+    let events = super::scope::visible(st.audit.ring_events(), sc.as_deref());
     let threshold = st.cfg.load().waf.block_threshold;
     let r = tokio::task::spawn_blocking(move || dry_run_events(&rule, &events, threshold)).await;
     match r {
@@ -1113,6 +1126,7 @@ pub struct ModeBody {
 /// Setting the global mode to what `denali.toml` says drops the console value instead of
 /// pinning it, so a later edit of the file takes effect.
 pub async fn set_mode(st: &Arc<AppState>, req: Request<Incoming>, actor: &str) -> Resp {
+    let sc = super::scope::of(&req);
     let b: ModeBody = match read_json(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -1124,6 +1138,11 @@ pub async fn set_mode(st: &Arc<AppState>, req: Request<Incoming>, actor: &str) -
             Err(e) => return err(StatusCode::BAD_REQUEST, &e),
         },
     };
+    if let Some(sc) = &sc
+        && let Err(e) = super::scope::check_hosts(sc, "mode", host.as_slice())
+    {
+        return err(StatusCode::FORBIDDEN, &e);
+    }
     let detail;
     let r = match (&host, b.mode) {
         (None, None) => return err(StatusCode::BAD_REQUEST, "mode must be block or monitor"),
@@ -1294,6 +1313,7 @@ pub fn dry_run_exclusion(
 }
 
 pub async fn exclusion_dry_run(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
+    let sc = super::scope::of(&req);
     let b: ExclusionBody = match read_json(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -1302,7 +1322,7 @@ pub async fn exclusion_dry_run(st: &Arc<AppState>, req: Request<Incoming>) -> Re
         Ok(x) => x,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e),
     };
-    let events = st.audit.ring_events();
+    let events = super::scope::visible(st.audit.ring_events(), sc.as_deref());
     let waf = st.cfg.load().waf.clone();
     match tokio::task::spawn_blocking(move || dry_run_exclusion(&x, &events, &waf)).await {
         Ok(v) => json_ok(&v),
@@ -1312,6 +1332,7 @@ pub async fn exclusion_dry_run(st: &Arc<AppState>, req: Request<Incoming>) -> Re
 
 /// `POST /api/exclusions`: add a console exception (id optional, generated when empty).
 pub async fn create_exclusion(st: &Arc<AppState>, req: Request<Incoming>, actor: &str) -> Resp {
+    let sc = super::scope::of(&req);
     let b: ExclusionBody = match read_json(req).await {
         Ok(b) => b,
         Err(r) => return r,
@@ -1324,6 +1345,19 @@ pub async fn create_exclusion(st: &Arc<AppState>, req: Request<Incoming>, actor:
         "" => format!("ex-{:08x}", rand::random::<u32>()),
         s => s.to_string(),
     };
+    if let Some(sc) = &sc {
+        let old = st
+            .overrides
+            .lock()
+            .exclusions
+            .get(&id)
+            .map(|o| o.hosts.clone());
+        let r = super::scope::check_hosts(sc, "exception", &x.hosts)
+            .and_then(|()| old.map_or(Ok(()), |h| super::scope::check_hosts(sc, "exception", &h)));
+        if let Err(e) = r {
+            return err(StatusCode::FORBIDDEN, &e);
+        }
+    }
     if id.len() > 64
         || !id
             .bytes()

@@ -80,6 +80,44 @@ role = "operator"
   or `session_idle_secs`, default 1 h). To take access away at once, remove the user from the group and revoke
   their sessions in the console.
 
+## Per-host access
+
+A `role_map` entry can limit its users to some hosts, so a team sees and manages only its own sites:
+
+```toml
+[[auth.oidc.role_map]]
+group = "payments-team"
+role = "operator"
+hosts = ["pay.example.com", "*.pay.example.com"]
+
+[[auth.oidc.role_map]]
+group = "shop-team"
+role = "viewer"
+hosts = ["shop.example.com"]
+```
+
+- **What a host-scoped user sees.** Events (memory, audit log, index, cluster-wide searches), facets, campaigns,
+  the live stream and exports contain only requests whose Host is inside the scope. Statistics, reports and the API
+  catalog are those of one host of the scope (`host=` is filled in with the first one); another host is refused.
+  The host table lists only the scope's hosts. Counters kept for all hosts together (AI agents, low-signal traffic,
+  active bans) are left out.
+- **What a host-scoped user may change** (as far as the role allows): console rules and exceptions whose `hosts`
+  are all inside the scope (a rule without `hosts` applies to every host, so it is refused), the per-host mode of a
+  host inside the scope, and their own API tokens.
+- **What stays global and is refused (403):** bans, bot and AI-crawler policy, the global mode and under-attack
+  mode, detection-rule switches, alerts, threat feeds, discarding or rolling back console changes, the change
+  history, the admin audit trail, reload and the configuration, identity settings, the threat map and bot pages.
+- **Which entry decides.** Only the entries that grant the user's (highest) role count. If any of them has no
+  `hosts`, access is to every host; otherwise it is the union of their `hosts`. A user in `payments-team`
+  (operator, pay) and an unscoped `waf-viewers` (viewer) is an operator for pay only; a user who is also in
+  `waf-admins` (admin, no hosts) is an admin for every host. `default_role` is always unscoped.
+- `*.example.com` covers every subdomain of example.com, not example.com itself.
+- **API tokens** made by a host-scoped user carry that scope (or the part of it given in `hosts` when creating the
+  token) and can never be wider. An unscoped user can also make a host-limited token:
+  `POST /api/tokens {"name": "ci", "role": "operator", "hosts": ["pay.example.com"]}`.
+- The scope is decided at sign-in, like the role. `/api/session` returns it as `hosts`; the console shows it next to
+  the role and hides the pages that are global.
+
 ## Common settings
 
 ```toml

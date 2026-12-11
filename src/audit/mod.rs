@@ -200,6 +200,15 @@ pub struct EventFilter {
     /// Negated conditions: an event matching any condition set here is excluded.
     #[serde(skip)]
     pub exclude: Option<Box<EventFilter>>,
+    /// Host scope of the caller (per-host console access): only events whose Host matches one of
+    /// these patterns. Set by the server from the signed-in identity, never from user input.
+    #[serde(skip)]
+    pub allowed_hosts: Option<Vec<String>>,
+}
+
+/// Whether `host` (an event's Host header) is inside a host scope (exact names or `*.x` patterns).
+pub fn host_in_scope(scope: &[String], host: &str) -> bool {
+    scope.iter().any(|p| host_matches(p, host))
 }
 
 /// `host` filter: `app.example.com` matches `app.example.com` and `app.example.com:8443`;
@@ -273,7 +282,11 @@ fn set(o: &Option<String>) -> Option<&str> {
 impl EventFilter {
     /// True when the event passes every set condition and none of the excluded ones.
     pub fn matches(&self, ev: &Event) -> bool {
-        self.eval(ev, false) && !self.exclude.as_ref().is_some_and(|x| x.eval(ev, true))
+        self.allowed_hosts
+            .as_deref()
+            .is_none_or(|s| host_in_scope(s, &ev.host))
+            && self.eval(ev, false)
+            && !self.exclude.as_ref().is_some_and(|x| x.eval(ev, true))
     }
 
     /// True when any condition is set (the time window, limit and offset do not count).
@@ -300,6 +313,7 @@ impl EventFilter {
             || self.min_score.is_some()
             || self.min_waf_us.is_some()
             || self.max_waf_us.is_some()
+            || self.allowed_hosts.is_some()
     }
 
     /// `any = false`: every set condition holds (an empty filter matches everything).

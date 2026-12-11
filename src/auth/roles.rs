@@ -202,6 +202,10 @@ pub struct RoleMapEntry {
     #[serde(default)]
     pub email: Option<String>,
     pub role: Role,
+    /// Limit this entry to these hosts (`shop.example.com`, `*.example.com`): the console then
+    /// shows only their traffic and allows only changes scoped to them. Empty = every host.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hosts: Vec<String>,
 }
 
 /// The highest role any entry grants for these groups / this email, else `default_role`.
@@ -226,6 +230,45 @@ pub fn map_role(
         }
     }
     best.or(default_role)
+}
+
+/// The host scope that goes with the role [`map_role`] grants: `None` = every host.
+///
+/// Only the entries that grant that (highest) role count: if any of them has no `hosts`, access is
+/// unrestricted; otherwise it is the union of their hosts. A lower-role entry never widens or
+/// narrows a higher one. The default role (no entry matched) is unrestricted.
+pub fn map_hosts(
+    entries: &[RoleMapEntry],
+    role: Role,
+    groups: &[String],
+    email: Option<&str>,
+) -> Option<Vec<String>> {
+    let mut hosts: Vec<String> = Vec::new();
+    let mut any = false;
+    for e in entries.iter().filter(|e| e.role == role) {
+        let hit = e
+            .group
+            .as_deref()
+            .is_some_and(|g| groups.iter().any(|have| group_matches(g, have)))
+            || e.email
+                .as_deref()
+                .zip(email)
+                .is_some_and(|(want, have)| want.eq_ignore_ascii_case(have));
+        if !hit {
+            continue;
+        }
+        any = true;
+        if e.hosts.is_empty() {
+            return None;
+        }
+        for h in &e.hosts {
+            let h = crate::net::host::normalized_host(h);
+            if !hosts.contains(&h) {
+                hosts.push(h);
+            }
+        }
+    }
+    (any && !hosts.is_empty()).then_some(hosts)
 }
 
 /// Compare a configured group with one the IdP/directory returned.
@@ -366,21 +409,25 @@ mod tests {
                 group: Some("waf-viewers".into()),
                 email: None,
                 role: Role::Viewer,
+                hosts: vec![],
             },
             RoleMapEntry {
                 group: Some("waf-admins".into()),
                 email: None,
                 role: Role::Admin,
+                hosts: vec![],
             },
             RoleMapEntry {
                 group: Some("waf-ops".into()),
                 email: None,
                 role: Role::Operator,
+                hosts: vec![],
             },
             RoleMapEntry {
                 group: None,
                 email: Some("boss@example.com".into()),
                 role: Role::Admin,
+                hosts: vec![],
             },
         ];
         let g = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -406,5 +453,46 @@ mod tests {
             map_role(&m, None, &[], Some("Boss@Example.com")),
             Some(Role::Admin)
         );
+    }
+
+    #[test]
+    fn host_scope_follows_the_granted_role() {
+        let e = |g: &str, role: Role, hosts: &[&str]| RoleMapEntry {
+            group: Some(g.into()),
+            email: None,
+            role,
+            hosts: hosts.iter().map(|s| s.to_string()).collect(),
+        };
+        let m = vec![
+            e("pay-ops", Role::Operator, &["pay.example.com"]),
+            e(
+                "shop-ops",
+                Role::Operator,
+                &["Shop.Example.com", "*.shop.example.com"],
+            ),
+            e("all-view", Role::Viewer, &[]),
+            e("admins", Role::Admin, &[]),
+        ];
+        let g = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Scoped operator: union of the operator entries' hosts, normalized.
+        assert_eq!(
+            map_hosts(&m, Role::Operator, &g(&["pay-ops", "shop-ops"]), None),
+            Some(vec![
+                "pay.example.com".to_string(),
+                "shop.example.com".into(),
+                "*.shop.example.com".into()
+            ])
+        );
+        // A lower unrestricted entry does not widen the operator scope.
+        assert_eq!(
+            map_hosts(&m, Role::Operator, &g(&["pay-ops", "all-view"]), None),
+            Some(vec!["pay.example.com".to_string()])
+        );
+        // The higher unrestricted role wins.
+        let r = map_role(&m, None, &g(&["pay-ops", "admins"]), None).unwrap();
+        assert_eq!(r, Role::Admin);
+        assert_eq!(map_hosts(&m, r, &g(&["pay-ops", "admins"]), None), None);
+        // Default role (no entry matched): unrestricted.
+        assert_eq!(map_hosts(&m, Role::Viewer, &g(&["nobody"]), None), None);
     }
 }

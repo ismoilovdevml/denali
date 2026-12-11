@@ -46,6 +46,9 @@ pub struct Identity {
     pub kind: ProviderKind,
     /// Groups as the provider returned them (names, paths or DNs).
     pub groups: Vec<String>,
+    /// Hosts this user may see and change (from `role_map.hosts`); `None` = every host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hosts: Option<Vec<String>>,
 }
 
 /// A live session. `csrf` must come back in `X-Denali-CSRF` on state-changing requests.
@@ -236,6 +239,7 @@ mod tests {
             provider: "p".into(),
             kind: ProviderKind::Ldap,
             groups: vec![],
+            hosts: None,
         }
     }
     const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);

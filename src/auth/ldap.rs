@@ -15,7 +15,7 @@
 use super::AuthError;
 use super::audit::clean;
 use super::config::{GroupMode, LdapConfig, LdapEffective, Secret, resolve_secret};
-use super::roles::{Role, map_role};
+use super::roles::{Role, map_hosts, map_role};
 use super::session::{Identity, ProviderKind};
 use ldap3::{Ldap, LdapConnAsync, LdapConnSettings, Scope, SearchEntry, ldap_escape};
 use std::sync::Arc;
@@ -296,6 +296,7 @@ impl LdapProvider {
             email.as_deref(),
         )
         .ok_or(Step::Final(AuthError::NoRole))?;
+        let hosts = map_hosts(&self.cfg.role_map, role, &groups, email.as_deref());
         Ok(LdapLogin {
             identity: Identity {
                 subject: format!("ldap:{}:{}", self.cfg.id, user.dn.to_ascii_lowercase()),
@@ -308,6 +309,7 @@ impl LdapProvider {
                 provider: self.cfg.id.clone(),
                 kind: ProviderKind::Ldap,
                 groups,
+                hosts,
             },
             role,
         })

@@ -506,7 +506,16 @@ export function can(action) {
   const p = store.session && store.session.permissions;
   return !p || p[action] !== false;
 }
+/** Host scope of the signed-in user (`role_map.hosts`), or null for every host. */
+export function scopedHosts() {
+  const h = store.session && store.session.hosts;
+  return Array.isArray(h) && h.length ? h : null;
+}
 export function cannotText(action) {
+  const sc = scopedHosts();
+  if (sc && store.session.permissions && store.session.permissions[action] === false && ROLE_OF[action] !== 'admin') {
+    return `Your access is limited to ${sc.join(', ')}: ${ACTION_TEXT[action] || action} applies to every host.`;
+  }
   const role = (store.session && store.session.role) || 'viewer';
   return `Your role (${role}) cannot ${ACTION_TEXT[action] || action}: it needs ${ROLE_OF[action] || 'admin'}.`;
 }

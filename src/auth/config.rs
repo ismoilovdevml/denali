@@ -524,6 +524,10 @@ fn check_role_map(what: &str, m: &[RoleMapEntry]) -> anyhow::Result<()> {
         {
             anyhow::bail!("{what}: every role_map entry needs `group` or `email`");
         }
+        for h in &e.hosts {
+            crate::config::normalize_host_pattern(h)
+                .map_err(|err| anyhow::anyhow!("{what}: role_map hosts: {err}"))?;
+        }
     }
     Ok(())
 }

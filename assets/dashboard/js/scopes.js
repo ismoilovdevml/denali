@@ -2,7 +2,7 @@
 // and the internal-network list. The choice lives in store.host and
 // localStorage; Overview, Analytics and Reports scope their figures, events and exports to it
 // (the API takes host=). Other pages show every host and say so on the picker.
-import { h, api, store, icon, mount, fmtNum, fmtInt, fmtAgo } from './lib.js';
+import { h, api, store, icon, mount, fmtNum, fmtInt, fmtAgo, scopedHosts } from './lib.js';
 
 const KEY = 'denali.host';
 /** Views whose data follows the host filter. */
@@ -21,8 +21,16 @@ export function hostParams() {
  * Build the picker. `onChange(host)` runs after the selection changed ('' = all hosts).
  * Returns { el, refresh(), setView(name), set(host) }.
  */
+/** Whether `host` is inside the signed-in user's host scope (always true when unscoped). */
+function inScope(host) {
+  const sc = scopedHosts();
+  return !sc || sc.some((p) => (p.startsWith('*.') ? host.endsWith(p.slice(1)) : p === host));
+}
+
 export function hostPicker({ onChange }) {
   store.host = savedHost();
+  // A choice saved by someone with wider access on this browser does not apply here.
+  if (store.host && !inScope(store.host)) store.host = '';
   const sel = h('select', { class: 'hostpick-sel', 'aria-label': 'Host filter: show data for one host or all hosts' });
   const el = h('label', { class: 'hostpick glass-dark' }, icon('map', 16), sel);
   let hosts = [];
@@ -30,7 +38,9 @@ export function hostPicker({ onChange }) {
   let view = null;
 
   function draw() {
-    const opts = [h('option', { value: '', text: hosts.length ? `All hosts (${fmtNum(hosts.length)})` : 'All hosts' })];
+    const sc = scopedHosts();
+    const all = sc ? `My hosts (${sc.join(', ')})` : hosts.length ? `All hosts (${fmtNum(hosts.length)})` : 'All hosts';
+    const opts = [h('option', { value: '', text: all })];
     const names = new Set();
     for (const r of hosts) {
       names.add(r.host);

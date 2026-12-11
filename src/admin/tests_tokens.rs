@@ -25,6 +25,7 @@ fn session_for(st: &AppState, user: &str, role: Role) -> (String, String) {
                 provider: auth::BREAK_GLASS_ID.into(),
                 kind: ProviderKind::BreakGlass,
                 groups: vec![],
+                hosts: None,
             },
             role,
             "127.0.0.1".parse().unwrap(),

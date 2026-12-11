@@ -242,6 +242,10 @@ metrics_public = false
 # [[auth.oidc.role_map]]
 # group = "waf-operators"
 # role = "operator"
+# [[auth.oidc.role_map]]            # a team that sees and manages only its own hosts (docs/sso.md)
+# group = "payments-team"
+# role = "operator"
+# hosts = ["pay.example.com"]
 #
 # [[auth.ldap]]
 # id = "corp"

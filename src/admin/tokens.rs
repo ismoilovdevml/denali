@@ -148,6 +148,9 @@ async fn create(st: &Arc<AppState>, req: Request<Incoming>, who: &Auth, actor: &
         name: String,
         #[serde(default)]
         role: Option<Role>,
+        /// Limit the token to these hosts (inside the creator's own host scope, if any).
+        #[serde(default)]
+        hosts: Vec<String>,
         #[serde(default)]
         expires_in_days: Option<u64>,
     }
@@ -179,6 +182,23 @@ async fn create(st: &Arc<AppState>, req: Request<Incoming>, who: &Auth, actor: &
             }),
         );
     }
+    let mut hosts = Vec::with_capacity(b.hosts.len());
+    for h in &b.hosts {
+        match crate::config::normalize_host_pattern(h) {
+            Ok(h) if !hosts.contains(&h) => hosts.push(h),
+            Ok(_) => {}
+            Err(e) => return err(StatusCode::BAD_REQUEST, &format!("hosts: {e}")),
+        }
+    }
+    let hosts = match (who.hosts(), hosts.is_empty()) {
+        (None, true) => None,
+        (None, false) => Some(hosts),
+        (Some(mine), true) => Some(mine.to_vec()),
+        (Some(mine), false) => match super::scope::check_hosts(mine, "token", &hosts) {
+            Ok(()) => Some(hosts),
+            Err(e) => return err(StatusCode::FORBIDDEN, &e),
+        },
+    };
     let now = now_ms();
     let cfg = st.cfg.load().auth.api_tokens.clone();
     let expires_ms = match cfg.expiry_ms(b.expires_in_days, now) {
@@ -199,7 +219,9 @@ async fn create(st: &Arc<AppState>, req: Request<Incoming>, who: &Auth, actor: &
     }
     let s = st.clone();
     let created = tokio::task::spawn_blocking(move || {
-        s.auth.tokens.create(owner, name, role, expires_ms, now)
+        s.auth
+            .tokens
+            .create_scoped(owner, name, role, expires_ms, now, hosts)
     })
     .await;
     let new = match created {
@@ -219,7 +241,7 @@ async fn create(st: &Arc<AppState>, req: Request<Incoming>, who: &Auth, actor: &
             actor,
             "auth.token_created",
             json!({
-                "token_id": r.id, "name": r.name, "role": r.role, "expires_ms": r.expires_ms,
+                "token_id": r.id, "name": r.name, "role": r.role, "expires_ms": r.expires_ms, "hosts": r.hosts,
                 "owner": r.owner.subject, "owner_username": r.owner.username, "provider": r.owner.provider,
             }),
         )

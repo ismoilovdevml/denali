@@ -25,6 +25,7 @@ fn session_for(st: &AppState, user: &str, role: Role) -> (String, String, String
                 provider: "test".into(),
                 kind: ProviderKind::Ldap,
                 groups: vec![],
+                hosts: None,
             },
             role,
             "127.0.0.1".parse().unwrap(),
