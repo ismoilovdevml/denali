@@ -241,11 +241,12 @@ Detection exceptions**, and can be copied as TOML into this file.
 | `state_dir` | `""` | Where bans and the generated challenge secret are kept. Empty = the audit log's directory (no persistence when the audit log is off). |
 | `auto_ban` | `true` | Master switch for automatic bans (traps, scanner behaviour, rate-limit repeat offenders). |
 | `trusted_networks` | `[]` | CIDRs never banned automatically (still rate limited and blocked per request). |
-| `service_clients` | `[]` | Known machine-to-machine callers, `[[bot.service_clients]]` below: still checked for attacks, rate limited and subject to custom rules, but not scored by the automation heuristics. Reported as "internal service". |
+| `service_clients` | `[]` | Known machine-to-machine callers, `[[bot.service_clients]]` below: still checked for attacks and subject to custom rules, but not scored by the automation heuristics; matched by network, also not judged by scanner behaviour or rate limited. Reported as "internal service". |
 | `rate_limit_enabled` | `true` | per-client token bucket |
 | `rate_rps` | `50.0` | sustained requests per second per client |
 | `rate_burst` | `200.0` | bucket size |
 | `path_limits` | see `[[bot.path_limits]]` | stricter limits per path, `[[bot.path_limits]]` |
+| `rate_limit_assets` | `false` | Count GET/HEAD requests for static files (scripts, styles, images, fonts, source maps) against the per-client rate limit. Off: a single-page app loads dozens of hashed chunks for one page view. |
 | `path_limit_exempt_networks` | `[]` | CIDRs exempt from `path_limits` (the per-client `rate_rps` limit still applies): service networks whose backends call login or token endpoints many times a second from one address. |
 | `rate_ban_after` | `300` | Ban after this many consecutive rate-limited requests (0 = never). |
 | `rate_ban_secs` | `300` | length of that ban |
@@ -313,18 +314,22 @@ fill the console, the categories and the reports with low bot signals. A request
 entry is reported as its own class, **internal service** (stats, events, AI Bot Shield, reports,
 CSV/JSON exports), and:
 
-* **still goes through** trap paths, scanner behaviour, rate limits and path limits, attack-tool
-  user agents, AI crawler policy, custom `[[rule]]`s and the whole detection engine (SQLi, XSS, ...);
+* **still goes through** trap paths, attack-tool user agents, AI crawler policy, custom `[[rule]]`s
+  and the whole detection engine (SQLi, XSS, ...);
 * **skips** the automation heuristics (user agent, header consistency, JA4), so it carries no
   `bot-suspicion` finding;
-* **is never challenged** (proof-of-work page, under-attack mode, `challenge_paths`) when the entry
-  matched by network.
+* when the entry matched **by network**: is never challenged (proof-of-work page, under-attack mode,
+  `challenge_paths`), is not judged by **scanner behaviour** (a service polling ids that no longer
+  exist gets many 404s on distinct paths, exactly like a scanner) and skips the **rate limits** and
+  path limits. Set `scanner = true` or `rate_limits = true` on the entry to keep either.
 
 | Key | Default | Meaning |
 |---|---|---|
 | `name` | `"internal service"` | Label in statistics, events and reports. |
 | `networks` | `[]` | CIDRs or addresses, matched against the **resolved** client IP (`X-Forwarded-For` is only honoured from `server.trusted_proxies`). |
 | `user_agents` | `[]` | User-Agent substrings, case-insensitive. With `networks` set, **both** must match. |
+| `scanner` | `false` | Keep scanner behaviour on for this (network) entry. |
+| `rate_limits` | `false` | Keep the per-client rate limit and path limits on for this (network) entry. |
 
 The first matching entry wins. An entry whose `networks` are all invalid is ignored (it never
 widens to "any IP with this user agent").

@@ -1,5 +1,6 @@
 //! `[[bot.service_clients]]`: known machine callers skip the automation heuristics (and, when
-//! matched by network, the challenge), but not attack detection, rate limits or traps.
+//! matched by network, the challenge, scanner behaviour and the rate limits), but not attack
+//! detection or traps.
 
 use super::*;
 
@@ -83,10 +84,121 @@ fn attack_signals_still_apply_to_service_clients() {
     let v = g.check(&lib_api("192.0.2.11", "/.env", "okhttp/4").view(), T0);
     assert_eq!(v.action, Some(Action::Block));
     assert!(v.ban_secs.is_some());
-    // Rate limits.
+    // Rate limits: a network-matched service client is exempt by default...
     let r = lib_api("192.0.2.12", "/orders", "okhttp/4");
     let codes: Vec<Option<u16>> = (0..4).map(|_| g.check(&r.view(), T0).status).collect();
+    assert_eq!(codes, vec![None, None, None, None]);
+    // ...and limited like anyone with `rate_limits = true`.
+    let g = svc_guard(
+        |c| {
+            c.rate_rps = 1.0;
+            c.rate_burst = 2.0;
+        },
+        serde_json::json!([{"networks": ["192.0.2.0/24"], "rate_limits": true}]),
+    );
+    let codes: Vec<Option<u16>> = (0..4).map(|_| g.check(&r.view(), T0).status).collect();
     assert_eq!(codes, vec![None, None, Some(429), Some(429)]);
+}
+
+#[test]
+fn a_service_polling_missing_ids_is_not_a_scanner() {
+    // Seen in production: k8s nodes polling /api/v1/signing-processes/<id>, many of them gone.
+    let poll = |g: &BotGuard, ip: &str| {
+        for i in 0..40u64 {
+            g.observe(
+                ip.parse().unwrap(),
+                "",
+                &format!("/api/v1/signing-processes/{i}"),
+                404,
+                T0 + i * 10,
+            );
+        }
+        g.check(
+            &lib_api(ip, "/api/v1/signing-processes/1", "").view(),
+            T0 + 1_000,
+        )
+    };
+    let g = svc_guard(
+        |_| {},
+        serde_json::json!([{"name": "k8s", "networks": ["172.17.4.0/24"]}]),
+    );
+    let v = poll(&g, "172.17.4.123");
+    assert!(
+        v.ban_secs.is_none() && !cats(&v).contains(&Category::Scanner),
+        "{:?}",
+        v.findings
+    );
+    // The same pattern from anywhere else is scanner behaviour.
+    let v = poll(&g, "203.0.113.9");
+    assert!(cats(&v).contains(&Category::Scanner), "{:?}", v.findings);
+    // `scanner = true` keeps it on for the service.
+    let g = svc_guard(
+        |_| {},
+        serde_json::json!([{"name": "k8s", "networks": ["172.17.4.0/24"], "scanner": true}]),
+    );
+    let v = poll(&g, "172.17.4.123");
+    assert!(cats(&v).contains(&Category::Scanner), "{:?}", v.findings);
+}
+
+#[test]
+fn static_files_do_not_count_against_the_rate_limit() {
+    // A single-page app loads dozens of hashed chunks for one page view.
+    let g = guard(|c| {
+        c.rate_rps = 1.0;
+        c.rate_burst = 3.0;
+    });
+    let mut limited = 0;
+    for i in 0..40 {
+        let r = Req::get(
+            "198.51.100.20",
+            &format!("/assets/index-{i}.js"),
+            &[
+                (
+                    "user-agent",
+                    "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36",
+                ),
+                ("accept", "*/*"),
+            ],
+        );
+        if g.check(&r.view(), T0).status == Some(429) {
+            limited += 1;
+        }
+    }
+    assert_eq!(limited, 0, "asset GETs counted");
+    // Pages and API calls still count.
+    let r = Req::get(
+        "198.51.100.20",
+        "/api/orders",
+        &[
+            (
+                "user-agent",
+                "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36",
+            ),
+            ("accept", "application/json"),
+        ],
+    );
+    let codes: Vec<Option<u16>> = (0..5).map(|_| g.check(&r.view(), T0).status).collect();
+    assert!(codes.contains(&Some(429)), "{codes:?}");
+    // rate_limit_assets = true counts them again.
+    let g = guard(|c| {
+        c.rate_rps = 1.0;
+        c.rate_burst = 3.0;
+        c.rate_limit_assets = true;
+    });
+    let n = (0..10)
+        .filter(|i| {
+            let r = Req::get(
+                "198.51.100.21",
+                &format!("/assets/c-{i}.js"),
+                &[(
+                    "user-agent",
+                    "Mozilla/5.0 (X11; Linux x86_64) Chrome/131.0 Safari/537.36",
+                )],
+            );
+            g.check(&r.view(), T0).status == Some(429)
+        })
+        .count();
+    assert!(n > 0);
 }
 
 #[test]
@@ -167,7 +279,7 @@ fn classification_works_with_bot_defence_off_and_on_reload() {
     c.service_clients = vec![ServiceClient {
         name: "svc".into(),
         networks: vec!["10.1.0.0/16".into()],
-        user_agents: vec![],
+        ..Default::default()
     }];
     g.reconfigure(&c);
     // Reporting still knows the class although the bot guard does nothing else.

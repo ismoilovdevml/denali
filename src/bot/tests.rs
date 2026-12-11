@@ -490,14 +490,14 @@ fn scanner_behaviour_bans_on_next_check() {
     let g = guard(|_| {});
     let ip: IpAddr = "192.0.2.50".parse().unwrap();
     for i in 0..24u64 {
-        g.observe(ip, &format!("/probe{i}.php"), 404, T0 + i * 500);
+        g.observe(ip, "", &format!("/probe{i}.php"), 404, T0 + i * 500);
     }
     assert!(
         g.check(&Req::browser("192.0.2.50", "/").view(), T0 + 13_000)
             .findings
             .is_empty()
     );
-    g.observe(ip, "/probe-last.php", 404, T0 + 13_000);
+    g.observe(ip, "", "/probe-last.php", 404, T0 + 13_000);
     let v = g.check(&Req::browser("192.0.2.50", "/").view(), T0 + 13_100);
     assert_eq!(cats(&v), vec![Category::Scanner]);
     assert_eq!((v.action, v.ban_secs), (Some(Action::Block), Some(600)));
@@ -510,9 +510,9 @@ fn scanner_behaviour_bans_on_next_check() {
     // 200s and 500s never count; nor does a broken asset hit many times.
     let ip2: IpAddr = "192.0.2.51".parse().unwrap();
     for i in 0..100u64 {
-        g.observe(ip2, "/missing.png", 404, T0 + i);
-        g.observe(ip2, &format!("/x{i}"), 200, T0 + i);
-        g.observe(ip2, &format!("/y{i}"), 500, T0 + i);
+        g.observe(ip2, "", "/missing.png", 404, T0 + i);
+        g.observe(ip2, "", &format!("/x{i}"), 200, T0 + i);
+        g.observe(ip2, "", &format!("/y{i}"), 500, T0 + i);
     }
     assert!(
         g.check(&Req::browser("192.0.2.51", "/").view(), T0 + 200)
@@ -832,7 +832,7 @@ fn challenge_pages_do_not_count_as_scanner_errors() {
             g.check(&r.view(), T0 + i * 100).action,
             Some(Action::Challenge)
         );
-        g.observe(r.ip, &r.path, 403, T0 + i * 100);
+        g.observe(r.ip, "", &r.path, 403, T0 + i * 100);
     }
     let v = g.check(&Req::browser(ip, "/next").view(), T0 + 5000);
     assert!(!cats(&v).contains(&Category::Scanner));
@@ -850,7 +850,7 @@ fn concurrent_use() {
                 let ip = std::net::Ipv4Addr::from(0x0a00_0000 + (t << 16) + (i % 700)).to_string();
                 let r = Req::browser(&ip, "/x");
                 g.check(&r.view(), T0 + i as u64);
-                g.observe(r.ip, "/missing", 404, T0 + i as u64);
+                g.observe(r.ip, "", "/missing", 404, T0 + i as u64);
                 if i % 1000 == 0 {
                     g.reconfigure(&BotConfig {
                         max_tracked_ips: 500,

@@ -1,11 +1,13 @@
 //! Service clients: known machine-to-machine callers (application servers, cluster nodes, batch
 //! jobs) that are not visitors and must not be judged by browser heuristics.
 //!
-//! A matched request still goes through everything that looks for attacks: trap paths, scanner
-//! behaviour, rate limits, attack-tool user agents, custom rules and the detection engine. What it
-//! skips is the automation guesswork: the user-agent / header / JA4 suspicion score and (for a
-//! network match) the proof-of-work challenge. It is reported as its own class, "internal
-//! service", instead of "suspected automation".
+//! A matched request still goes through what looks for attacks: trap paths, attack-tool user
+//! agents, custom rules and the detection engine. What it skips is the automation guesswork: the
+//! user-agent / header / JA4 suspicion score and (for a network match) the proof-of-work
+//! challenge. A network match also skips scanner behaviour (a poller that gets 404s for deleted
+//! ids is not a scanner) and the rate limits, unless the entry sets `scanner = true` or
+//! `rate_limits = true`. It is reported as its own class, "internal service", instead of
+//! "suspected automation".
 //!
 //! Matching:
 //!
@@ -31,6 +33,12 @@ pub struct ServiceClient {
     pub networks: Vec<String>,
     /// User-Agent substrings (case-insensitive). With `networks` set, both must match.
     pub user_agents: Vec<String>,
+    /// Keep scanner behaviour (many 404/403 on distinct paths) on for this entry. Default off for a
+    /// network match: services polling ids that no longer exist look exactly like that.
+    pub scanner: bool,
+    /// Keep the per-client and path rate limits on for this entry. Default off for a network
+    /// match.
+    pub rate_limits: bool,
 }
 
 pub const DEFAULT_NAME: &str = "internal service";
@@ -41,12 +49,18 @@ pub struct ServiceMatch {
     pub name: Arc<str>,
     /// The match includes the client network (not only the spoofable User-Agent).
     pub by_network: bool,
+    /// Scanner behaviour is skipped for this request.
+    pub skip_scanner: bool,
+    /// Rate limits are skipped for this request.
+    pub skip_rate_limits: bool,
 }
 
 pub(super) struct CompiledService {
     name: Arc<str>,
     nets: Vec<ipnet::IpNet>,
     ua: Option<aho_corasick::AhoCorasick>,
+    scanner: bool,
+    rate_limits: bool,
 }
 
 pub(super) fn compile(list: &[ServiceClient]) -> Vec<CompiledService> {
@@ -93,6 +107,8 @@ pub(super) fn compile(list: &[ServiceClient]) -> Vec<CompiledService> {
                 name: Arc::from(if name.is_empty() { DEFAULT_NAME } else { name }),
                 nets,
                 ua,
+                scanner: s.scanner,
+                rate_limits: s.rate_limits,
             })
         })
         .collect()
@@ -103,9 +119,13 @@ pub(super) fn find(list: &[CompiledService], ip: IpAddr, ua: &str) -> Option<Ser
     list.iter().find_map(|s| {
         let net_ok = s.nets.is_empty() || s.nets.iter().any(|n| n.contains(&ip));
         let ua_ok = s.ua.as_ref().is_none_or(|a| a.is_match(ua));
+        let by_network = !s.nets.is_empty();
         (net_ok && ua_ok).then(|| ServiceMatch {
             name: s.name.clone(),
-            by_network: !s.nets.is_empty(),
+            by_network,
+            // A User-Agent alone is the client's claim: it never lifts a limit.
+            skip_scanner: by_network && !s.scanner,
+            skip_rate_limits: by_network && !s.rate_limits,
         })
     })
 }

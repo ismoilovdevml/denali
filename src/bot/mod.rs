@@ -365,6 +365,10 @@ pub struct BotConfig {
     /// CIDRs exempt from `path_limits` (the per-client `rate_rps` limit still applies): service
     /// networks whose backends call login or token endpoints many times a second from one address.
     pub path_limit_exempt_networks: Vec<String>,
+    /// Count GET/HEAD requests for static files (scripts, styles, images, fonts, maps) against the
+    /// per-client rate limit. Off by default: a single-page app loads dozens of hashed chunks at
+    /// once, which is a page view, not abuse.
+    pub rate_limit_assets: bool,
     /// Ban after this many consecutive rate-limited requests (0 = never).
     pub rate_ban_after: u32,
     pub rate_ban_secs: u64,
@@ -497,6 +501,7 @@ impl Default for BotConfig {
             rate_burst: 200.0,
             path_limits: default_path_limits(),
             path_limit_exempt_networks: Vec::new(),
+            rate_limit_assets: false,
             rate_ban_after: 300,
             rate_ban_secs: 300,
             ai_default_action: Action::Log,
@@ -975,12 +980,21 @@ impl BotGuard {
         let key = client_key(req.client_ip, cfg.ipv6_prefix);
         let path_exempt = c.path_exempt.iter().any(|n| n.contains(&req.client_ip));
         let dist = self.dist.load_full();
+        // Static files a page loads by the dozen (hashed SPA chunks, images, fonts) are not counted
+        // against the client's rate limit, and service clients matched by network skip it.
+        let static_get = !cfg.rate_limit_assets
+            && matches!(*req.method, http::Method::GET | http::Method::HEAD)
+            && is_asset(&norm);
+        let skip_limits = static_get || v.service.as_ref().is_some_and(|m| m.skip_rate_limits);
+        let skip_scanner = v.service.as_ref().is_some_and(|m| m.skip_scanner);
         let gate = self.ips.access(key, now_ms, &c.table, |s, overflow| {
             if !overflow && s.scanner_flag {
                 s.scanner_flag = false;
-                return Gate::Scanner;
+                if !skip_scanner {
+                    return Gate::Scanner;
+                }
             }
-            if !cfg.rate_limit_enabled && !overflow {
+            if (!cfg.rate_limit_enabled || skip_limits) && !overflow {
                 return Gate::Pass;
             }
             // Clients the full table could not admit share one strict bucket (fail closed).
@@ -1482,10 +1496,16 @@ impl BotGuard {
 
     /// Called after the response status is known (feeds scanner behaviour). Only the statuses in
     /// `scanner_statuses` (default 403, 404) on non-asset paths count.
-    pub fn observe(&self, ip: IpAddr, path: &str, status: u16, now_ms: u64) {
+    pub fn observe(&self, ip: IpAddr, ua: &str, path: &str, status: u16, now_ms: u64) {
         let c = self.cfg.load();
         let cfg = &c.cfg;
         if !cfg.enabled || !cfg.scanner_enabled || !cfg.scanner_statuses.contains(&status) {
+            return;
+        }
+        // Service clients matched by network are not judged as scanners (unless `scanner = true`).
+        if !c.services.is_empty()
+            && service::find(&c.services, ip, ua).is_some_and(|m| m.skip_scanner)
+        {
             return;
         }
         let norm = normalize_path(path);

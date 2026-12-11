@@ -127,7 +127,7 @@ fn scanner_ignores_401_and_static_assets() {
     let ip: IpAddr = "100.64.3.4".parse().unwrap();
     // Expired tokens on an SPA: many 401s on distinct API paths.
     for i in 0..60u64 {
-        g.observe(ip, &format!("/api/item/{i}"), 401, T0 + i * 100);
+        g.observe(ip, "", &format!("/api/item/{i}"), 401, T0 + i * 100);
     }
     let v = g.check(&Req::browser("100.64.3.4", "/").view(), T0 + 7000);
     assert!(!cats(&v).contains(&Category::Scanner), "401s counted");
@@ -136,6 +136,7 @@ fn scanner_ignores_401_and_static_assets() {
     for i in 0..60u64 {
         g.observe(
             ip2,
+            "",
             &format!("/static/js/chunk.{i:08x}.js"),
             404,
             T0 + i * 100,

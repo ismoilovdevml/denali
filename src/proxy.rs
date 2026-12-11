@@ -860,7 +860,9 @@ impl Proxy {
                 .map(|v| truncate(v, 100));
         }
         if !v.bypass {
-            state.bot.observe(client_ip, &path, ev.status, now);
+            state
+                .bot
+                .observe(client_ip, &ev.user_agent, &path, ev.status, now);
         }
         // Allowed although the bot guard had a (low) suspicion: counted separately; the event is
         // still recorded so the totals stay right.
