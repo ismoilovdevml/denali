@@ -185,7 +185,7 @@ blocks anyone.
 | `exclusion` | `[]` | Per-path false-positive tuning, see `[[detect.exclusion]]`. |
 | `upload_block_extensions` | `["php", "php3", "php4", "php5", "php6", "php7", "php8", "phtml", "phar", "pht", "phps", "pgif", "shtml", "htaccess", "jsp", "jspx", "jspf", "jsw", "jsv", "asp", "aspx", "ashx", "asmx", "asa", "cer", "cdx", "cgi", "pl", "war"]` | Multipart file names with any of these extensions are blocked (`upload-001`); double extensions (`x.php.jpg`) and NUL / `;` / `::$DATA` / trailing-dot tricks are unwrapped. The default lists types a web server runs from an upload directory. `py`, `sh` and `jar` are not in it (ordinary attachments on developer, LMS and support portals); to block them again, repeat the list with them added, e.g. `upload_block_extensions = ["php", ..., "war", "py", "sh", "jar"]`. Web-shell content in an upload (`rce-*`) is checked whatever the extension. |
 | `upload_dirs` | `["/uploads/", "/upload/", "/files/", "/images/", "/static/", "/media/", "/wp-content/uploads/"]` | Directories that hold user files: requesting a server-side script there is blocked (`upload-002`). |
-| `packs` | `[]` | Managed rule packs to turn on: `java`, `atlassian`, `php`, `wordpress`, `drupal`, `nodejs`, `edge`, `apache`, or `all`. |
+| `packs` | `[]` | Managed rule packs to turn on: `java`, `atlassian`, `php`, `wordpress`, `drupal`, `nodejs`, `edge`, `apache`, `bitrix`, `devops`, `web`, or `all`. |
 
 ### Managed rule packs
 
@@ -198,14 +198,17 @@ same product do not match, so a pack can stay on in front of applications that d
 
 | Pack | Covers |
 |---|---|
-| `java` | Spring4Shell, Spring Cloud Function and Gateway SpEL, Struts 2 OGNL (Content-Type and `.action` parameters) |
+| `java` | Spring4Shell, Spring Cloud Function and Gateway SpEL, Struts 2 OGNL (Content-Type and `.action` parameters), Spring Boot Actuator heap dump / env / Jolokia from outside |
 | `atlassian` | Confluence OGNL in the URL (CVE-2022-26134), setup reset (CVE-2023-22515), page variables (CVE-2021-26084), text-inline.vm (CVE-2023-22527) |
-| `php` | PHPUnit eval-stdin, ThinkPHP invokefunction, Laravel Ignition, PHP-CGI soft hyphen (CVE-2024-4577) |
+| `php` | PHPUnit eval-stdin, ThinkPHP invokefunction, Laravel Ignition, PHP-CGI soft hyphen (CVE-2024-4577), Symfony `_fragment` |
 | `wordpress` | WP File Manager connector, XML-RPC `system.multicall` |
 | `drupal` | Drupalgeddon 2 render arrays |
-| `nodejs` | Next.js middleware bypass (CVE-2025-29927) |
+| `nodejs` | Next.js middleware bypass (CVE-2025-29927), Vite `/@fs/` file read (CVE-2025-30208, CVE-2025-31125) |
 | `edge` | Citrix ADC traversal, FortiOS traversal and auth bypass, F5 iControl bash, Ivanti Connect Secure, PAN-OS GlobalProtect SESSID, vCenter vROps upload, Workspace ONE SSTI, MOVEit, Exchange ProxyShell and ProxyLogon |
 | `apache` | Apache 2.4.49/50 encoded traversal, mod_proxy unix-socket SSRF |
+| `bitrix` | 1C-Bitrix vote module RCE (CVE-2022-27228), `restore.php` / `bitrixsetup.php` left on the site, internal directories (`/bitrix/modules/`, `php_interface`, `backup`, caches). `rk.php` and `redirect.php` are not touched. |
+| `devops` | Grafana plugin traversal (CVE-2021-43798), GeoServer property-name RCE (CVE-2024-36401) |
+| `web` | `X-Original-URL` / `X-Rewrite-URL` headers that rewrite the URL behind path-based rules |
 
 Signatures score as critical (5), so they block at the default threshold; `disabled_rules`,
 `[[detect.exclusion]]` and the console's per-rule switch work on them like on any rule. The console

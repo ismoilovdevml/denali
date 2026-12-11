@@ -1,5 +1,6 @@
 //! Managed rule packs: virtual patches for known, exploited CVEs in products that sit behind a
-//! WAF (Java frameworks, Atlassian, PHP apps, WordPress, Drupal, Next.js, edge appliances).
+//! WAF (Java frameworks, Atlassian, PHP apps, WordPress, Drupal, Next.js and Vite, edge appliances,
+//! 1C-Bitrix, operations tools) and request tricks such as URL-override headers.
 //!
 //! Each signature names a CVE and matches the exploit's distinctive request shape (an endpoint
 //! plus the parameter, header or encoding the exploit needs), so a pack can stay on in front of
@@ -50,6 +51,18 @@ pub const PACKS: &[PackDef] = &[
     PackDef {
         name: "apache",
         description: "Apache HTTP Server",
+    },
+    PackDef {
+        name: "bitrix",
+        description: "1C-Bitrix and Bitrix24",
+    },
+    PackDef {
+        name: "devops",
+        description: "Operations tools behind the edge (Grafana, GeoServer, Spring Boot Actuator)",
+    },
+    PackDef {
+        name: "web",
+        description: "Generic request tricks: URL-override headers that bypass path rules",
     },
 ];
 
@@ -152,6 +165,18 @@ pub const SIGS: &[Sig] = &[
             "Struts 2: OGNL expression in a parameter of an .action endpoint (S2-0xx family)",
         )
     },
+    Sig {
+        path: Some(
+            r"/actuator/(heapdump|threaddump|env|jolokia|logfile|configprops|mappings)(/|$)",
+        ),
+        ..sig(
+            "vp-java-006",
+            "java",
+            "",
+            Category::Lfi,
+            "Spring Boot Actuator: heap dump, environment or Jolokia from outside (secrets, sessions)",
+        )
+    },
     // ------------------------------------------------------------------ atlassian
     Sig {
         path: Some(r"\$\{[^}]*\}"),
@@ -228,6 +253,17 @@ pub const SIGS: &[Sig] = &[
         )
     },
     Sig {
+        path: Some(r"/_fragment$"),
+        query: Some(r"(^|&)_path="),
+        ..sig(
+            "vp-php-005",
+            "php",
+            "",
+            Category::Rce,
+            "Symfony _fragment with a signed _path (code execution once the app secret leaks)",
+        )
+    },
+    Sig {
         query: Some(r"(^|&)%ad[a-z]"),
         ..sig(
             "vp-php-004",
@@ -280,6 +316,17 @@ pub const SIGS: &[Sig] = &[
             "CVE-2025-29927",
             Category::Protocol,
             "Next.js middleware bypass with x-middleware-subrequest",
+        )
+    },
+    Sig {
+        path: Some(r"/@fs/"),
+        query: Some(r"\?|(^|&)(raw|url|inline)(&|$).*(import|raw)"),
+        ..sig(
+            "vp-node-002",
+            "nodejs",
+            "CVE-2025-30208",
+            Category::Lfi,
+            "Vite dev server: file read through /@fs/ with a doubled or stacked query (also CVE-2025-31125)",
         )
     },
     // ------------------------------------------------------------------ edge
@@ -420,6 +467,81 @@ pub const SIGS: &[Sig] = &[
             "CVE-2021-40438",
             Category::Ssrf,
             "Apache mod_proxy: unix-socket SSRF",
+        )
+    },
+    // ------------------------------------------------------------------ bitrix
+    Sig {
+        path: Some(r"/bitrix/tools/vote/uf\.php"),
+        param_name: Some(r"^attachId\[(ENTITY_ID|ENTITY_TYPE)\]"),
+        ..sig(
+            "vp-bitrix-001",
+            "bitrix",
+            "CVE-2022-27228",
+            Category::Rce,
+            "1C-Bitrix vote module: object injection through attachId (unauthenticated RCE)",
+        )
+    },
+    Sig {
+        path: Some(r"^/(bitrix/admin/)?(restore|bitrixsetup)\.php$"),
+        ..sig(
+            "vp-bitrix-002",
+            "bitrix",
+            "",
+            Category::Rce,
+            "1C-Bitrix restore or setup script reachable (lets anyone install over the site)",
+        )
+    },
+    Sig {
+        path: Some(r"/bitrix/(modules|php_interface|backup|managed_cache|stack_cache)/"),
+        ..sig(
+            "vp-bitrix-003",
+            "bitrix",
+            "",
+            Category::Lfi,
+            "1C-Bitrix internal directory requested from outside (source, settings, backups)",
+        )
+    },
+    // ------------------------------------------------------------------ devops
+    Sig {
+        path: Some(r"/public/plugins/[^/]+/(\.\.|%2e%2e|\.%2e|%2e\.)"),
+        ..sig(
+            "vp-devops-001",
+            "devops",
+            "CVE-2021-43798",
+            Category::Lfi,
+            "Grafana: path traversal through a plugin's public directory",
+        )
+    },
+    Sig {
+        path: Some(r"/geoserver/"),
+        param_value: Some(r"\b(exec|getruntime|processbuilder)\s*\("),
+        ..sig(
+            "vp-devops-002",
+            "devops",
+            "CVE-2024-36401",
+            Category::Rce,
+            "GeoServer: code in an OGC property name (valueReference, propertyName)",
+        )
+    },
+    // ------------------------------------------------------------------ web
+    Sig {
+        header: Some(("x-original-url", "")),
+        ..sig(
+            "vp-web-001",
+            "web",
+            "",
+            Category::Protocol,
+            "X-Original-URL header: rewrites the URL behind path-based access rules",
+        )
+    },
+    Sig {
+        header: Some(("x-rewrite-url", "")),
+        ..sig(
+            "vp-web-002",
+            "web",
+            "",
+            Category::Protocol,
+            "X-Rewrite-URL header: rewrites the URL behind path-based access rules",
         )
     },
 ];
@@ -898,6 +1020,58 @@ mod tests {
                 &[],
                 "",
             ),
+            ("vp-java-006", "GET", "/actuator/heapdump", &[], ""),
+            (
+                "vp-php-005",
+                "GET",
+                "/_fragment?_path=_controller%3Dsystem%26command%3Did&_hash=abc",
+                &[],
+                "",
+            ),
+            (
+                "vp-node-002",
+                "GET",
+                "/@fs/etc/passwd?import&raw??",
+                &[],
+                "",
+            ),
+            (
+                "vp-bitrix-001",
+                "POST",
+                "/bitrix/tools/vote/uf.php?attachId[ENTITY_TYPE]=CFileUploader&attachId[ENTITY_ID][events][onFileIsStarted][]=CAllAgent&attachId[MODULE_ID]=vote&action=vote",
+                &[],
+                "",
+            ),
+            ("vp-bitrix-002", "GET", "/restore.php", &[], ""),
+            (
+                "vp-bitrix-003",
+                "GET",
+                "/bitrix/php_interface/dbconn.php",
+                &[],
+                "",
+            ),
+            (
+                "vp-devops-001",
+                "GET",
+                "/public/plugins/alertlist/..%2f..%2f..%2f..%2fetc%2fpasswd",
+                &[],
+                "",
+            ),
+            (
+                "vp-devops-002",
+                "GET",
+                "/geoserver/wfs?service=WFS&request=GetPropertyValue&typeNames=sf:archsites&valueReference=exec(java.lang.Runtime.getRuntime(),'id')",
+                &[],
+                "",
+            ),
+            (
+                "vp-web-001",
+                "GET",
+                "/",
+                &[("x-original-url", "/admin")],
+                "",
+            ),
+            ("vp-web-002", "GET", "/", &[("x-rewrite-url", "/admin")], ""),
         ];
         let mut seen = std::collections::HashSet::new();
         for (id, m, uri, h, body) in cases {
@@ -967,6 +1141,40 @@ mod tests {
             ("GET", "/cgi-bin/status.cgi?x=1", &[], ""),
             ("GET", "/index.php?s=products&page=2", &[], ""),
             ("GET", "/search?q=price+%24%7Bamount%7D", &[], ""),
+            ("GET", "/actuator/health", &[], ""),
+            ("GET", "/@fs/home/dev/app/src/main.ts?v=3f2a1b", &[], ""),
+            (
+                "GET",
+                "/bitrix/rk.php?goto=https%3A%2F%2Fpartner.example.uz%2F",
+                &[],
+                "",
+            ),
+            (
+                "GET",
+                "/bitrix/redirect.php?event1=news&goto=%2Fnews%2F",
+                &[],
+                "",
+            ),
+            (
+                "POST",
+                "/bitrix/tools/vote/uf.php?action=vote",
+                &[FORM],
+                "vote_id=3&answer=7",
+            ),
+            ("GET", "/bitrix/templates/main/styles.css", &[], ""),
+            (
+                "GET",
+                "/public/plugins/grafana-piechart-panel/img/logo.svg",
+                &[],
+                "",
+            ),
+            (
+                "GET",
+                "/geoserver/wms?service=WMS&request=GetMap&layers=topp:states",
+                &[],
+                "",
+            ),
+            ("GET", "/restore-password", &[], ""),
         ];
         for (m, uri, h, body) in benign {
             let got = hits(&e, m, uri, h, body);
