@@ -112,6 +112,8 @@ async fn scoped_session_sees_and_changes_only_its_hosts() {
     // Global endpoints are refused.
     for (m, p, b) in [
         ("GET", "/api/bans", ""),
+        ("GET", "/api/overrides", ""),
+        ("GET", "/api/cluster", ""),
         ("GET", "/api/geo", ""),
         ("GET", "/api/bot", ""),
         ("GET", "/api/overrides/history", ""),
@@ -162,6 +164,45 @@ async fn scoped_session_sees_and_changes_only_its_hosts() {
     );
     let r = call(&c, "DELETE", &format!("{base}/api/rules/shop-r"), &hj, None).await;
     assert_eq!(r.status, 403);
+    // Other teams' rules, exceptions and modes are not shown (nor their hosts and paths).
+    let r = call(
+        &c,
+        "POST",
+        &format!("{base}/api/exclusions"),
+        &ah,
+        Some(r#"{"id":"shop-x","exclusion":{"rules":["sqli-*"],"paths":["/shop-secret/*"],"hosts":["shop.example.com"]}}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = call(
+        &c,
+        "PUT",
+        &format!("{base}/api/mode"),
+        &ah,
+        Some(r#"{"host":"shop.example.com","mode":"monitor"}"#),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let rules = get("/api/rules").await;
+    assert_eq!(rules.status, 200);
+    assert!(
+        !rules.body.contains("shop"),
+        "rules leak another team: {}",
+        rules.body
+    );
+    assert!(rules.body.contains("\"r2\""), "own rule listed");
+    let mode = get("/api/mode").await;
+    assert!(
+        !mode.body.contains("shop"),
+        "mode leaks another team: {}",
+        mode.body
+    );
+    // A change answers with the same trimmed view.
+    let r = post("/api/rules/r2/toggle", r#"{"enabled":true}"#).await;
+    assert!(!r.body.contains("shop"), "{}", r.body);
+    // The admin still sees everything.
+    let all = call(&c, "GET", &format!("{base}/api/rules"), &ah[..1], None).await;
+    assert!(all.body.contains("shop-r") && all.body.contains("shop-x"));
     let r = call(&c, "DELETE", &format!("{base}/api/rules/r2"), &hj, None).await;
     assert_eq!(r.status, 200, "{}", r.body);
 

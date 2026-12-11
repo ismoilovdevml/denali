@@ -451,7 +451,7 @@ impl Admin {
             }
             req.extensions_mut().insert(scope::HostScope(sc.clone()));
         }
-        match (&method, path) {
+        let resp = match (&method, path) {
             (&Method::GET, "/metrics") => self.metrics(),
             (&Method::GET, "/api/stats") => self.stats(&query, host_scope.as_deref()),
             (&Method::GET, "/api/hosts") => match st.audit.hosts_json(usize::MAX) {
@@ -684,6 +684,17 @@ impl Admin {
             })),
             (_, p) if p.starts_with("/api/") => err(StatusCode::NOT_FOUND, "no such endpoint"),
             _ => err(StatusCode::NOT_FOUND, "not found"),
+        };
+        // A host-scoped caller sees only the rules, exceptions and modes of its hosts.
+        match &host_scope {
+            Some(sc)
+                if path.starts_with("/api/rules")
+                    || path.starts_with("/api/mode")
+                    || path.starts_with("/api/exclusions") =>
+            {
+                scope::trim_response(resp, sc).await
+            }
+            _ => resp,
         }
     }
 

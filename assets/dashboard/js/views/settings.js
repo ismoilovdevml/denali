@@ -1,5 +1,5 @@
 // Settings: protection mode, console overrides, configuration, session and audit, appearance.
-import { h, mount, icon, api, store, toast, confirmBox, copyText, fmtInt, fmtTime, fmtAgo, fmtDur, THEMES, currentTheme, setTheme, radioGroup, can, cannotText, currentDensity, setDensity } from '../lib.js';
+import { h, mount, icon, api, store, toast, confirmBox, copyText, fmtInt, fmtTime, fmtAgo, fmtDur, THEMES, currentTheme, setTheme, radioGroup, can, cannotText, currentDensity, setDensity, scopedHosts } from '../lib.js';
 
 let tab = 'protection';
 
@@ -46,6 +46,11 @@ export function render(root, ctx) {
   }
 
   async function protection() {
+    const sc = scopedHosts();
+    if (sc) {
+      mount(panel, h('p', { class: 'empty-box glass', text: `Your access is limited to ${sc.join(', ')}. Protection settings for every host are managed by an administrator; switch your hosts' mode and rules on the Rules page.` }));
+      return;
+    }
     mount(panel, h('p', { class: 'empty', style: { color: '#fff' }, text: 'Loading…' }));
     let mode, ov;
     try { [mode, ov] = await Promise.all([api('/api/mode'), api('/api/overrides')]); } catch (e) { mount(panel, h('p', { class: 'form-err', text: e.message })); return; }

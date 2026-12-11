@@ -66,12 +66,7 @@ pub fn gate(method: &Method, path: &str) -> Gate {
             Gate::Filter
         }
         "/api/stats" | "/api/report" | "/api/discovery" if get => Gate::OneHost,
-        "/api/hosts" | "/api/rules" | "/api/mode" | "/api/system" | "/api/cluster"
-        | "/api/overrides"
-            if get =>
-        {
-            Gate::Pass
-        }
+        "/api/hosts" | "/api/rules" | "/api/mode" | "/api/system" if get => Gate::Pass,
         p if get && p.starts_with("/api/events/") => Gate::Pass,
         // Changes limited to the caller's hosts (checked by the handlers).
         "/api/rules" | "/api/exclusions" if method == Method::POST => Gate::Pass,
@@ -248,6 +243,84 @@ pub fn check_target(
         return hosts.map_or(Ok(()), |h| check_hosts(scope, "exception", &h));
     }
     Ok(())
+}
+
+/// Whether every host of a rule, exception or route (`hosts` list) is inside the scope. Entries
+/// without hosts apply everywhere and belong to whoever manages every host.
+fn owned(scope: &[String], hosts: &serde_json::Value) -> bool {
+    hosts.as_array().is_some_and(|a| {
+        !a.is_empty()
+            && a.iter()
+                .all(|h| h.as_str().is_some_and(|h| covers(scope, h)))
+    })
+}
+
+/// Answers of the rules and mode endpoints for a scoped caller: only what is limited to its
+/// hosts (console and file rules, exceptions, host modes, hosts seen). Global entries and other
+/// teams' hosts, paths and patterns are left out.
+pub fn trim_config(v: &mut serde_json::Value, scope: &[String]) {
+    use serde_json::Value;
+    // GET /api/rules (and the answer of every rule or exception change).
+    if let Some(rows) = v.get_mut("custom").and_then(Value::as_array_mut) {
+        rows.retain(|r| owned(scope, &r["rule"]["hosts"]));
+    }
+    if let Some(rows) = v.get_mut("exclusions").and_then(Value::as_array_mut) {
+        rows.retain(|r| owned(scope, &r["exclusion"]["hosts"]));
+    }
+    if let Some(rows) = v
+        .get_mut("detect_config")
+        .and_then(|d| d.get_mut("exclusion"))
+        .and_then(Value::as_array_mut)
+    {
+        rows.retain(|x| owned(scope, &x["hosts"]));
+    }
+    if let Some(m) = v
+        .get_mut("waf")
+        .and_then(|w| w.get_mut("host_mode"))
+        .and_then(Value::as_object_mut)
+    {
+        m.retain(|h, _| covers(scope, h));
+    }
+    // GET /api/mode (and the answer of a mode change).
+    if let Some(rows) = v.get_mut("explicit").and_then(Value::as_array_mut) {
+        rows.retain(|r| match r["kind"].as_str() {
+            Some("host") => r["pattern"].as_str().is_some_and(|p| covers(scope, p)),
+            _ => owned(scope, &r["hosts"]),
+        });
+    }
+    if v.get("explicit").is_some()
+        && let Some(rows) = v.get_mut("hosts").and_then(Value::as_array_mut)
+    {
+        rows.retain(|r| r["host"].as_str().is_some_and(|h| host_in_scope(scope, h)));
+        if let Some(o) = v.as_object_mut() {
+            o.remove("events_scanned");
+        }
+    }
+}
+
+/// [`trim_config`] on a JSON response.
+pub async fn trim_response(resp: super::Resp, scope: &[String]) -> super::Resp {
+    use http_body_util::BodyExt as _;
+    let is_json = resp
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|c| c.starts_with("application/json"));
+    if !is_json || !resp.status().is_success() {
+        return resp;
+    }
+    let (mut parts, body) = resp.into_parts();
+    let bytes = match body.collect().await {
+        Ok(b) => b.to_bytes(),
+        Err(never) => match never {},
+    };
+    let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return super::err(http::StatusCode::INTERNAL_SERVER_ERROR, "response");
+    };
+    trim_config(&mut v, scope);
+    let out = serde_json::to_vec(&v).unwrap_or_default();
+    parts.headers.remove(http::header::CONTENT_LENGTH);
+    hyper::Response::from_parts(parts, super::full(bytes::Bytes::from(out)))
 }
 
 #[cfg(test)]

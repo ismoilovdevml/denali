@@ -106,7 +106,12 @@ hosts = ["shop.example.com"]
   host inside the scope, and their own API tokens.
 - **What stays global and is refused (403):** bans, bot and AI-crawler policy, the global mode and under-attack
   mode, detection-rule switches, alerts, threat feeds, discarding or rolling back console changes, the change
-  history, the admin audit trail, reload and the configuration, identity settings, the threat map and bot pages.
+  history, the console overrides (`/api/overrides`), cluster status, the admin audit trail, reload and the
+  configuration, identity settings, the threat map and bot pages.
+- **Rules and modes are trimmed to the scope.** `/api/rules`, `/api/mode` and the answers of rule, exception
+  and mode changes list only the rules, exceptions, host modes and hosts limited to the caller's hosts: other
+  teams' host names, paths and patterns are not shown. Rules and exceptions without `hosts` apply to every
+  host and are managed by unscoped users.
 - **Which entry decides.** Only the entries that grant the user's (highest) role count. If any of them has no
   `hosts`, access is to every host; otherwise it is the union of their `hosts`. A user in `payments-team`
   (operator, pay) and an unscoped `waf-viewers` (viewer) is an operator for pay only; a user who is also in
