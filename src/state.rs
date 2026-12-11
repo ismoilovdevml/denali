@@ -21,6 +21,8 @@ pub struct AppState {
     pub bot: bot::BotGuard,
     pub audit: audit::Auditor,
     pub bans: Bans,
+    /// Automatic bans narrowed to one client on an address (`bot.ban_scope`).
+    pub soft_bans: crate::bot::softban::SoftBans,
     pub geo: ArcSwap<geo::Geo>,
     mode: AtomicU8,
     pub started: Instant,
@@ -174,6 +176,7 @@ impl AppState {
             bot,
             audit,
             bans,
+            soft_bans: Default::default(),
             geo: ArcSwap::from_pointee(geo),
             mode: AtomicU8::new(mode as u8),
             started: Instant::now(),
@@ -308,13 +311,33 @@ impl AppState {
         crate::cluster::effective_bot_for(self.cluster(), cfg)
     }
 
-    /// Lift a ban here and on the other cluster nodes.
+    /// Lift a ban here and on the other cluster nodes (client bans on the address too).
     pub fn unban(&self, ip: &IpAddr) -> bool {
-        let had = self.bans.unban(ip);
+        let soft = self.soft_bans.remove_ip(self.bans.key(*ip)) > 0;
+        let had = self.bans.unban(ip) || soft;
         if let Some(c) = self.cluster() {
             c.record_unban(*ip);
         }
         had
+    }
+
+    /// An automatic ban under `bot.ban_scope`: the whole address (replicated to the cluster), or
+    /// only this client on it (user agent or JA4; this node only).
+    pub fn auto_ban_client(
+        &self,
+        ip: IpAddr,
+        ua: &str,
+        ja4: Option<&str>,
+        secs: u64,
+        reason: String,
+    ) {
+        let scope = self.cfg.load().bot.ban_scope;
+        match crate::bot::softban::fingerprint(scope, ua, ja4) {
+            Some(fp) => self
+                .soft_bans
+                .ban(self.bans.key(ip), fp, secs, reason, now_ms()),
+            None => self.auto_ban(ip, secs, reason),
+        }
     }
 
     /// Apply an automatic ban here and replicate it to the other cluster nodes.
@@ -644,7 +667,7 @@ impl Bans {
             .store(cfg.ipv6_prefix.min(128), Ordering::Relaxed);
     }
 
-    fn key(&self, ip: IpAddr) -> IpAddr {
+    pub(crate) fn key(&self, ip: IpAddr) -> IpAddr {
         crate::bot::state::client_key(ip, self.inner.v6_prefix.load(Ordering::Relaxed))
     }
 

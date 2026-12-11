@@ -346,6 +346,35 @@ async fn trap_path_blocks_and_bans() {
 }
 
 #[tokio::test]
+async fn narrow_ban_scope_spares_other_clients_on_the_address() {
+    // Behind a carrier NAT: the script that hit the trap is banned, the browser on the same
+    // address is not.
+    let (addr, state) = spawn_denali("[bot]\nban_scope = \"ip_ua\"\n").await;
+    let script = |path: &str| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: app.test\r\nUser-Agent: zgrab/0.x\r\nConnection: close\r\n\r\n"
+        )
+    };
+    let (st, _) = send(addr, &script("/.env")).await;
+    assert_eq!(st, 403);
+    assert!(
+        state
+            .bans
+            .check(&"127.0.0.1".parse().unwrap(), denali::core::now_ms())
+            .is_none(),
+        "no address-wide ban"
+    );
+    let (st, body) = send(addr, &script("/")).await;
+    assert_eq!(st, 403, "the script stays out: {body}");
+    let (st, _) = send(addr, &get("/")).await;
+    assert_eq!(st, 200, "a browser on the same address gets in");
+    assert_eq!(state.soft_bans.list(denali::core::now_ms()).len(), 1);
+    // Unbanning the address lifts the client ban too.
+    assert!(state.unban(&"127.0.0.1".parse().unwrap()));
+    assert!(state.soft_bans.list(denali::core::now_ms()).is_empty());
+}
+
+#[tokio::test]
 async fn rate_limit_returns_429_with_retry_after() {
     let (addr, _) = spawn_denali("[bot]\nrate_rps = 1.0\nrate_burst = 3.0\n").await;
     let mut codes = Vec::new();

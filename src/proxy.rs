@@ -379,17 +379,40 @@ impl Proxy {
                 body_truncated: false,
                 tls: tls.as_deref(),
             };
-            if let Some(ban) = state.bans.check(&client_ip, now) {
+            let banned = state
+                .bans
+                .check(&client_ip, now)
+                .map(|b| ("ip-banned", format!("IP is banned: {}", b.reason)))
+                .or_else(|| {
+                    state
+                        .soft_bans
+                        .check(
+                            state.bans.key(client_ip),
+                            view.user_agent(),
+                            view.ja4(),
+                            now,
+                        )
+                        .map(|b| {
+                            (
+                                "client-banned",
+                                format!(
+                                    "this client ({}) is banned on this address: {}",
+                                    b.client, b.reason
+                                ),
+                            )
+                        })
+                });
+            if let Some((rule_id, message)) = banned {
                 v.service = state.bot.service_client(&view);
                 v.forced = Some(Action::Block);
                 v.skip_detect = true;
                 v.findings.push(Finding {
-                    rule_id: "ip-banned".into(),
+                    rule_id: rule_id.into(),
                     category: Category::IpReputation,
                     score: 0,
                     location: Location::Connection,
                     evidence: client_ip.to_string(),
-                    message: format!("IP is banned: {}", ban.reason),
+                    message,
                 });
             } else {
                 if let Some(resp) = state.bot.handle_internal(&view, now) {
@@ -659,8 +682,19 @@ impl Proxy {
                 })
                 .map(|f| f.message.clone())
                 .unwrap_or_else(|| "automatic ban".into());
-            // Replicated to the other nodes when [cluster] is on.
-            state.auto_ban(client_ip, secs, reason);
+            // The address (replicated to the other nodes when [cluster] is on), or only this
+            // client on it with bot.ban_scope = ip_ua / ip_ja4.
+            state.auto_ban_client(
+                client_ip,
+                parts
+                    .headers
+                    .get(http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or(""),
+                tls.as_ref().and_then(|t| t.ja4.as_deref()),
+                secs,
+                reason,
+            );
         }
         let waf_us = t0.elapsed().as_micros() as u64;
 

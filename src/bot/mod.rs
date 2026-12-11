@@ -15,6 +15,7 @@ pub mod heuristics;
 pub mod ja4;
 pub mod ja4db;
 pub mod service;
+pub mod softban;
 pub mod state;
 pub mod webbotauth;
 
@@ -374,6 +375,10 @@ pub struct BotConfig {
     /// flood of `GET /x-1.js, /x-2.js, ...` from one address is still limited. 0 = no limit for
     /// static files.
     pub asset_rate_multiplier: f64,
+    /// What an automatic ban covers: `"ip"` (the address), `"ip_ua"` (the address and the user
+    /// agent) or `"ip_ja4"` (the address and the TLS fingerprint, else the user agent). The narrow
+    /// scopes keep the other users behind a carrier NAT or office proxy in. See [`softban`].
+    pub ban_scope: softban::BanScope,
     /// Ban after this many consecutive rate-limited requests (0 = never).
     pub rate_ban_after: u32,
     pub rate_ban_secs: u64,
@@ -508,6 +513,7 @@ impl Default for BotConfig {
             path_limit_exempt_networks: Vec::new(),
             rate_limit_assets: false,
             asset_rate_multiplier: 5.0,
+            ban_scope: softban::BanScope::Ip,
             rate_ban_after: 300,
             rate_ban_secs: 300,
             ai_default_action: Action::Log,

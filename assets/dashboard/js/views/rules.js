@@ -631,7 +631,18 @@ action = "block"` }));
         cells.push([exp, b.until_ms ? b.until_ms + skew : 0]);
         return h('tr', null, h('td', { class: 'nowrap' }, ctx.pivot('ip', b.ip)), h('td', { class: 'path' }, h('span', { title: b.reason, text: b.reason })), h('td', { class: 'small nowrap', text: fmtTime(b.created_ms, true) }), exp,
           h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_bans' }, text: 'Lift ban', 'aria-label': `Lift the ban on ${b.ip}`, onclick: () => lift(b.ip) })));
-      })))) : h('p', { class: 'empty', text: 'No active bans.' }));
+      })))) : h('p', { class: 'empty', text: 'No active bans.' }),
+    (r.client_bans || []).length ? h('div', { class: 'col gap4' },
+      h('h3', { class: 'small', text: `Client bans on shared addresses (${r.client_bans.length}) · bot.ban_scope` }),
+      h('p', { class: 'small muted', text: 'Only this client on the address is kept out (its user agent or JA4); everyone else behind the same NAT gets in. Kept in memory on this node.' }),
+      h('div', { class: 'table-wrap' }, h('table', null,
+        h('thead', null, h('tr', null, h('th', { text: 'Address' }), h('th', { text: 'Client' }), h('th', { text: 'Reason' }), h('th', { text: 'Expires in' }), h('th', null, h('span', { class: 'sr-only', text: 'Actions' })))),
+        h('tbody', null, r.client_bans.map((b) => {
+          const exp = h('td', { class: 'num nowrap' });
+          cells.push([exp, b.until_ms ? b.until_ms + skew : 0]);
+          return h('tr', null, h('td', { class: 'nowrap' }, ctx.pivot('ip', b.ip)), h('td', { class: 'mono small path', text: b.client }), h('td', { class: 'path' }, h('span', { title: b.reason, text: b.reason })), exp,
+            h('td', { class: 'right' }, h('button', { class: 'btn sm', type: 'button', dataset: { need: 'manage_bans' }, text: 'Lift', 'aria-label': `Lift the bans on ${b.ip}`, onclick: () => lift(b.ip) })));
+        }))))) : null);
     const tick = () => { for (const [el, until] of cells) el.textContent = until ? (until > Date.now() ? fmtDur((until - Date.now()) / 1000) : 'expired') : 'permanent'; };
     tick();
     clearInterval(banTimer);

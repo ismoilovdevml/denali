@@ -1102,7 +1102,21 @@ denali_rate_store_syncs_total {}
                 })
             })
             .collect();
-        json_ok(&json!({ "bans": bans, "now_ms": now }))
+        // Automatic bans narrowed to one client on an address (bot.ban_scope = ip_ua / ip_ja4).
+        let clients: Vec<Value> = self
+            .state
+            .soft_bans
+            .list(now)
+            .into_iter()
+            .map(|(ip, b)| {
+                json!({
+                    "ip": ip, "client": b.client, "created_ms": b.created_ms, "until_ms": b.until_ms,
+                    "reason": b.reason, "permanent": b.until_ms == 0,
+                    "remaining_secs": if b.until_ms == 0 { Value::Null } else { json!(b.until_ms.saturating_sub(now) / 1000) },
+                })
+            })
+            .collect();
+        json_ok(&json!({ "bans": bans, "client_bans": clients, "now_ms": now }))
     }
 
     async fn add_ban(&self, req: Request<Incoming>, actor: &str) -> Resp {
