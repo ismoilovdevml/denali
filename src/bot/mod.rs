@@ -455,6 +455,10 @@ pub struct BotConfig {
     pub pass_ipv6_prefix: u8,
     /// Also bind the pass cookie to the client's JA4 TLS fingerprint (when Denali terminates TLS).
     pub pass_bind_ja4: bool,
+    /// Refuse a solved challenge when the page reports a browser driven by automation
+    /// (`navigator.webdriver`, a headless browser): Playwright, Selenium, Puppeteer and the AI
+    /// agents built on them. Off for sites whose own test suites run through Denali.
+    pub challenge_refuse_automation: bool,
     /// "Under attack" mode: challenge every challengeable request without a pass.
     pub challenge_all: bool,
     /// When `challenge_all` was switched on from the console for a limited time: it ends at this
@@ -547,6 +551,7 @@ impl Default for BotConfig {
             pass_ipv4_prefix: 24,
             pass_ipv6_prefix: 64,
             pass_bind_ja4: false,
+            challenge_refuse_automation: true,
             challenge_all: false,
             challenge_all_until_ms: 0,
             non_browser_under_attack: NoJsPolicy::Block,
@@ -814,6 +819,10 @@ struct Stats {
     challenges_passed: AtomicU64,
     challenges_failed: AtomicU64,
     challenges_replayed: AtomicU64,
+    /// Solved by a browser that reported automation (refused when `challenge_refuse_automation`).
+    challenges_automation: AtomicU64,
+    /// Solved by a browser with softer anomalies (no languages, a Chrome without `window.chrome`).
+    challenges_odd_browser: AtomicU64,
     verify_rate_limited: AtomicU64,
     pass_cookie_seen: AtomicU64,
     rate_limited: AtomicU64,
@@ -1701,9 +1710,24 @@ impl BotGuard {
         let ipk = c.ip_binding(req.client_ip);
         let bind = c.client_binding(req);
         let now_s = now_ms / 1000;
+        // Browser signals from the page (`challenge::ENV_*`); absent from pages cached before 0.5.
+        let env: u32 = query_param(req.query, "e")
+            .and_then(|e| e.parse().ok())
+            .unwrap_or(0);
         let verdict = c
             .signer
             .verify_solution(&token, &nonce, &ipk, &bind, now_s, cfg.challenge_ttl_secs)
+            .and_then(|_| {
+                if env & challenge::ENV_AUTOMATION != 0 {
+                    inc(&self.stats.challenges_automation);
+                    if cfg.challenge_refuse_automation {
+                        return Err("automated browser (WebDriver or headless)");
+                    }
+                } else if env & challenge::ENV_ODD != 0 {
+                    inc(&self.stats.challenges_odd_browser);
+                }
+                Ok(())
+            })
             .and_then(|_| {
                 // Single use: a solved token mints exactly one pass.
                 let id = challenge::token_id(&token).ok_or("malformed")?;
@@ -1850,6 +1874,8 @@ impl BotGuard {
                 "passed": g(&s.challenges_passed),
                 "failed": g(&s.challenges_failed),
                 "replayed": g(&s.challenges_replayed),
+                "automation": g(&s.challenges_automation),
+                "odd_browser": g(&s.challenges_odd_browser),
                 "verify_rate_limited": g(&s.verify_rate_limited),
                 "pass_cookie_requests": g(&s.pass_cookie_seen),
                 "no_js_blocked": g(&s.no_js_blocked),

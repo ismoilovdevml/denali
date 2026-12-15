@@ -715,6 +715,20 @@ fn verify_rejects_open_redirects_and_bad_work() {
     let evil = Req::browser(ip, "//evil.example/a");
     let html = String::from_utf8(g.challenge_response(&evil.view(), T0).body().to_vec()).unwrap();
     assert_eq!(attr(&html, "data-r"), "/");
+    // A browser driven by WebDriver or headless solves it, and gets no pass.
+    for (e, want) in [("1", 403), ("2", 403), ("8", 302), ("0", 302)] {
+        let (token, nonce) = fresh();
+        let t = format!("{VERIFY_PATH}?c={}&n={nonce}&e={e}&r=%2F", enc(&token));
+        let resp = g
+            .handle_internal(&Req::browser(ip, &t).view(), T0 + 1000)
+            .unwrap();
+        assert_eq!(resp.status(), want, "e={e}");
+    }
+    let ch = &g.stats()["challenges"];
+    assert_eq!(
+        (ch["automation"].as_u64(), ch["odd_browser"].as_u64()),
+        (Some(2), Some(1))
+    );
     // Wrong nonce.
     let (token, _) = fresh();
     let bad = (0u64..)

@@ -377,6 +377,7 @@ Detection exceptions**, and can be copied as TOML into this file.
 | `pass_ipv4_prefix` | `24` | a pass is valid within this IPv4 prefix of the solver |
 | `pass_ipv6_prefix` | `64` | same for IPv6 |
 | `pass_bind_ja4` | `false` | Also bind the pass cookie to the client's JA4 TLS fingerprint (when Denali terminates TLS). |
+| `challenge_refuse_automation` | `true` | The challenge page reports `navigator.webdriver` and headless browsers; a solution from one gets no pass. Stops Playwright, Selenium, Puppeteer and the AI agents built on them in their default setup (a hardened stealth browser can hide it: rate limits and BOLA still apply). Turn off when your own browser tests run through Denali. |
 | `challenge_all` | `false` | "Under attack" mode: challenge every challengeable request without a pass. |
 | `non_browser_under_attack` | `"block"` | Under attack, requests that cannot run the challenge (non-GET, no `text/html` in Accept). |
 | `challenge_non_html` | `"block"` | AI crawlers whose policy is `challenge`, on requests that cannot run the challenge. |
