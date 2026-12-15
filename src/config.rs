@@ -34,6 +34,8 @@ pub struct Config {
     pub ato: crate::ato::AtoConfig,
     /// Object enumeration (BOLA / IDOR) detection (`[bola]`).
     pub bola: crate::bola::BolaConfig,
+    /// Signed rule bundles (`[bundles]`).
+    pub bundles: crate::detect::bundle::BundleConfig,
     /// WebSocket message inspection (`[websocket]`).
     pub websocket: crate::wsinspect::WsConfig,
     /// Bearer token verification on API paths (`[[jwt]]`).
@@ -131,6 +133,7 @@ impl Config {
         // Upstream TLS files: readable and parseable, or the config is refused.
         crate::net::tls::upstream_client_config(&self.server)?;
         crate::apijwt::JwtGate::compile(&self.jwt)?;
+        self.bundles.validate()?;
         if self
             .server
             .api_path_prefixes

@@ -23,6 +23,7 @@ pub fn decode_body<'a>(
     );
     crate::core::DecodedBody::new(b.bytes, b.truncated, b.issue.is_some())
 }
+pub mod bundle;
 mod extract;
 mod lfi;
 mod misc;
@@ -43,6 +44,7 @@ use aho_corasick::{AhoCorasick, AhoCorasickKind, MatchKind};
 use extract::{Item, Kind, Source};
 use rules::Rule;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -154,10 +156,13 @@ pub struct RuleInfo {
     pub enabled: bool,
     /// Managed pack of a virtual-patch signature.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pack: Option<&'static str>,
+    pub pack: Option<String>,
     /// CVE a virtual patch covers.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cve: Option<&'static str>,
+    pub cve: Option<String>,
+    /// Rule bundle a signature came from.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
 }
 
 /// A raw analyzer match: byte offsets into the value's lowercase (== normalized) text.
@@ -715,6 +720,9 @@ pub struct Engine {
     cfg: DetectConfig,
     /// Signatures of the enabled managed packs.
     packs: packs::Packs,
+    /// Signatures from signed rule bundles (`crate::detect::bundle`), with their bundle name.
+    extra: Vec<Arc<packs::SigDef>>,
+    extra_from: std::collections::HashMap<String, String>,
     /// `[[route]]` hosts in order, with the route's own packs when it sets them. Empty when no
     /// route does.
     route_packs: Vec<(Vec<String>, Option<packs::Packs>)>,
@@ -736,19 +744,33 @@ pub struct Engine {
 impl Engine {
     /// The engine for a whole configuration: `detect` plus the packs routes set for their hosts.
     pub fn for_config(cfg: &crate::config::Config) -> Self {
+        Self::for_config_with(cfg, &crate::detect::bundle::Loaded::default())
+    }
+
+    /// [`Self::for_config`] with the signatures of loaded rule bundles.
+    pub fn for_config_with(
+        cfg: &crate::config::Config,
+        bundles: &crate::detect::bundle::Loaded,
+    ) -> Self {
         let mut e = Self::new(&cfg.detect);
+        let extra = bundles.signatures();
+        if !extra.is_empty() {
+            e.packs =
+                packs::Packs::with_extra(&cfg.detect.packs, &cfg.detect.disabled_rules, &extra);
+            e.extra_from = bundles.origin();
+            e.extra = extra;
+        }
         if cfg.routes.iter().any(|r| r.packs.is_some()) {
-            e.route_packs = cfg
-                .routes
-                .iter()
-                .map(|r| {
-                    let packs = r
-                        .packs
-                        .as_ref()
-                        .map(|p| packs::Packs::new(p, &cfg.detect.disabled_rules));
-                    (r.hosts.clone(), packs)
-                })
-                .collect();
+            e.route_packs =
+                cfg.routes
+                    .iter()
+                    .map(|r| {
+                        let packs = r.packs.as_ref().map(|p| {
+                            packs::Packs::with_extra(p, &cfg.detect.disabled_rules, &e.extra)
+                        });
+                        (r.hosts.clone(), packs)
+                    })
+                    .collect();
         }
         e
     }
@@ -810,6 +832,8 @@ impl Engine {
             enabled,
             packs: packs::Packs::new(&cfg.packs, &cfg.disabled_rules),
             route_packs: Vec::new(),
+            extra: Vec::new(),
+            extra_from: std::collections::HashMap::new(),
             exclusions: cfg.exclusion.iter().map(CompiledExclusion::new).collect(),
             uploads: upload::Uploads::new(&cfg.upload_block_extensions, &cfg.upload_dirs),
             llm_paths: cfg
@@ -1362,17 +1386,19 @@ impl Engine {
                     enabled: self.on(*r),
                     pack: None,
                     cve: None,
+                    bundle: None,
                 }
             })
-            .chain(packs::SIGS.iter().map(|s| RuleInfo {
-                id: s.id.to_string(),
+            .chain(packs::all_sigs(&self.extra).iter().map(|s| RuleInfo {
+                id: s.id.clone(),
                 category: s.category,
                 score: s.score,
                 paranoia: 1,
-                description: s.description.to_string(),
+                description: s.description.clone(),
                 enabled: self.packs.ids().any(|id| id == s.id),
-                pack: Some(s.pack),
-                cve: (!s.cve.is_empty()).then_some(s.cve),
+                pack: Some(s.pack.clone()),
+                cve: (!s.cve.is_empty()).then(|| s.cve.clone()),
+                bundle: self.extra_from.get(&s.id).cloned(),
             }))
             .collect()
     }

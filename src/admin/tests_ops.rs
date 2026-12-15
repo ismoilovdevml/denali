@@ -578,3 +578,61 @@ async fn alert_channels_and_rules_from_the_console() {
     .await;
     assert_eq!(d.status, 404);
 }
+
+#[tokio::test]
+async fn rule_bundles_import_and_remove() {
+    let (sk, pk) = crate::detect::bundle::keygen().unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "denali-bundles-api-{}-{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let d = dir.display().to_string();
+    let (state, base, c) = start(Some(TOKEN), move |cfg| {
+        cfg.bundles.dir = d.clone();
+        cfg.bundles.trusted_keys = vec![pk.clone()];
+        cfg.detect.packs = vec!["web".into()];
+    })
+    .await;
+    let (k, v) = bearer();
+    let h = [(k, v.as_str()), ("content-type", "application/json")];
+    let url = format!("{base}/api/bundles");
+    let env = crate::detect::bundle::sign(
+        &sk,
+        &crate::detect::bundle::tests::payload("acme", "vb-acme-001"),
+    )
+    .unwrap();
+    let r = call(&c, "POST", &url, &h, Some(&env)).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.json()["signatures"], 1);
+    assert!(dir.join("acme.bundle").exists());
+    // Live in the engine without a reload.
+    assert!(
+        state
+            .detect
+            .load()
+            .catalog()
+            .iter()
+            .any(|x| x.id == "vb-acme-001" && x.enabled)
+    );
+    // A changed byte is refused.
+    let mut bad: serde_json::Value = serde_json::from_str(&env).unwrap();
+    bad["signature"] = "AAAA".into();
+    let r = call(&c, "POST", &url, &h, Some(&bad.to_string())).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let list = call(&c, "GET", &url, &h, None).await.json();
+    assert_eq!(list["bundles"][0]["name"], "acme");
+    let r = call(&c, "DELETE", &format!("{url}/acme"), &h, None).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(!dir.join("acme.bundle").exists());
+    assert!(
+        !state
+            .detect
+            .load()
+            .catalog()
+            .iter()
+            .any(|x| x.id == "vb-acme-001")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

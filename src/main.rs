@@ -85,6 +85,33 @@ enum Cmd {
     },
     /// Manage a running Denali through its admin API (bans, rules, mode, events, tokens...).
     Ctl(denali::ctl::CtlArgs),
+    /// Signed rule bundles: make a signing key, sign a bundle, check one.
+    #[command(subcommand)]
+    Bundle(BundleCmd),
+}
+
+#[derive(Subcommand)]
+enum BundleCmd {
+    /// New Ed25519 signing key: writes the private key to FILE (mode 0600) and prints the public
+    /// key for `[bundles] trusted_keys`.
+    Keygen {
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
+    /// Sign a bundle (the JSON with name, version and signatures) and print the envelope.
+    Sign {
+        /// The bundle JSON.
+        payload: PathBuf,
+        /// Private key file from `keygen`.
+        #[arg(long, value_name = "FILE")]
+        key: PathBuf,
+    },
+    /// Check a bundle file against a config's trusted keys and the built-in rule ids.
+    Verify {
+        bundle: PathBuf,
+        #[arg(short, long, default_value = "denali.toml")]
+        config: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -127,6 +154,7 @@ async fn main() -> anyhow::Result<()> {
             let report = denali::doctor::doctor(&config, &opts).await;
             std::process::exit(report.print("doctor", &config, json, strict));
         }
+        Cmd::Bundle(b) => bundle(b),
         Cmd::Inspect {
             target,
             method,
@@ -303,6 +331,64 @@ async fn run(path: PathBuf, cfg: Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn bundle(cmd: BundleCmd) -> anyhow::Result<()> {
+    use denali::detect::bundle;
+    match cmd {
+        BundleCmd::Keygen { out } => {
+            let (sk, pk) = bundle::keygen()?;
+            #[cfg(unix)]
+            {
+                use std::io::Write;
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&out)
+                    .map_err(|e| anyhow::anyhow!("{}: {e}", out.display()))?;
+                writeln!(f, "{sk}")?;
+            }
+            #[cfg(not(unix))]
+            std::fs::write(&out, format!("{sk}\n"))?;
+            println!("private key written to {}", out.display());
+            println!("public key (add to [bundles] trusted_keys): {pk}");
+            Ok(())
+        }
+        BundleCmd::Sign { payload, key } => {
+            let p = std::fs::read(&payload)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", payload.display()))?;
+            let k = std::fs::read_to_string(&key)
+                .map_err(|e| anyhow::anyhow!("{}: {e}", key.display()))?;
+            println!("{}", bundle::sign(&k, &p)?);
+            Ok(())
+        }
+        BundleCmd::Verify {
+            bundle: file,
+            config,
+        } => {
+            let cfg = Config::load(&config)?;
+            let bytes =
+                std::fs::read(&file).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let taken = denali::detect::packs::SIGS
+                .iter()
+                .map(|s| s.id.to_string())
+                .collect();
+            match bundle::verify(&cfg.bundles, &bytes, &taken) {
+                Ok((p, key)) => {
+                    println!(
+                        "ok: {} {} ({} signatures), signed by {key}",
+                        p.name,
+                        p.version,
+                        p.signatures.len()
+                    );
+                    Ok(())
+                }
+                Err(e) => anyhow::bail!("refused: {e}"),
+            }
+        }
+    }
+}
+
 fn inspect(
     target: String,
     method: String,
@@ -314,7 +400,10 @@ fn inspect(
         Some(p) => Config::load(&p)?,
         None => Config::default(),
     };
-    let engine = denali::detect::Engine::for_config(&cfg);
+    let engine = denali::detect::Engine::for_config_with(
+        &cfg,
+        &denali::detect::bundle::load_dir(&cfg.bundles),
+    );
     let uri: http::Uri = target.parse()?;
     let m: http::Method = method.parse()?;
     let mut hm = http::HeaderMap::new();

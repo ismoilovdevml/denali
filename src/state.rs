@@ -53,6 +53,8 @@ pub struct AppState {
     pub bola: ArcSwap<crate::bola::Bola>,
     /// Bearer token verification (`[[jwt]]`).
     pub jwt: ArcSwap<crate::apijwt::JwtGate>,
+    /// Signed rule bundles loaded from `[bundles] dir`.
+    pub bundles: ArcSwap<crate::detect::bundle::Loaded>,
     /// Endpoints seen in the traffic (`[api] discovery`).
     pub apis: crate::apisec::discovery::Catalog,
     /// Every version of the console overrides, oldest first (see [`OverridesVersion`]).
@@ -109,7 +111,8 @@ impl AppState {
         };
         let mut cfg = base.clone();
         overrides.apply(&mut cfg);
-        let detect = detect::Engine::for_config(&cfg);
+        let bundles = crate::detect::bundle::load_dir(&cfg.bundles);
+        let detect = detect::Engine::for_config_with(&cfg, &bundles);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let apisec = crate::apisec::ApiSec::compile(&cfg.api)?;
         let dlp = crate::dlp::Dlp::compile(&cfg.dlp)?;
@@ -193,6 +196,7 @@ impl AppState {
             ato: ArcSwap::from_pointee(ato),
             bola: ArcSwap::from_pointee(bola),
             jwt: ArcSwap::from_pointee(jwt),
+            bundles: ArcSwap::from_pointee(bundles),
             apis: crate::apisec::discovery::Catalog::default(),
             history_lines: AtomicUsize::new(
                 hist_path
@@ -250,6 +254,17 @@ impl AppState {
     }
 
     /// Start the alert engine when `[alert]` has rules or channels, or hand it a new config.
+    /// Re-read `[bundles] dir` and rebuild the detection engine with it (after a console import
+    /// or removal). Returns what loaded.
+    pub fn reload_bundles(&self) -> Arc<crate::detect::bundle::Loaded> {
+        let cfg = self.cfg.load();
+        let loaded = Arc::new(crate::detect::bundle::load_dir(&cfg.bundles));
+        self.detect
+            .store(Arc::new(detect::Engine::for_config_with(&cfg, &loaded)));
+        self.bundles.store(loaded.clone());
+        loaded
+    }
+
     fn start_alerts(&self, cfg: &Config) -> anyhow::Result<()> {
         if let Some(e) = self.audit.alerts() {
             e.reconfigure(&cfg.alert);
@@ -401,8 +416,11 @@ impl AppState {
         self.auth.reload(&cfg.auth, token)?;
         self.geo.store(Arc::new(geo));
         self.audit.configure_scopes(&cfg);
+        // Bundle files are re-read on every reload (a new version dropped into the directory).
+        let bundles = crate::detect::bundle::load_dir(&cfg.bundles);
         self.detect
-            .store(Arc::new(detect::Engine::for_config(&cfg)));
+            .store(Arc::new(detect::Engine::for_config_with(&cfg, &bundles)));
+        self.bundles.store(Arc::new(bundles));
         self.rules.store(Arc::new(rules));
         self.apisec.store(Arc::new(apisec));
         self.dlp.store(Arc::new(dlp));
@@ -568,8 +586,10 @@ impl AppState {
             || guard.detect_disabled != next.detect_disabled
             || guard.packs != next.packs
         {
-            self.detect
-                .store(Arc::new(detect::Engine::for_config(&cfg)));
+            self.detect.store(Arc::new(detect::Engine::for_config_with(
+                &cfg,
+                &self.bundles.load(),
+            )));
         }
         self.rules.store(Arc::new(rules));
         self.bot.reconfigure(&self.effective_bot(&cfg.bot));

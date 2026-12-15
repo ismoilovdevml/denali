@@ -18,6 +18,7 @@
 # Operating
 
 - [Tuning false positives](tuning.md)
+- [Signed rule bundles](bundles.md)
 - [CGNAT, offices and shared IPs](cgnat.md)
 - [AI crawler policy](ai-crawlers.md)
 - [GeoIP](geoip.md)

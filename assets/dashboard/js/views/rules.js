@@ -69,6 +69,7 @@ export function render(root, ctx, params) {
   let lastDry = null; // { key, d } of the last rule dry run, for the two-step confirm
 
   const catalogBox = h('div', { class: 'col gap12' });
+  const bundlesBox = h('div', { class: 'col gap8' });
   const intelBox = h('div', { class: 'col gap12' });
   const listBox = h('div', { class: 'col' });
   const exclBox = h('div', { class: 'col gap12' });
@@ -525,10 +526,51 @@ export function render(root, ctx, params) {
       h('p', { class: 'small muted', text: 'Each signature matches the exploit request of one CVE (endpoint plus the parameter, header or encoding it needs), so a pack is safe to keep on in front of other applications. Set [detect] packs = ["all"] to turn them on in denali.toml, or packs = [...] on a [[route]] for its hosts only.' }));
     mount(catalogBox,
       packs,
+      bundlesBox,
       h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Detection engine' }),
         h('p', { class: 'card-sub', text: `${data.detect.length} rules · paranoia ${dc.paranoia} of 4 · ${dc.enabled ? 'enabled' : 'disabled'} · blocks at score ${data.waf.block_threshold}. Change paranoia and disabled_rules in [detect].` })), search),
       box);
     draw();
+    drawBundles(search, draw);
+  }
+
+  // Signed rule bundles: virtual patches delivered as files (src/detect/bundle.rs).
+  async function drawBundles(search, draw) {
+    if (!can('read_config')) { mount(bundlesBox); return; }
+    let b;
+    try { b = await api('/api/bundles'); } catch (e) { if (e.status !== 401) mount(bundlesBox, h('p', { class: 'form-err', text: e.message })); return; }
+    const file = h('input', { type: 'file', accept: '.bundle,application/json', hidden: true, 'aria-label': 'Bundle file' });
+    file.addEventListener('change', async () => {
+      const f = file.files[0];
+      file.value = '';
+      if (!f) return;
+      let env;
+      try { env = JSON.parse(await f.text()); } catch { toast(`${f.name} is not a bundle file`, true); return; }
+      try {
+        const r = await api('/api/bundles', { method: 'POST', json: env });
+        toast(`Bundle ${r.name} ${r.version}: ${r.signatures} signatures live`);
+        data = await api('/api/rules');
+        drawCatalog();
+      } catch (e) { toast(`Refused: ${e.message}`, true); }
+    });
+    const remove = async (x) => {
+      if (!(await confirmBox(`Remove bundle ${x.name}?`, `Deletes ${x.file} and turns its ${x.signatures.length} signatures off on this node.`, 'Remove', true))) return;
+      try { await api(`/api/bundles/${encodeURIComponent(x.name)}`, { method: 'DELETE' }); toast(`Bundle ${x.name} removed`); data = await api('/api/rules'); drawCatalog(); } catch (e) { toast(e.message, true); }
+    };
+    const off = !b.dir;
+    mount(bundlesBox,
+      h('div', { class: 'row wrap between' },
+        h('b', { class: 'small', text: 'Signed rule bundles: new virtual patches without a new binary' }),
+        h('span', { class: 'row gap8' }, file, h('button', { class: 'btn sm', type: 'button', dataset: { need: 'reload_config' }, disabled: off || null, title: off ? 'Set [bundles] dir and trusted_keys in denali.toml first' : 'Import a .bundle file (from removable media on air-gapped sites)', text: 'Import bundle…', onclick: () => file.click() }))),
+      b.bundles.length ? h('div', { class: 'table-wrap' }, h('table', null,
+        h('thead', null, h('tr', null, ['Bundle', 'Version', 'Signatures', 'Signed by', ''].map((t, i) => h('th', { class: i === 2 ? 'right' : '', text: t })))),
+        h('tbody', null, b.bundles.map((x) => h('tr', null,
+          h('td', null, h('b', { class: 'mono', text: x.name }), x.description ? h('div', { class: 'small muted', text: x.description }) : null),
+          h('td', { class: 'small nowrap', text: `${x.version}${x.published ? ' · ' + x.published : ''}` }),
+          h('td', { class: 'right' }, h('button', { class: 'linkbtn', type: 'button', title: 'Show them in the catalog', text: fmtInt(x.signatures.length), onclick: () => { search.value = x.signatures.length === 1 ? x.signatures[0].id : 'vb-'; draw(); } })),
+          h('td', { class: 'mono small', title: `sha256 ${x.sha256}`, text: x.key.slice(0, 12) + '…' }),
+          h('td', { class: 'right' }, h('button', { class: 'btn xs', type: 'button', dataset: { need: 'reload_config' }, text: 'Remove', onclick: () => remove(x) }))))))) : h('p', { class: 'small muted', text: off ? 'Off. Set [bundles] dir and trusted_keys in denali.toml; then drop signed .bundle files in the directory or import them here.' : `No bundle loaded from ${b.dir}.` }),
+      (b.errors || []).length ? h('div', { class: 'col gap4' }, b.errors.map((e) => h('p', { class: 'form-err small', text: `Refused ${e.file}: ${e.error}` }))) : null);
   }
 
   async function skipOnHost(rule) {

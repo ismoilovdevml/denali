@@ -145,7 +145,12 @@ pub fn parse_query(q: &str) -> Vec<(String, String)> {
 }
 
 pub async fn read_body(req: Request<Incoming>) -> Result<Bytes, Resp> {
-    match Limited::new(req.into_body(), MAX_BODY).collect().await {
+    read_body_max(req, MAX_BODY).await
+}
+
+/// A body up to `max` bytes (uploads such as rule bundles).
+pub async fn read_body_max(req: Request<Incoming>, max: usize) -> Result<Bytes, Resp> {
+    match Limited::new(req.into_body(), max).collect().await {
         Ok(c) => Ok(c.to_bytes()),
         Err(_) => Err(err(StatusCode::PAYLOAD_TOO_LARGE, "request body too large")),
     }

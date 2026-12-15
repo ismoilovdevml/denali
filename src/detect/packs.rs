@@ -12,6 +12,8 @@ use crate::core::{Category, Finding, Location, ReqView};
 use crate::detect::extract::{Collected, Kind, Source};
 use crate::detect::rules::{CRITICAL, ERROR};
 use regex::Regex;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// One pack: name and what it covers.
 pub struct PackDef {
@@ -704,9 +706,68 @@ pub const SIGS: &[Sig] = &[
     },
 ];
 
+/// A signature as data: a built-in one converted, or one from a signed rule bundle
+/// (`crate::detect::bundle`). Same conditions and meaning as [`Sig`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SigDef {
+    pub id: String,
+    pub pack: String,
+    #[serde(default)]
+    pub cve: String,
+    pub category: Category,
+    #[serde(default = "default_score")]
+    pub score: u32,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param_value: Option<String>,
+    /// (header name, value regex); an empty regex means the header is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub header: Option<(String, String)>,
+}
+
+fn default_score() -> u32 {
+    CRITICAL
+}
+
+impl From<&Sig> for SigDef {
+    fn from(s: &Sig) -> Self {
+        Self {
+            id: s.id.into(),
+            pack: s.pack.into(),
+            cve: s.cve.into(),
+            category: s.category,
+            score: s.score,
+            description: s.description.into(),
+            method: s.method.map(Into::into),
+            path: s.path.map(Into::into),
+            query: s.query.map(Into::into),
+            param_name: s.param_name.map(Into::into),
+            param_value: s.param_value.map(Into::into),
+            header: s.header.map(|(n, v)| (n.into(), v.into())),
+        }
+    }
+}
+
+/// Every signature: the built-in ones, then `extra` (from rule bundles).
+pub fn all_sigs(extra: &[Arc<SigDef>]) -> Vec<Arc<SigDef>> {
+    SIGS.iter()
+        .map(|s| Arc::new(SigDef::from(s)))
+        .chain(extra.iter().cloned())
+        .collect()
+}
+
 /// One signature with its regexes built.
 pub struct Compiled {
-    pub def: &'static Sig,
+    pub def: Arc<SigDef>,
     method: Option<String>,
     path: Option<Regex>,
     query: Option<Regex>,
@@ -715,8 +776,8 @@ pub struct Compiled {
     header: Option<(String, Option<Regex>)>,
 }
 
-fn ci(p: &str) -> Regex {
-    super::re(&format!("(?i){p}"))
+fn ci(p: &str) -> Result<Regex, regex::Error> {
+    Regex::new(&format!("(?i){}", p.replace(r"\b", r"(?-u:\b)")))
 }
 
 /// Whether `pack` is on: listed by name, or `all` is listed.
@@ -737,11 +798,16 @@ pub struct Packs {
 
 impl Packs {
     pub fn new(enabled: &[String], disabled: &[String]) -> Self {
-        let sigs = compile(enabled, disabled);
+        Self::with_extra(enabled, disabled, &[])
+    }
+
+    /// Built-in signatures plus `extra` ones (rule bundles), for the enabled packs.
+    pub fn with_extra(enabled: &[String], disabled: &[String], extra: &[Arc<SigDef>]) -> Self {
+        let sigs = compile(enabled, disabled, extra);
         let (pats, idx): (Vec<String>, Vec<usize>) = sigs
             .iter()
             .enumerate()
-            .filter_map(|(i, c)| c.def.path.map(|p| (format!("(?i){p}"), i)))
+            .filter_map(|(i, c)| c.def.path.as_ref().map(|p| (format!("(?i){p}"), i)))
             .unzip();
         let paths = (!pats.is_empty())
             .then(|| regex::RegexSet::new(&pats).ok().map(|s| (s, idx)))
@@ -753,8 +819,8 @@ impl Packs {
         self.sigs.is_empty()
     }
 
-    pub fn ids(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.sigs.iter().map(|c| c.def.id)
+    pub fn ids(&self) -> impl Iterator<Item = &str> + '_ {
+        self.sigs.iter().map(|c| c.def.id.as_str())
     }
 
     /// Findings of every signature that matches.
@@ -778,22 +844,43 @@ impl Packs {
     }
 }
 
+/// Build one signature's regexes; an error names the condition (bundle validation).
+pub fn compile_one(s: &Arc<SigDef>) -> Result<Compiled, String> {
+    let re = |what: &str, p: &Option<String>| {
+        p.as_deref()
+            .map(ci)
+            .transpose()
+            .map_err(|e| format!("{} {what}: {e}", s.id))
+    };
+    Ok(Compiled {
+        def: s.clone(),
+        method: s.method.as_deref().map(str::to_ascii_uppercase),
+        path: re("path", &s.path)?,
+        query: re("query", &s.query)?,
+        param_name: re("param_name", &s.param_name)?,
+        param_value: re("param_value", &s.param_value)?,
+        header: match &s.header {
+            Some((n, r)) => Some((
+                n.to_ascii_lowercase(),
+                if r.is_empty() {
+                    None
+                } else {
+                    Some(ci(r).map_err(|e| format!("{} header: {e}", s.id))?)
+                },
+            )),
+            None => None,
+        },
+    })
+}
+
 /// The signatures of the enabled packs, minus `disabled` ids.
-pub fn compile(enabled: &[String], disabled: &[String]) -> Vec<Compiled> {
-    SIGS.iter()
-        .filter(|s| pack_on(enabled, s.pack))
-        .filter(|s| !disabled.iter().any(|d| d.eq_ignore_ascii_case(s.id)))
-        .map(|s| Compiled {
-            def: s,
-            method: s.method.map(str::to_ascii_uppercase),
-            path: s.path.map(ci),
-            query: s.query.map(ci),
-            param_name: s.param_name.map(ci),
-            param_value: s.param_value.map(ci),
-            header: s
-                .header
-                .map(|(n, r)| (n.to_ascii_lowercase(), (!r.is_empty()).then(|| ci(r)))),
-        })
+pub fn compile(enabled: &[String], disabled: &[String], extra: &[Arc<SigDef>]) -> Vec<Compiled> {
+    all_sigs(extra)
+        .iter()
+        .filter(|s| pack_on(enabled, &s.pack))
+        .filter(|s| !disabled.iter().any(|d| d.eq_ignore_ascii_case(&s.id)))
+        // Built-in regexes are tested; bundle ones were checked when the bundle was loaded.
+        .filter_map(|s| compile_one(s).ok())
         .collect()
 }
 
@@ -862,7 +949,7 @@ impl Compiled {
             at = Some((it.location(), it.value.to_string()));
         }
         let (location, evidence) = at?;
-        let d = self.def;
+        let d = &self.def;
         let message = if d.cve.is_empty() {
             format!("Virtual patch: {}", d.description)
         } else {
@@ -937,7 +1024,7 @@ mod tests {
 
     #[test]
     fn every_signature_compiles_and_has_a_known_pack() {
-        let all = compile(&["all".into()], &[]);
+        let all = compile(&["all".into()], &[], &[]);
         assert_eq!(all.len(), SIGS.len());
         for s in SIGS {
             assert!(PACKS.iter().any(|p| p.name == s.pack), "{}", s.id);
@@ -947,9 +1034,9 @@ mod tests {
                 s.id
             );
         }
-        assert!(compile(&[], &[]).is_empty());
+        assert!(compile(&[], &[], &[]).is_empty());
         assert_eq!(
-            compile(&["java".into()], &["vp-java-001".into()]).len(),
+            compile(&["java".into()], &["vp-java-001".into()], &[]).len(),
             SIGS.iter().filter(|s| s.pack == "java").count() - 1
         );
     }
@@ -1526,7 +1613,7 @@ mod tests {
         let cat = e.catalog();
         let r = cat.iter().find(|r| r.id == "vp-edge-004").unwrap();
         assert!(!r.enabled);
-        assert_eq!(r.cve, Some("CVE-2022-1388"));
+        assert_eq!(r.cve.as_deref(), Some("CVE-2022-1388"));
         assert!(cat.iter().find(|r| r.id == "vp-edge-001").unwrap().enabled);
     }
 }

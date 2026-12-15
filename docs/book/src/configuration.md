@@ -318,6 +318,16 @@ Signatures score as critical (5), so they block at the default threshold; `disab
 `[[detect.exclusion]]` and the console's per-rule switch work on them like on any rule. The console
 (Rules → Detection engine) switches packs on and off without editing the file.
 
+## `[bundles]`
+
+Signed rule bundles: virtual-patch signatures delivered as files, without a new binary. See
+[Signed rule bundles](bundles.md).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `dir` | `""` | Directory of `*.bundle` files, read at start and on reload; console imports are written here. Empty = off. |
+| `trusted_keys` | `[]` | Ed25519 public keys (base64) whose bundles load. |
+
 ## `[[detect.exclusion]]`
 
 Drops findings of some rules on some paths, instead of disabling a rule everywhere.

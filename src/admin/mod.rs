@@ -589,6 +589,54 @@ impl Admin {
                 let name = percent_decode(&p["/api/alerts/rules/".len()..]);
                 alerts::delete(st, "rules", &name, &actor).await
             }
+            (&Method::GET, "/api/bundles") => {
+                json_ok(&st.bundles.load().json(&st.cfg.load().bundles))
+            }
+            (&Method::POST, "/api/bundles") => {
+                let body = match read_body_max(req, 4 * 1024 * 1024).await {
+                    Ok(b) => b,
+                    Err(r) => return r,
+                };
+                let cfg = st.cfg.load();
+                let current = st.bundles.load();
+                match crate::detect::bundle::install(&cfg.bundles, &current, &body) {
+                    Ok((name, version, n)) => {
+                        let loaded = st.reload_bundles();
+                        use sha2::Digest as _;
+                        st.audit
+                            .record_admin(
+                                &actor,
+                                "bundle_import",
+                                json!({ "name": name, "version": version, "signatures": n,
+                                        "sha256": hex::encode(sha2::Sha256::digest(&body)) }),
+                            )
+                            .await;
+                        json_ok(&json!({ "ok": true, "name": name, "version": version,
+                                          "signatures": n,
+                                          "bundles": loaded.json(&cfg.bundles) }))
+                    }
+                    Err(e) => {
+                        st.audit
+                            .record_admin(&actor, "bundle_refused", json!({ "error": e }))
+                            .await;
+                        err(StatusCode::BAD_REQUEST, &e)
+                    }
+                }
+            }
+            (&Method::DELETE, p) if p.starts_with("/api/bundles/") => {
+                let name = percent_decode(&p["/api/bundles/".len()..]);
+                match crate::detect::bundle::remove(&st.bundles.load(), &name) {
+                    Ok(true) => {
+                        st.reload_bundles();
+                        st.audit
+                            .record_admin(&actor, "bundle_remove", json!({ "name": name }))
+                            .await;
+                        json_ok(&json!({ "ok": true }))
+                    }
+                    Ok(false) => err(StatusCode::NOT_FOUND, "no bundle with that name"),
+                    Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, &e),
+                }
+            }
             (&Method::GET, "/api/bans") => self.list_bans(),
             (&Method::POST, "/api/bans") => self.add_ban(req, &actor).await,
             (&Method::GET, "/api/geo") => json_ok(&st.audit.geo(60)),
