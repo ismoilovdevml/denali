@@ -674,6 +674,32 @@ impl Proxy {
             monitored = true;
             action = Action::Log;
         }
+        // Different attack rules from one client in a short time: a tool or an AI agent rewriting
+        // its payload until one passes. Counted in monitor mode too; the ban applies in block mode.
+        if v.ban_secs.is_none()
+            && (monitored || matches!(action, Action::Block | Action::Challenge))
+        {
+            let rules: Vec<&str> = v
+                .findings
+                .iter()
+                .filter(|f| f.score > 0 && is_attack(f.category))
+                .map(|f| f.rule_id.as_str())
+                .collect();
+            if let Some(secs) = state.bot.note_attack(client_ip, &rules, now) {
+                v.ban_secs = Some(secs);
+                v.findings.push(Finding {
+                    rule_id: "bot-attack-repeat".into(),
+                    category: Category::Scanner,
+                    score: 0,
+                    location: Location::Connection,
+                    evidence: client_ip.to_string(),
+                    message: format!(
+                        "{} different attack rules from this client within {} s: an automated attack tool",
+                        cfg.bot.attack_ban_after, cfg.bot.attack_window_secs
+                    ),
+                });
+            }
+        }
         if let Some(secs) = v.ban_secs
             && !monitored
         {
@@ -1310,6 +1336,22 @@ pub(crate) fn client_ip(
         return ip;
     }
     leftmost_trusted.unwrap_or(peer)
+}
+
+/// Categories of real attack payloads (not bots, limits, policy or protocol oddities).
+fn is_attack(c: Category) -> bool {
+    matches!(
+        c,
+        Category::Sqli
+            | Category::Xss
+            | Category::Rce
+            | Category::Lfi
+            | Category::Ssrf
+            | Category::Ssti
+            | Category::Jndi
+            | Category::Xxe
+            | Category::Nosqli
+    )
 }
 
 fn forwarded_node(ip: IpAddr) -> String {

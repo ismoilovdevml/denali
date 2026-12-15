@@ -379,6 +379,12 @@ pub struct BotConfig {
     /// agent) or `"ip_ja4"` (the address and the TLS fingerprint, else the user agent). The narrow
     /// scopes keep the other users behind a carrier NAT or office proxy in. See [`softban`].
     pub ban_scope: softban::BanScope,
+    /// Ban a client that trips this many different attack rules (SQL injection, XSS, command
+    /// injection, traversal, SSRF, ...) within `attack_window_secs`: an automated tool or an AI
+    /// agent rewriting its payload until one passes. 0 = never.
+    pub attack_ban_after: u32,
+    pub attack_window_secs: u64,
+    pub attack_ban_secs: u64,
     /// Ban after this many consecutive rate-limited requests (0 = never).
     pub rate_ban_after: u32,
     pub rate_ban_secs: u64,
@@ -514,6 +520,9 @@ impl Default for BotConfig {
             rate_limit_assets: false,
             asset_rate_multiplier: 5.0,
             ban_scope: softban::BanScope::Ip,
+            attack_ban_after: 5,
+            attack_window_secs: 120,
+            attack_ban_secs: 3600,
             rate_ban_after: 300,
             rate_ban_secs: 300,
             ai_default_action: Action::Log,
@@ -1591,6 +1600,33 @@ impl BotGuard {
     pub fn forget(&self, ip: IpAddr) -> bool {
         let cfg = self.cfg.load();
         self.ips.remove(&client_key(ip, cfg.cfg.ipv6_prefix))
+    }
+
+    /// Count the attack rules a request tripped against its client; Some(ban seconds) once the
+    /// client has tripped `attack_ban_after` different ones within `attack_window_secs` (and may
+    /// be banned: not a trusted network, automatic bans on).
+    pub fn note_attack(&self, ip: IpAddr, rule_ids: &[&str], now_ms: u64) -> Option<u64> {
+        let c = self.cfg.load();
+        let cfg = &c.cfg;
+        if !cfg.enabled || cfg.attack_ban_after == 0 || rule_ids.is_empty() {
+            return None;
+        }
+        let hashes: Vec<u32> = rule_ids.iter().map(|r| path_hash(r)).collect();
+        let key = client_key(ip, cfg.ipv6_prefix);
+        let n = self.ips.access(key, now_ms, &c.table, |s, overflow| {
+            if overflow {
+                return 0;
+            }
+            s.record_attack(
+                now_ms,
+                &hashes,
+                cfg.attack_window_secs.max(1),
+                (cfg.attack_ban_after as usize).clamp(1, 64),
+            )
+        });
+        (n >= cfg.attack_ban_after as usize)
+            .then(|| c.ban(ip, cfg.attack_ban_secs))
+            .flatten()
     }
 
     /// Called after the response status is known (feeds scanner behaviour). Only the statuses in

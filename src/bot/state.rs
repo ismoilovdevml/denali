@@ -85,9 +85,41 @@ pub struct IpState {
     pub pending_challenges: u8,
     /// Last automation suspicion score (capped), used to raise the challenge difficulty.
     pub suspicion: u8,
+    /// Recent attack findings: (unix seconds, rule hash), distinct rules only. Allocated on the
+    /// first attack; see [`IpState::record_attack`].
+    pub attacks: Option<Box<VecDeque<(u32, u32)>>>,
 }
 
 impl IpState {
+    /// Record attack rules this client tripped; returns how many distinct rules it tripped within
+    /// `window_secs` (bounded by `cap`).
+    pub fn record_attack(
+        &mut self,
+        now_ms: u64,
+        rules: &[u32],
+        window_secs: u64,
+        cap: usize,
+    ) -> usize {
+        let now_s = (now_ms / 1000) as u32;
+        let q = self
+            .attacks
+            .get_or_insert_with(|| Box::new(VecDeque::with_capacity(cap.min(16))));
+        let horizon = now_s.saturating_sub(window_secs.min(u32::MAX as u64) as u32);
+        while q.front().is_some_and(|(t, _)| *t < horizon) {
+            q.pop_front();
+        }
+        for r in rules {
+            if let Some(p) = q.iter().position(|(_, h)| h == r) {
+                q.remove(p);
+            }
+            q.push_back((now_s, *r));
+        }
+        while q.len() > cap {
+            q.pop_front();
+        }
+        q.len()
+    }
+
     /// Record an error response; returns true when the scanner thresholds are met.
     pub fn record_error(
         &mut self,
