@@ -48,6 +48,9 @@ it to the file. With `[cluster]` they are replicated to every node.
 | `upstream_timeout_secs` | `60` | Time to the upstream's response headers. |
 | `upstream_total_timeout_secs` | `0` | Whole upstream exchange including the response body; 0 = no limit (streams, downloads). |
 | `connect_timeout_secs` | `5` | Timeout for opening a connection to an upstream. |
+| `upstream_ca_file` | unset | Extra CA certificates (PEM bundle) trusted for `https://` upstreams, next to the public roots: an internal or corporate CA. Read at start; a restart applies a change. |
+| `upstream_client_cert`, `upstream_client_key` | unset | Client certificate chain and key (PEM) presented to `https://` upstreams that require mutual TLS. Both or neither. |
+| `upstream_pool_max_idle` | `256` | Idle keep-alive connections kept per upstream host. Raise it (1,024 to 4,096) when one backend takes thousands of concurrent requests, so connections are reused instead of re-opened (CPU and TIME_WAIT ports). |
 | `upstream_http2` | `false` | Speak HTTP/2 to http(s) upstreams (h2c prior knowledge for http://). |
 | `health_path` | unset | Active health check: GET this path on every upstream target. |
 | `health_interval_secs` | `10` | Seconds between active health checks (with `health_path`). |
@@ -112,6 +115,7 @@ it follows the largest `inspect_body_bytes` here, so compressed bodies get the s
 | `hosts` | required | Exact hosts or "*.example.com" wildcards. |
 | `upstream` | required | One URL or a list (round-robin with health checks). |
 | `upstream_http2` | unset | Overrides `server.upstream_http2` for this route. |
+| `upstream_timeout_secs`, `upstream_total_timeout_secs` | unset | Override the server's timeouts for these hosts: a long report export, a fast API. |
 | `mode` | unset | `"block"` or `"monitor"` for these hosts; unset = `waf.mode`. A matching `waf.host_mode` entry (file or console) wins over it. |
 
 ## `[waf]`

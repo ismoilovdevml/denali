@@ -185,7 +185,7 @@ impl OwnedReq {
     }
 }
 
-fn build_client(cfg: &Config, http2_only: bool) -> UpClient {
+fn build_client(cfg: &Config, http2_only: bool) -> anyhow::Result<UpClient> {
     let mut http = HttpConnector::new();
     http.enforce_http(false);
     http.set_nodelay(true);
@@ -193,21 +193,22 @@ fn build_client(cfg: &Config, http2_only: bool) -> UpClient {
     if cfg.server.connect_timeout_secs > 0 {
         http.set_connect_timeout(Some(Duration::from_secs(cfg.server.connect_timeout_secs)));
     }
+    // Public roots plus an internal CA, and a client certificate for mutual TLS when configured.
     let b = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_tls_config(crate::net::tls::upstream_client_config(&cfg.server)?)
         .https_or_http();
     let https = if http2_only {
         b.enable_http2().wrap_connector(http)
     } else {
         b.enable_http1().enable_http2().wrap_connector(http)
     };
-    Client::builder(TokioExecutor::new())
+    Ok(Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(256)
+        .pool_max_idle_per_host(cfg.server.upstream_pool_max_idle.max(1))
         .pool_timer(TokioTimer::new())
         .timer(TokioTimer::new())
         .http2_only(http2_only)
-        .build(https)
+        .build(https))
 }
 
 impl Proxy {
@@ -216,8 +217,8 @@ impl Proxy {
         let s = &cfg.server;
         let derived = Derived::build(cfg.clone(), None)?;
         let px = Arc::new(Self {
-            h1: build_client(&cfg, false),
-            h2: build_client(&cfg, true),
+            h1: build_client(&cfg, false)?,
+            h2: build_client(&cfg, true)?,
             derived: ArcSwap::from_pointee(derived),
             inspect: InspectPool::new(s.inspect_workers, s.inspect_queue, s.inspect_queue_per_ip),
             limiter: ConnLimiter::new(s.max_connections, s.max_connections_per_ip),
@@ -1046,6 +1047,12 @@ impl Proxy {
                 .authority()
                 .and_then(|a| HeaderValue::from_str(a.as_str()).ok())
         });
+        // A route may set its own timeouts (a slow export, a fast API).
+        let route = original_host
+            .as_ref()
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| d.cfg.route_for(h))
+            .map(|i| &d.cfg.routes[i]);
         let wants_upgrade = on_upgrade.is_some() && is_upgrade(&parts.headers);
         strip_hop_headers(&mut parts.headers, wants_upgrade, true);
         set_forwarding_headers(&mut parts.headers, &fwd);
@@ -1061,7 +1068,15 @@ impl Proxy {
             OutBody::Buffered(b, t) => (Some((b, t)), None),
             OutBody::Stream(s) => (None, Some(s)),
         };
-        let header_timeout = Duration::from_secs(cfg.upstream_timeout_secs.max(1));
+        let header_timeout = Duration::from_secs(
+            route
+                .and_then(|r| r.upstream_timeout_secs)
+                .unwrap_or(cfg.upstream_timeout_secs)
+                .max(1),
+        );
+        let total_timeout = route
+            .and_then(|r| r.upstream_total_timeout_secs)
+            .unwrap_or(cfg.upstream_total_timeout_secs);
         let policy = d.eject_policy();
         let mut tried: Vec<usize> = Vec::new();
         let (resp, h2_target) = loop {
@@ -1169,10 +1184,10 @@ impl Proxy {
         let (mut rparts, rbody) = resp.into_parts();
         strip_hop_headers(&mut rparts.headers, false, false);
         let rbody: RespBody = rbody.map_err(|e| Box::new(e) as BoxError).boxed();
-        let rbody = if cfg.upstream_total_timeout_secs > 0 {
+        let rbody = if total_timeout > 0 {
             DeadlineBody::new(
                 rbody,
-                tokio::time::Instant::now() + Duration::from_secs(cfg.upstream_total_timeout_secs),
+                tokio::time::Instant::now() + Duration::from_secs(total_timeout),
             )
             .boxed()
         } else {

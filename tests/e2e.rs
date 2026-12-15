@@ -2246,3 +2246,117 @@ async fn credential_stuffing_from_one_ip_is_banned() {
             .is_some()
     );
 }
+
+/// An https upstream signed by a private CA that requires a client certificate from the same CA:
+/// (address, directory holding ca.pem, client.pem, client.key).
+async fn spawn_mtls_upstream() -> (SocketAddr, std::path::PathBuf) {
+    use rcgen::{
+        BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+        KeyPair,
+    };
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = std::env::temp_dir().join(format!("denali-mtls-{}", rand::random::<u64>()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let ca = CertifiedIssuer::self_signed(p, KeyPair::generate().unwrap()).unwrap();
+    std::fs::write(dir.join("ca.pem"), ca.pem()).unwrap();
+    let leaf = |eku: ExtendedKeyUsagePurpose| {
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        p.extended_key_usages = vec![eku];
+        let cert = p.signed_by(&key, &ca).unwrap();
+        (cert.pem(), key.serialize_pem())
+    };
+    let (srv_cert, srv_key) = leaf(ExtendedKeyUsagePurpose::ServerAuth);
+    let (cli_cert, cli_key) = leaf(ExtendedKeyUsagePurpose::ClientAuth);
+    std::fs::write(dir.join("client.pem"), &cli_cert).unwrap();
+    std::fs::write(dir.join("client.key"), &cli_key).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from_pem_slice(ca.pem().as_bytes()).unwrap())
+        .unwrap();
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .unwrap();
+    let chain = vec![CertificateDer::from_pem_slice(srv_cert.as_bytes()).unwrap()];
+    let key = PrivateKeyDer::from_pem_slice(srv_key.as_bytes()).unwrap();
+    let mut sc = rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(chain, key)
+        .unwrap();
+    sc.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(sc));
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(s).await else {
+                    return;
+                };
+                let svc = service_fn(|_req| async {
+                    Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                        Bytes::from_static(b"internal-ok"),
+                    )))
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tls), svc)
+                    .await;
+            });
+        }
+    });
+    (addr, dir)
+}
+
+async fn spawn_denali_https_up(up: SocketAddr, server_extra: &str) -> SocketAddr {
+    let mut cfg = Config::parse(&format!(
+        "[server]\nupstream = \"https://{up}\"\n{server_extra}\n[admin]\nenabled = false\n"
+    ))
+    .unwrap();
+    cfg.audit.path = None;
+    let state = AppState::new(cfg, None).unwrap();
+    let px = Proxy::new(state).unwrap();
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(server::serve_http(px, l));
+    addr
+}
+
+#[tokio::test]
+async fn internal_ca_and_mutual_tls_to_the_upstream() {
+    let (up, dir) = spawn_mtls_upstream().await;
+    let f = |n: &str| dir.join(n).display().to_string();
+    // Internal CA and the client certificate: the bank's backend answers.
+    let full = spawn_denali_https_up(
+        up,
+        &format!(
+            "upstream_ca_file = \"{}\"\nupstream_client_cert = \"{}\"\nupstream_client_key = \"{}\"\nupstream_pool_max_idle = 2048",
+            f("ca.pem"),
+            f("client.pem"),
+            f("client.key")
+        ),
+    )
+    .await;
+    let (st, body) = send(full, &get("/accounts")).await;
+    assert_eq!((st, body.as_str()), (200, "internal-ok"));
+    // The CA alone: the upstream refuses the handshake without a client certificate.
+    let ca_only =
+        spawn_denali_https_up(up, &format!("upstream_ca_file = \"{}\"", f("ca.pem"))).await;
+    assert_eq!(send(ca_only, &get("/accounts")).await.0, 502);
+    // Neither: the internal certificate is not trusted.
+    let none = spawn_denali_https_up(up, "").await;
+    assert_eq!(send(none, &get("/accounts")).await.0, 502);
+    // Half a client identity is a configuration error.
+    assert!(
+        Config::parse(&format!(
+            "[server]\nupstream = \"https://{up}\"\nupstream_client_cert = \"{}\"\n",
+            f("client.pem")
+        ))
+        .is_err()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

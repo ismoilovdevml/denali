@@ -131,6 +131,8 @@ impl Config {
             crate::rules::parse_nets(l)
                 .map_err(|e| anyhow::anyhow!("admin.trusted_proxies: {e}"))?;
         }
+        // Upstream TLS files: readable and parseable, or the config is refused.
+        crate::net::tls::upstream_client_config(&self.server)?;
         if self
             .server
             .api_path_prefixes
@@ -486,6 +488,15 @@ pub struct ServerConfig {
     /// Whole upstream exchange including the response body; 0 = no limit (streams, downloads).
     pub upstream_total_timeout_secs: u64,
     pub connect_timeout_secs: u64,
+    /// Extra CA certificates (PEM bundle) trusted for https:// upstreams, next to the public roots:
+    /// a bank's or company's internal CA. Read at start (a restart applies a change).
+    pub upstream_ca_file: Option<String>,
+    /// Client certificate and key (PEM) presented to https:// upstreams that require mutual TLS.
+    pub upstream_client_cert: Option<String>,
+    pub upstream_client_key: Option<String>,
+    /// Idle keep-alive connections kept per upstream host. Raise it (1,024-4,096) when one backend
+    /// takes thousands of requests at once, so connections are reused instead of re-opened.
+    pub upstream_pool_max_idle: usize,
     /// Speak HTTP/2 to http(s) upstreams (h2c prior knowledge for http://).
     pub upstream_http2: bool,
     /// Active health check: GET this path on every upstream target.
@@ -541,6 +552,10 @@ impl Default for ServerConfig {
             upstream_timeout_secs: 60,
             upstream_total_timeout_secs: 0,
             connect_timeout_secs: 5,
+            upstream_ca_file: None,
+            upstream_client_cert: None,
+            upstream_client_key: None,
+            upstream_pool_max_idle: 256,
             upstream_http2: false,
             health_path: None,
             health_interval_secs: 10,
@@ -665,6 +680,12 @@ pub struct RouteConfig {
     /// Overrides `server.upstream_http2` for this route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_http2: Option<bool>,
+    /// Overrides `server.upstream_timeout_secs` for these hosts (a slow report export, a fast API).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_timeout_secs: Option<u64>,
+    /// Overrides `server.upstream_total_timeout_secs` for these hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_total_timeout_secs: Option<u64>,
     /// `"block"` or `"monitor"` for these hosts; unset = `waf.mode`. A matching `waf.host_mode`
     /// entry (file or console) wins over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

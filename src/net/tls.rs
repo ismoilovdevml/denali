@@ -310,6 +310,68 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedStream<S> {
     }
 }
 
+/// rustls client config for https:// upstreams: the public roots plus `server.upstream_ca_file`
+/// (an internal CA), and a client certificate when `upstream_client_cert` / `_key` are set
+/// (mutual TLS). Certificates and host names are always verified.
+pub fn upstream_client_config(
+    s: &crate::config::ServerConfig,
+) -> anyhow::Result<rustls::ClientConfig> {
+    use rustls::pki_types::pem::{self, PemObject};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Some(p) = s.upstream_ca_file.as_deref().filter(|p| !p.is_empty()) {
+        let bytes =
+            std::fs::read(p).map_err(|e| anyhow::anyhow!("server.upstream_ca_file {p}: {e}"))?;
+        let mut n = 0;
+        for c in CertificateDer::pem_slice_iter(&bytes) {
+            let c = c.map_err(|e| anyhow::anyhow!("server.upstream_ca_file {p}: {e}"))?;
+            roots
+                .add(c)
+                .map_err(|e| anyhow::anyhow!("server.upstream_ca_file {p}: {e}"))?;
+            n += 1;
+        }
+        if n == 0 {
+            anyhow::bail!("server.upstream_ca_file {p}: no PEM certificates found");
+        }
+    }
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| {
+            #[allow(deprecated)]
+            std::sync::Arc::new(rustls::crypto::ring::default_provider())
+        });
+    let b = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots);
+    let cert = s.upstream_client_cert.as_deref().filter(|p| !p.is_empty());
+    let key = s.upstream_client_key.as_deref().filter(|p| !p.is_empty());
+    Ok(match (cert, key) {
+        (None, None) => b.with_no_client_auth(),
+        (Some(c), Some(k)) => {
+            let cb = std::fs::read(c)
+                .map_err(|e| anyhow::anyhow!("server.upstream_client_cert {c}: {e}"))?;
+            let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(&cb)
+                .collect::<Result<_, _>>()
+                .map_err(|e| anyhow::anyhow!("server.upstream_client_cert {c}: {e}"))?;
+            if chain.is_empty() {
+                anyhow::bail!("server.upstream_client_cert {c}: no PEM certificates found");
+            }
+            let kb = std::fs::read(k)
+                .map_err(|e| anyhow::anyhow!("server.upstream_client_key {k}: {e}"))?;
+            let key = PrivateKeyDer::from_pem_slice(&kb).map_err(|e| match e {
+                pem::Error::NoItemsFound => {
+                    anyhow::anyhow!("server.upstream_client_key {k}: no private key")
+                }
+                e => anyhow::anyhow!("server.upstream_client_key {k}: {e}"),
+            })?;
+            b.with_client_auth_cert(chain, key)
+                .map_err(|e| anyhow::anyhow!("server.upstream_client_cert / _key: {e}"))?
+        }
+        _ => anyhow::bail!("server.upstream_client_cert and upstream_client_key go together"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
