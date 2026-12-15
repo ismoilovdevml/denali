@@ -91,6 +91,28 @@ pub fn check_request(req: &ReqView, out: &mut Vec<(Rule, &'static str, String)>)
             break;
         }
     }
+    // `GET http://a/ HTTP/1.1` with `Host: b`, or an HTTP/2 :authority with another Host header:
+    // servers disagree on which one wins.
+    if let (Some(auth), Some(host)) = (
+        req.uri.authority(),
+        h.get("host").and_then(|v| v.to_str().ok()),
+    ) {
+        let norm = |s: &str| {
+            let s = s.trim().trim_end_matches('.').to_ascii_lowercase();
+            s.strip_suffix(":80")
+                .or_else(|| s.strip_suffix(":443"))
+                .map(str::to_string)
+                .unwrap_or(s)
+        };
+        let a = norm(auth.as_str().rsplit('@').next().unwrap_or(""));
+        if a != norm(host) {
+            out.push((
+                Rule::ProtoAuthority,
+                "host",
+                crate::core::truncate(&format!("{} vs Host {host}", auth.as_str()), 120),
+            ));
+        }
+    }
     if h.get_all("host").iter().count() > 1 {
         out.push((
             Rule::ProtoMultiHost,
@@ -317,4 +339,41 @@ fn mail_line(line: &str, leading: bool, body: bool) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(uri: &str, host: &str) -> Vec<Rule> {
+        let m = http::Method::GET;
+        let u: http::Uri = uri.parse().unwrap();
+        let mut h = http::HeaderMap::new();
+        h.insert("host", host.parse().unwrap());
+        let req = ReqView {
+            client_ip: "203.0.113.1".parse().unwrap(),
+            method: &m,
+            uri: &u,
+            path: u.path(),
+            query: u.query().unwrap_or(""),
+            headers: &h,
+            body: b"",
+            body_truncated: false,
+            tls: None,
+        };
+        let mut out = Vec::new();
+        check_request(&req, &mut out);
+        out.into_iter().map(|x| x.0).collect()
+    }
+
+    #[test]
+    fn target_authority_against_host() {
+        assert!(rules("http://internal.example/admin", "app.test").contains(&Rule::ProtoAuthority));
+        assert!(!rules("http://app.test:80/x", "APP.test").contains(&Rule::ProtoAuthority));
+        assert!(!rules("https://app.test/x", "app.test:443").contains(&Rule::ProtoAuthority));
+        assert!(
+            !rules("/x", "app.test").contains(&Rule::ProtoAuthority),
+            "origin form"
+        );
+    }
 }

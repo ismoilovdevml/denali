@@ -146,6 +146,7 @@ rules! {
     ProtoLimits => ("proto-010", Protocol, CRITICAL, 1, "Request exceeds inspection limits (too many parameters or JSON nested too deep); action follows detect.overflow"),
     ProtoBudget => ("proto-011", Protocol, CRITICAL, 1, "Inspection CPU budget exhausted before the whole request was inspected; action follows detect.overflow"),
     ProtoBadHost => ("proto-012", Protocol, CRITICAL, 1, "Host header with characters no hostname can contain"),
+    ProtoAuthority => ("proto-015", Protocol, CRITICAL, 1, "Request target names another host than the Host header (HTTP/2 :authority or absolute-form URL): the WAF and the backend may route it differently"),
     ProtoCharset => ("proto-014", Protocol, CRITICAL, 1, "Body in an EBCDIC character set (ibm037, ibm500, ...): some servers decode it, which hides any payload from byte inspection"),
     ProtoDotSegmentParam => ("proto-013", Protocol, CRITICAL, 1, "Path parameter on a dot segment (/..;/, /.;/): the Tomcat / Spring access-rule bypass"),
     MailInjection => ("mail-001", Protocol, CRITICAL, 1, "IMAP/SMTP command or mail header injection after CR/LF; category protocol"),
