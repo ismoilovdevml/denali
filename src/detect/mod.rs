@@ -918,6 +918,15 @@ impl Engine {
                 &mut findings,
             );
         }
+        if let Some(cs) = &collected.charset {
+            self.push(
+                &ctx,
+                Rule::ProtoCharset,
+                Location::Header("content-type".into()),
+                format!("charset={cs}"),
+                &mut findings,
+            );
+        }
         self.upload_checks(&ctx, &path, &collected, &mut findings);
         if !self.packs.is_empty() {
             let raw = normalize::percent_decode(req.path.as_bytes(), false);

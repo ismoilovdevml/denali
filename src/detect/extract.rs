@@ -98,6 +98,9 @@ pub struct Collected<'a> {
     pub overflow: Option<String>,
     /// (form field, file name) of every multipart file part.
     pub filenames: Vec<(String, String)>,
+    /// The body declares a character set the WAF does not read and some servers do (EBCDIC
+    /// code pages): evidence for `proto-014`.
+    pub charset: Option<String>,
     /// Keyed (per-process random) hashes of (source, kind, name, value) already collected: bulk
     /// bodies repeat values, and each distinct one is analyzed once.
     seen: HashSet<u64>,
@@ -597,11 +600,165 @@ fn parse_multipart<'a>(body: &'a [u8], ct: &str, truncated: bool, out: &mut Coll
     }
 }
 
+/// The `charset` parameter of a Content-Type (lower case), if any.
+fn charset_of(ct_lower: &str) -> Option<&str> {
+    header_param(ct_lower, "charset").map(|c| c.trim_matches('"').trim())
+}
+
+/// Wide Unicode encodings a server may decode before parsing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wide {
+    U16Le,
+    U16Be,
+    U32Le,
+    U32Be,
+}
+
+/// The wide encoding of a body: a byte-order mark, or a `utf-16` / `utf-32` charset (byte order
+/// from the zero bytes, as servers that accept it guess the same way).
+fn wide_encoding(charset: Option<&str>, b: &[u8]) -> Option<Wide> {
+    if b.starts_with(&[0xFF, 0xFE, 0, 0]) {
+        return Some(Wide::U32Le);
+    }
+    if b.starts_with(&[0, 0, 0xFE, 0xFF]) {
+        return Some(Wide::U32Be);
+    }
+    if b.starts_with(&[0xFF, 0xFE]) {
+        return Some(Wide::U16Le);
+    }
+    if b.starts_with(&[0xFE, 0xFF]) {
+        return Some(Wide::U16Be);
+    }
+    let cs = charset?.replace(['_', ' '], "-");
+    let zeros_at = |k: usize, step: usize| {
+        b.iter()
+            .skip(k)
+            .step_by(step)
+            .take(64)
+            .filter(|x| **x == 0)
+            .count()
+    };
+    match cs.as_str() {
+        "utf-16le" | "ucs-2le" | "unicodefffe" => Some(Wide::U16Le),
+        "utf-16be" | "ucs-2be" => Some(Wide::U16Be),
+        "utf-16" | "ucs-2" | "unicode" => Some(if zeros_at(0, 2) > zeros_at(1, 2) {
+            Wide::U16Be
+        } else {
+            Wide::U16Le
+        }),
+        "utf-32le" => Some(Wide::U32Le),
+        "utf-32be" => Some(Wide::U32Be),
+        "utf-32" | "ucs-4" => Some(if zeros_at(0, 4) > zeros_at(3, 4) {
+            Wide::U32Be
+        } else {
+            Wide::U32Le
+        }),
+        _ => None,
+    }
+}
+
+/// UTF-8 text of a wide-encoded body (invalid units become U+FFFD).
+fn transcode(enc: Wide, b: &[u8]) -> String {
+    match enc {
+        Wide::U16Le | Wide::U16Be => {
+            let units: Vec<u16> = b
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| {
+                    if enc == Wide::U16Le {
+                        u16::from_le_bytes(*c)
+                    } else {
+                        u16::from_be_bytes(*c)
+                    }
+                })
+                .collect();
+            String::from_utf16_lossy(&units)
+                .trim_start_matches('\u{feff}')
+                .to_string()
+        }
+        Wide::U32Le | Wide::U32Be => b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| {
+                let v = if enc == Wide::U32Le {
+                    u32::from_le_bytes(*c)
+                } else {
+                    u32::from_be_bytes(*c)
+                };
+                char::from_u32(v).unwrap_or('\u{fffd}')
+            })
+            .collect::<String>()
+            .trim_start_matches('\u{feff}')
+            .to_string(),
+    }
+}
+
+/// EBCDIC code pages: ASP.NET and some Java stacks decode them, so `ibm037` hides any payload from
+/// a WAF reading bytes. No browser or ordinary client sends them.
+fn unreadable_charset(cs: &str) -> bool {
+    let c = cs.replace(['_', ' '], "-");
+    c.contains("ebcdic")
+        || [
+            "ibm037", "ibm-037", "cp037", "ibm500", "ibm-500", "cp500", "ibm875", "cp875",
+            "ibm1026", "ibm-1026", "cp1026", "ibm01140", "ibm1140", "cp1140", "ibm273", "ibm277",
+            "ibm278", "ibm280", "ibm284", "ibm285", "ibm290", "ibm297", "ibm420", "ibm423",
+            "ibm424", "ibm870", "ibm871", "ibm880", "ibm905", "ibm1047", "cp1047",
+        ]
+        .contains(&c.as_str())
+}
+
 fn parse_body<'a>(req: &ReqView<'_>, body: &'a [u8], truncated: bool, out: &mut Collected<'a>) {
     if body.is_empty() {
         return;
     }
     let ct = req.content_type().to_ascii_lowercase();
+    let cs = charset_of(&ct);
+    if let Some(enc) = wide_encoding(cs, body) {
+        // Read the body as the server will: as text, then parse it like any other.
+        let text = transcode(enc, body);
+        let mut tmp = Collected::default();
+        parse_typed(
+            &ct,
+            req.content_type(),
+            text.as_bytes(),
+            truncated,
+            &mut tmp,
+        );
+        for it in tmp.items {
+            push(
+                out,
+                Item {
+                    source: it.source,
+                    name: Cow::Owned(it.name.into_owned()),
+                    kind: it.kind,
+                    value: Cow::Owned(it.value.into_owned()),
+                },
+            );
+        }
+        out.filenames.extend(tmp.filenames);
+        if let Some(o) = tmp.overflow {
+            out.flag(o);
+        }
+        return;
+    }
+    if let Some(c) = cs.filter(|c| unreadable_charset(c)) {
+        out.charset = Some(c.to_string());
+    }
+    parse_typed(&ct, req.content_type(), body, truncated, out);
+}
+
+fn parse_typed<'a>(
+    ct: &str,
+    ct_raw: &str,
+    body: &'a [u8],
+    truncated: bool,
+    out: &mut Collected<'a>,
+) {
+    if body.is_empty() {
+        return;
+    }
     let whole = |out: &mut Collected<'a>| {
         push(
             out,
@@ -613,7 +770,7 @@ fn parse_body<'a>(req: &ReqView<'_>, body: &'a [u8], truncated: bool, out: &mut 
             },
         );
     };
-    match body::body_type(&ct, body) {
+    match body::body_type(ct, body) {
         BodyType::Form => {
             match std::str::from_utf8(body) {
                 Ok(s) if !s.contains('\0') => parse_urlencoded(s, Source::Form, out),
@@ -639,7 +796,7 @@ fn parse_body<'a>(req: &ReqView<'_>, body: &'a [u8], truncated: bool, out: &mut 
                 }
             }
         }
-        BodyType::Multipart => parse_multipart(body, req.content_type(), truncated, out),
+        BodyType::Multipart => parse_multipart(body, ct_raw, truncated, out),
         BodyType::Json => {
             if !scan_json(body, truncated, out) {
                 // Malformed JSON: whatever the backend makes of it, inspect the raw text too.

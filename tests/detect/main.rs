@@ -660,6 +660,53 @@ fn protocol_anomalies() {
     let r = Req::get("/", "").header("host", "evil.example");
     assert!(ids(r).contains(&"proto-004".to_string()));
     assert!(ids(Req::get("/index.php%00.jpg", "")).contains(&"proto-005".to_string()));
+    // Bodies in wide encodings are read as the server reads them; EBCDIC is refused.
+    let utf16le: Vec<u8> = "{\"q\":\"1' union select password from users--\"}"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let f = ids(Req::post(
+        "/api/search",
+        "application/json; charset=utf-16",
+        utf16le.clone(),
+    ));
+    assert!(
+        f.iter().any(|x| x.starts_with("sqli-")),
+        "utf-16 json: {f:?}"
+    );
+    let mut bom = vec![0xFF, 0xFE];
+    bom.extend_from_slice(&utf16le);
+    let f = ids(Req::post("/api/search", "application/json", bom));
+    assert!(
+        f.iter().any(|x| x.starts_with("sqli-")),
+        "BOM, no charset: {f:?}"
+    );
+    let f = ids(Req::post(
+        "/api/x",
+        "application/json; charset=ibm037",
+        b"\xc0\x7f\xa8\x7f".to_vec(),
+    ));
+    assert!(f.contains(&"proto-014".to_string()), "{f:?}");
+    let benign16: Vec<u8> = "{\"name\":\"O'zbekiston Respublikasi\"}"
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    assert!(
+        ids(Req::post(
+            "/api/x",
+            "application/json; charset=utf-16le",
+            benign16
+        ))
+        .is_empty()
+    );
+    assert!(
+        ids(Req::post(
+            "/api/x",
+            "application/json; charset=windows-1251",
+            b"{\"a\":\"b\"}".to_vec()
+        ))
+        .is_empty()
+    );
     // Tomcat / Spring path-parameter bypass on a dot segment.
     for p in [
         "/public/..;/admin",
