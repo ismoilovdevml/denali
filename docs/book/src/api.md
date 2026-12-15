@@ -262,6 +262,21 @@ errors and distinct paths towards the scanner threshold in its window, the rate-
 and pending challenges, or the service-client entry it matches. This is why the same request can
 score 0 one minute and 5 the next: the event drawer shows it as "Bot defence now".
 
+## Health
+
+`GET /api/health` (viewer, every host) returns the machinery behind the traffic in one answer:
+`proxy` (connections against the caps, the inspection pool, body counters, WebSockets, and every
+upstream target with `healthy`, `probe_down`, `ejected_for_ms` and `ejections`), `sinks` (each SIEM
+sink's sent, failed, dropped, queue and last error), `audit` and `index`, `dlp` (scope, the mode per
+detector and the buffering budget), `ato` (below), `proxy_protocol` and `upstream_tls`. The console's
+Health page shows it.
+
+`GET /api/ato` (viewer) lists the watched login endpoints and what is blocked now: accounts under a
+distributed attack (`kind: account`, with how many IPs failed on it), and IPs and TLS fingerprints
+used for credential stuffing (`ip`, `ja4`, with how many accounts they tried). `POST /api/ato/unblock`
+with `{"kind", "value", "endpoint"?}` (operator, `manage_bans`) lifts one; it is recorded in the
+admin log.
+
 ## Console change history
 
 Every change made in the console (or replicated from a cluster peer) is kept as a version: who, what

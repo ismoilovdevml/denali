@@ -85,6 +85,10 @@ struct Track {
     /// the limit of this kind (counting further than the limit tells nothing more).
     seen: VecDeque<(u64, u64)>,
     blocked_until: u64,
+    /// What is blocked, for the console (account name, IP or JA4); set when blocked.
+    label: Option<Box<str>>,
+    /// Distinct values when it was blocked (IPs on an account, accounts from an IP or JA4).
+    blocked_at_count: u32,
 }
 
 impl Track {
@@ -294,7 +298,17 @@ impl Ato {
     }
 
     /// Block `key` until `until`; true when it was not blocked already (report once).
-    fn block(&self, ep: usize, k: Kind, key: u64, now: u64, until: u64) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn block(
+        &self,
+        ep: usize,
+        k: Kind,
+        key: u64,
+        now: u64,
+        until: u64,
+        label: &str,
+        count: u32,
+    ) -> bool {
         let mut t = match self.tracks.entry((ep, k, key)) {
             dashmap::Entry::Occupied(o) => o.into_ref(),
             dashmap::Entry::Vacant(v) => {
@@ -305,7 +319,76 @@ impl Ato {
         };
         let fresh = t.blocked_until <= now;
         t.blocked_until = t.blocked_until.max(until);
+        if fresh {
+            t.label = Some(crate::core::truncate(label, 128).into());
+            t.blocked_at_count = count;
+        }
         fresh
+    }
+
+    /// Endpoints and what is blocked right now (`GET /api/ato`): accounts under attack, IPs and
+    /// TLS fingerprints used for credential stuffing, newest first (at most `limit`).
+    pub fn json(&self, now: u64, limit: usize) -> serde_json::Value {
+        let mut blocked: Vec<(u64, serde_json::Value)> = self
+            .tracks
+            .iter()
+            .filter(|t| t.value().blocked_until > now)
+            .map(|t| {
+                let (ep, k, _) = *t.key();
+                let v = t.value();
+                (
+                    v.blocked_until,
+                    serde_json::json!({
+                        "endpoint": self.cfg.get(ep).map(|e| e.0.name.as_str()),
+                        "kind": match k { Kind::User => "account", Kind::Ip => "ip", Kind::Ja4 => "ja4" },
+                        "value": v.label.as_deref(),
+                        "count": v.blocked_at_count,
+                        "until_ms": v.blocked_until,
+                    }),
+                )
+            })
+            .collect();
+        blocked.sort_by_key(|b| std::cmp::Reverse(b.0));
+        let n = blocked.len();
+        serde_json::json!({
+            "endpoints": self.cfg.iter().map(|(e, _)| serde_json::json!({
+                "name": e.name, "paths": e.paths, "hosts": e.hosts,
+                "window_secs": e.window_secs, "max_ips_per_user": e.max_ips_per_user,
+                "max_users_per_ip": e.max_users_per_ip, "max_users_per_ja4": e.max_users_per_ja4,
+                "action": e.action.as_str(), "block_secs": e.block_secs, "ban_ip_secs": e.ban_ip_secs,
+            })).collect::<Vec<_>>(),
+            "tracked": self.count.load(std::sync::atomic::Ordering::Relaxed),
+            "blocked_total": n,
+            "blocked": blocked.into_iter().take(limit).map(|b| b.1).collect::<Vec<_>>(),
+        })
+    }
+
+    /// Lift a block: `kind` is account, ip or ja4, `value` as listed. True when one was lifted.
+    pub fn unblock(&self, endpoint: &str, kind: &str, value: &str, now: u64) -> bool {
+        let k = match kind {
+            "account" => Kind::User,
+            "ip" => Kind::Ip,
+            "ja4" => Kind::Ja4,
+            _ => return false,
+        };
+        let key = match k {
+            Kind::User => self.hash(&value.trim().to_lowercase()),
+            _ => self.hash(value.trim()),
+        };
+        let mut lifted = false;
+        for (i, (e, _)) in self.cfg.iter().enumerate() {
+            if !endpoint.is_empty() && e.name != endpoint {
+                continue;
+            }
+            if let Some(mut t) = self.tracks.get_mut(&(i, k, key))
+                && t.blocked_until > now
+            {
+                t.blocked_until = 0;
+                t.seen.clear();
+                lifted = true;
+            }
+        }
+        lifted
     }
 
     /// After the upstream answered: count a failed login and say what tripped.
@@ -334,6 +417,8 @@ impl Ato {
                 l.user_hash,
                 now,
                 now + e.block_secs * 1000,
+                &l.user,
+                ips,
             )
         {
             f.push(finding(
@@ -354,6 +439,8 @@ impl Ato {
                 iph,
                 now,
                 now + e.ban_ip_secs.max(1) * 1000,
+                &ip.to_string(),
+                users,
             )
         {
             let msg = format!(
@@ -370,7 +457,15 @@ impl Ato {
             let users = self.note(l.endpoint, Kind::Ja4, jh, l.user_hash, now);
             if e.max_users_per_ja4 > 0
                 && users >= e.max_users_per_ja4
-                && self.block(l.endpoint, Kind::Ja4, jh, now, now + e.block_secs * 1000)
+                && self.block(
+                    l.endpoint,
+                    Kind::Ja4,
+                    jh,
+                    now,
+                    now + e.block_secs * 1000,
+                    j,
+                    users,
+                )
             {
                 f.push(finding("ato-ja4-stuffing", j, format!("failed logins to {users} accounts from one TLS fingerprint within {} s on {}", e.window_secs, e.name)));
             }
@@ -492,6 +587,26 @@ mod tests {
             ban = ban.or(b);
         }
         assert_eq!(ban.unwrap().0, 3600);
+        // The console lists what is blocked, with the account and the IP, and can lift it.
+        let j = a.json(t + 300, 50);
+        assert_eq!(j["blocked_total"], 2, "{j}");
+        let vals: Vec<&str> = j["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["value"].as_str().unwrap())
+            .collect();
+        assert!(
+            vals.contains(&"alice@example.com") && vals.contains(&"203.0.113.9"),
+            "{vals:?}"
+        );
+        assert!(a.unblock("", "account", "Alice@Example.com", t + 300));
+        assert!(
+            a.check(&l, &req(&m, &u, &h, b""), t + 300).is_none(),
+            "lifted"
+        );
+        assert!(!a.unblock("", "account", "nobody", t + 300));
+        assert_eq!(a.json(t + 300, 50)["blocked_total"], 1);
         // Successful logins do not count.
         assert!(
             a.observe(&login("carol"), ip, None, 200, t + 200)

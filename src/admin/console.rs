@@ -1806,6 +1806,42 @@ pub async fn promote_rule(st: &Arc<AppState>, id: &str, actor: &str) -> Resp {
     }
 }
 
+/// `GET /api/health`: the machinery behind the traffic, in one answer. Upstream targets and their
+/// health, connections and the inspection pool, SIEM sinks, the audit log and the event index,
+/// response DLP and account-takeover protection.
+pub fn health(st: &AppState) -> Value {
+    let cfg = st.cfg.load();
+    let d = &cfg.dlp;
+    let (inflight, over_budget) = crate::dlp::inflight();
+    json!({
+        "proxy": crate::net::stats_json(),
+        "sinks": st.audit.sinks_json(),
+        "audit": st.audit.audit_info(),
+        "index": st.audit.index_json(),
+        "dlp": {
+            "enabled": d.enabled,
+            "hosts": d.hosts,
+            "paths": d.paths,
+            "modes": {
+                "cards": d.cards, "private_keys": d.private_keys,
+                "secrets": d.secrets, "errors": d.errors,
+            },
+            "patterns": d.patterns.iter().map(|p| &p.name).collect::<Vec<_>>(),
+            "max_bytes": d.max_bytes,
+            "max_inflight_mb": d.max_inflight_mb,
+            "inflight_bytes": inflight,
+            "over_budget": over_budget,
+        },
+        "ato": st.ato.load().json(crate::core::now_ms(), 50),
+        "proxy_protocol": cfg.server.proxy_protocol,
+        "upstream_tls": {
+            "ca_file": cfg.server.upstream_ca_file,
+            "client_cert": cfg.server.upstream_client_cert.is_some(),
+            "pool_max_idle": cfg.server.upstream_pool_max_idle,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

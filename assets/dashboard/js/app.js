@@ -20,6 +20,7 @@ const VIEWS = {
   apis: { nav: 'APIs', icon: 'api', load: () => import('./views/apis.js') },
   rules: { nav: 'Rules & Policies', icon: 'rules', load: () => import('./views/rules.js') },
   reports: { nav: 'Reports & Export', icon: 'reports', load: () => import('./views/reports.js') },
+  health: { nav: 'Health', icon: 'health', load: () => import('./views/health.js'), manage: true, when: () => !scopedHosts() },
   nodes: { nav: 'Nodes', icon: 'nodes', load: () => import('./views/nodes.js'), manage: true, when: () => !scopedHosts() && !!(store.system && store.system.cluster && store.system.cluster.enabled) },
   settings: { nav: 'Settings', icon: 'settings', load: () => import('./views/settings.js'), manage: true },
 };

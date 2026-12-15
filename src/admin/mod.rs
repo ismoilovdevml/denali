@@ -577,6 +577,37 @@ impl Admin {
             (&Method::GET, "/api/geo") => json_ok(&st.audit.geo(60)),
             (&Method::GET, "/api/system") => json_ok(&console::system(st)),
             (&Method::GET, "/api/bot") => json_ok(&console::bot(st)),
+            (&Method::GET, "/api/health") => json_ok(&console::health(st)),
+            (&Method::GET, "/api/ato") => json_ok(&st.ato.load().json(crate::core::now_ms(), 500)),
+            (&Method::POST, "/api/ato/unblock") => {
+                #[derive(Deserialize)]
+                struct U {
+                    #[serde(default)]
+                    endpoint: String,
+                    kind: String,
+                    value: String,
+                }
+                let u: U = match read_json(req).await {
+                    Ok(u) => u,
+                    Err(r) => return r,
+                };
+                if st
+                    .ato
+                    .load()
+                    .unblock(&u.endpoint, &u.kind, &u.value, crate::core::now_ms())
+                {
+                    st.audit
+                        .record_admin(
+                            &actor,
+                            "ato_unblock",
+                            json!({ "endpoint": u.endpoint, "kind": u.kind, "value": u.value }),
+                        )
+                        .await;
+                    json_ok(&json!({ "ok": true }))
+                } else {
+                    err(StatusCode::NOT_FOUND, "nothing blocked with that value")
+                }
+            }
             (&Method::GET, "/api/bot/client") => {
                 let ip = parse_query(&query)
                     .into_iter()
