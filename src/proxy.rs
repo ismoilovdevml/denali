@@ -310,6 +310,7 @@ impl Proxy {
             "upstream_failovers": c.upstream_failovers.load(Relaxed),
             "upstream_errors": c.upstream_errors.load(Relaxed),
             "websockets_open": self.upgrades.len(),
+            "websocket_messages": crate::wsinspect::stats_json(),
             "upstreams": pools,
         })
     }
@@ -901,6 +902,17 @@ impl Proxy {
                 None => simple(StatusCode::BAD_GATEWAY, "no upstream for this host"),
                 Some(pool) => {
                     let on_upgrade = parts.extensions.remove::<hyper::upgrade::OnUpgrade>();
+                    // WebSocket messages are inspected like request bodies (`[websocket]`).
+                    let ws = (on_upgrade.is_some()
+                        && cfg.websocket.inspect
+                        && !v.bypass
+                        && is_websocket(&parts.headers))
+                    .then(|| crate::wsinspect::WsInspect {
+                        state: state.clone(),
+                        template: ev.clone(),
+                        block: !monitor,
+                        max_message: cfg.websocket.max_message_bytes,
+                    });
                     let t1 = Instant::now();
                     let fwd = Fwd {
                         client_ip,
@@ -918,7 +930,7 @@ impl Proxy {
                         .unwrap_or("")
                         .to_string();
                     let r = self
-                        .forward(&d, pool, parts, out_body, fwd, on_upgrade)
+                        .forward(&d, pool, parts, out_body, fwd, on_upgrade, ws)
                         .await;
                     ev.upstream_ms = Some(t1.elapsed().as_secs_f64() * 1000.0);
                     let dlp = state.dlp.load_full();
@@ -1094,6 +1106,7 @@ impl Proxy {
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn forward(
         &self,
         d: &Derived,
@@ -1102,6 +1115,7 @@ impl Proxy {
         body: OutBody,
         fwd: Fwd,
         on_upgrade: Option<hyper::upgrade::OnUpgrade>,
+        ws: Option<crate::wsinspect::WsInspect>,
     ) -> Response<RespBody> {
         let cfg = &d.cfg.server;
         let pq = parts
@@ -1124,6 +1138,10 @@ impl Proxy {
             .map(|i| &d.cfg.routes[i]);
         let wants_upgrade = on_upgrade.is_some() && is_upgrade(&parts.headers);
         strip_hop_headers(&mut parts.headers, wants_upgrade, true);
+        if wants_upgrade && ws.is_some() {
+            // Compressed frames cannot be read on the fly: ask the server for plain ones.
+            parts.headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
+        }
         set_forwarding_headers(&mut parts.headers, &fwd);
         let h = &mut parts.headers;
         if let Some(host) = original_host {
@@ -1237,7 +1255,12 @@ impl Proxy {
                         Ok((c, u)) => {
                             let mut c = TokioIo::new(c);
                             let mut u = TokioIo::new(u);
-                            let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                            match ws {
+                                Some(ins) => crate::wsinspect::relay(c, u, ins).await,
+                                None => {
+                                    let _ = tokio::io::copy_bidirectional(&mut c, &mut u).await;
+                                }
+                            }
                         }
                         Err(e) => tracing::debug!(error = %e, "websocket upgrade failed"),
                     }
@@ -1577,6 +1600,12 @@ fn set_close(r: &mut Response<RespBody>, version: http::Version) {
         r.headers_mut()
             .insert(header::CONNECTION, HeaderValue::from_static("close"));
     }
+}
+
+fn is_websocket(h: &HeaderMap) -> bool {
+    h.get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"))
 }
 
 fn is_upgrade(h: &HeaderMap) -> bool {

@@ -34,6 +34,8 @@ pub struct Config {
     pub ato: crate::ato::AtoConfig,
     /// Object enumeration (BOLA / IDOR) detection (`[bola]`).
     pub bola: crate::bola::BolaConfig,
+    /// WebSocket message inspection (`[websocket]`).
+    pub websocket: crate::wsinspect::WsConfig,
     /// Bearer token verification on API paths (`[[jwt]]`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub jwt: Vec<crate::apijwt::JwtPolicy>,

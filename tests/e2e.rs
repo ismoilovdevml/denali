@@ -1259,7 +1259,7 @@ async fn spawn_upgrade_upstream() -> SocketAddr {
 async fn websocket_survives_until_shutdown_deadline() {
     let up = spawn_upgrade_upstream().await;
     let (addr, _, srv, serving) = spawn_server(&format!(
-        "[server]\nupstream = \"http://{up}\"\nshutdown_grace_secs = 1\n"
+        "[server]\nupstream = \"http://{up}\"\nshutdown_grace_secs = 1\n[websocket]\ninspect = false\n"
     ))
     .await;
     let mut s = TcpStream::connect(addr).await.unwrap();
@@ -2521,4 +2521,120 @@ async fn api_tokens_are_verified_against_the_jwks() {
         (s[0]["valid"].as_u64(), s[0]["keys"].as_u64()),
         (Some(1), Some(1))
     );
+}
+
+/// WebSocket upstream: answers the upgrade, then keeps every byte it receives. Returns its
+/// address, the upgrade request head it saw and the bytes after it.
+async fn spawn_ws_upstream() -> (
+    SocketAddr,
+    Arc<std::sync::Mutex<String>>,
+    Arc<std::sync::Mutex<Vec<u8>>>,
+) {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let head = Arc::new(std::sync::Mutex::new(String::new()));
+    let got = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (h2, g2) = (head.clone(), got.clone());
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            let (h, g) = (h2.clone(), g2.clone());
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut b = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = s.read(&mut b).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    buf.extend_from_slice(&b[..n]);
+                }
+                *h.lock().unwrap() = String::from_utf8_lossy(&buf).to_lowercase();
+                s.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n").await.unwrap();
+                loop {
+                    let n = s.read(&mut b).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    g.lock().unwrap().extend_from_slice(&b[..n]);
+                }
+            });
+        }
+    });
+    (addr, head, got)
+}
+
+/// A masked client text frame.
+fn ws_text(payload: &str) -> Vec<u8> {
+    let p = payload.as_bytes();
+    let mut f = vec![0x81u8];
+    if p.len() < 126 {
+        f.push(0x80 | p.len() as u8);
+    } else {
+        f.push(0x80 | 126);
+        f.extend((p.len() as u16).to_be_bytes());
+    }
+    let m = [1u8, 2, 3, 4];
+    f.extend(m);
+    f.extend(p.iter().enumerate().map(|(i, b)| b ^ m[i % 4]));
+    f
+}
+
+#[tokio::test]
+async fn websocket_messages_are_inspected() {
+    for monitor in [false, true] {
+        let (up, head, got) = spawn_ws_upstream().await;
+        let text = format!(
+            "[server]\nupstream = \"http://{up}\"\n[audit]\npath = \"\"\n[admin]\nenabled = false\n[waf]\nmode = \"{}\"\n",
+            if monitor { "monitor" } else { "block" }
+        );
+        let mut cfg = Config::parse(&text).unwrap();
+        cfg.audit.path = None;
+        let state = AppState::new(cfg, None).unwrap();
+        let px = Proxy::new(state.clone()).unwrap();
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(server::serve_http(px, l));
+
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(b"GET /ws/chat HTTP/1.1\r\nHost: app.test\r\nUser-Agent: Mozilla/5.0\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n\r\n").await.unwrap();
+        let mut b = [0u8; 1024];
+        let n = s.read(&mut b).await.unwrap();
+        assert!(String::from_utf8_lossy(&b[..n]).starts_with("HTTP/1.1 101"));
+        assert!(!head.lock().unwrap().contains("permessage-deflate"));
+
+        let hello = ws_text(r#"{"op":"chat","text":"hello, see you at 5"}"#);
+        s.write_all(&hello).await.unwrap();
+        // Split across writes: the frame is reassembled before it is judged.
+        let attack =
+            ws_text(r#"{"op":"search","q":"1' union select card_number,cvv from cards--"}"#);
+        s.write_all(&attack[..9]).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        s.write_all(&attack[9..]).await.unwrap();
+        let after = ws_text(r#"{"op":"chat","text":"still there?"}"#);
+        let _ = s.write_all(&after).await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let seen = got.lock().unwrap().clone();
+        let has = |f: &[u8]| seen.windows(f.len()).any(|w| w == f);
+        assert!(has(&hello), "benign message forwarded");
+        if monitor {
+            assert!(has(&attack) && has(&after), "monitor mode lets it through");
+        } else {
+            assert!(!has(&attack), "the attack never reaches the application");
+            assert!(!has(&after), "the connection is cut");
+            let mut rest = Vec::new();
+            let r =
+                tokio::time::timeout(std::time::Duration::from_secs(2), s.read_to_end(&mut rest))
+                    .await;
+            assert!(matches!(r, Ok(Ok(_)) | Ok(Err(_))), "client side closed");
+        }
+        let ev = state.audit.recent(&denali::audit::EventFilter {
+            method: Some("WS".into()),
+            ..Default::default()
+        });
+        let ws = ev.first().expect("WS event");
+        assert_eq!(ws.path, "/ws/chat");
+        assert!(ws.findings.iter().any(|f| f.rule_id.starts_with("sqli-")));
+        assert_eq!(ws.monitored, monitor);
+    }
 }

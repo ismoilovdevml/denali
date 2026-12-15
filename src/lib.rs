@@ -28,3 +28,4 @@ pub mod ratestore;
 pub mod rules;
 pub mod server;
 pub mod state;
+pub mod wsinspect;

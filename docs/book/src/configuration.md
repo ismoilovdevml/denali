@@ -209,6 +209,21 @@ paths = ["/api/*/accounts/*", "/api/*/cards/*", "/api/*/customers/*"]
 
 Flagged identities (last hour) are listed on the Health page.
 
+## `[websocket]`
+
+Client messages on WebSocket connections go through the same detection engine as request bodies.
+Frames are parsed as they pass; the frame that completes a text message is held until the message
+is judged, so in block mode an attack never reaches the application whole and the connection is
+cut (in monitor mode it passes). Each message with findings is an audit event with method `WS`
+and the upgrade request's path, host and client. Data that is not valid client frames closes the
+connection in block mode. The client's `permessage-deflate` offer is removed from the upgrade
+request so the server sends and expects plain frames. Server-to-client traffic is not inspected.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `inspect` | `true` | |
+| `max_message_bytes` | `65536` | Larger messages, and binary ones, pass uninspected (counted on the Health page). |
+
 ## `[[jwt]]`
 
 Bearer token verification on API paths. The signature is checked against the identity provider's

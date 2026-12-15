@@ -87,6 +87,7 @@ export function render(root, ctx) {
       ['Overloaded / refused', `${fmtInt(i.overloaded || 0)} / ${fmtInt(i.refused_client || 0)}`],
       ['Bodies', `${fmtInt(p.streamed_bodies || 0)} streamed, ${fmtInt(p.body_uninspected || 0)} past the inspection limit, ${fmtInt(p.body_too_large || 0)} too large, ${fmtInt(p.body_timeouts || 0)} timed out`],
       ['WebSockets open', fmtInt(p.websockets_open || 0)],
+      ['WebSocket messages', (() => { const w = p.websocket_messages || {}; return `${fmtInt(w.inspected || 0)} inspected · ${fmtInt(w.uninspected || 0)} passed uninspected · ${fmtInt(w.flagged || 0)} flagged · ${fmtInt(w.closed || 0)} connections cut`; })()],
     ]));
   }
 
