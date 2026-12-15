@@ -20,6 +20,8 @@ use tokio_util::sync::CancellationToken;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the whole TLS handshake may take.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a load balancer may take to send its PROXY header.
+const PROXY_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Server {
     proxy: Arc<Proxy>,
@@ -119,18 +121,27 @@ impl Server {
             tune_socket(&stream, self.keepalive);
             let watcher = graceful.watcher();
             let me = self.clone();
+            // PROXY protocol: only a trusted balancer may say who the client is.
+            let pp = exempt && self.proxy.proxy_protocol();
             match &tls {
                 None => {
                     tokio::spawn(async move {
-                        let _guard = guard;
+                        let Some((stream, peer, _guard)) =
+                            me.proxy_header(stream, peer, guard, pp).await
+                        else {
+                            return;
+                        };
                         me.serve_conn(stream, peer, None, watcher).await;
                     });
                 }
                 Some(t) => {
                     let acceptor = t.acceptor();
                     tokio::spawn(async move {
-                        let _guard = guard;
-                        let mut stream = stream;
+                        let Some((mut stream, peer, _guard)) =
+                            me.proxy_header(stream, peer, guard, pp).await
+                        else {
+                            return;
+                        };
                         let (prefix, hello) = read_client_hello(&mut stream, HELLO_TIMEOUT).await;
                         let io = PrefixedStream::new(prefix, stream);
                         let tls = match tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(io))
@@ -172,6 +183,45 @@ impl Server {
             tracing::warn!("shutdown grace period over with requests still in flight");
         }
         Ok(())
+    }
+
+    /// With `pp`, read the balancer's PROXY header: the connection then belongs to the client it
+    /// names (per-client connection cap included). None = drop the connection.
+    async fn proxy_header(
+        &self,
+        mut stream: tokio::net::TcpStream,
+        peer: SocketAddr,
+        guard: crate::net::conn::ConnGuard,
+        pp: bool,
+    ) -> Option<(
+        PrefixedStream<tokio::net::TcpStream>,
+        SocketAddr,
+        crate::net::conn::ConnGuard,
+    )> {
+        if !pp {
+            return Some((PrefixedStream::new(Vec::new(), stream), peer, guard));
+        }
+        match crate::net::proxy_proto::read(&mut stream, peer, PROXY_HEADER_TIMEOUT).await {
+            Ok((client, rest)) => {
+                let guard = if client.ip() == peer.ip() {
+                    guard
+                } else {
+                    let exempt = self.proxy.is_trusted_proxy(client.ip());
+                    match self.proxy.limiter.try_acquire(client.ip(), exempt) {
+                        Ok(g) => g,
+                        Err(_) => {
+                            tracing::debug!(%client, "connection refused: over limit");
+                            return None;
+                        }
+                    }
+                };
+                Some((PrefixedStream::new(rest, stream), client, guard))
+            }
+            Err(why) => {
+                tracing::debug!(%peer, why, "PROXY header refused");
+                None
+            }
+        }
     }
 
     async fn serve_conn<I>(

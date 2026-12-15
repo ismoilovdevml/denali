@@ -155,7 +155,6 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn run(path: PathBuf, cfg: Config) -> anyhow::Result<()> {
-    use tokio::net::TcpListener;
     for w in denali::doctor::unknown_key_warnings(&path) {
         tracing::warn!(
             "{w} (denali check -c {} lists every finding)",
@@ -169,21 +168,25 @@ async fn run(path: PathBuf, cfg: Config) -> anyhow::Result<()> {
     let shutdown = srv.shutdown_token();
     // Listeners: bound up front so a busy port fails the start, not a background task.
     let mut listeners = tokio::task::JoinSet::new();
+    let acceptors = cfg.server.acceptors.clamp(1, 64);
+    let backlog = cfg.server.listen_backlog;
     if let Some(addr) = cfg.server.listen.clone() {
-        let l = TcpListener::bind(&addr)
-            .await
-            .map_err(|e| anyhow::anyhow!("binding {addr}: {e}"))?;
-        tracing::info!(%addr, "HTTP listener up");
-        listeners.spawn(srv.clone().serve_http(l));
+        for _ in 0..acceptors {
+            let l = denali::net::conn::bind_listener(&addr, backlog, acceptors > 1)
+                .map_err(|e| anyhow::anyhow!("binding {addr}: {e}"))?;
+            listeners.spawn(srv.clone().serve_http(l));
+        }
+        tracing::info!(%addr, acceptors, backlog, "HTTP listener up");
     }
     let tls = match cfg.tls.clone() {
         Some(t) => {
             let reloader = denali::net::tls::TlsReloader::new(&t)?;
-            let l = TcpListener::bind(&t.listen)
-                .await
-                .map_err(|e| anyhow::anyhow!("binding {}: {e}", t.listen))?;
-            tracing::info!(addr = %t.listen, "TLS listener up");
-            listeners.spawn(srv.clone().serve_tls(l, reloader.clone()));
+            for _ in 0..acceptors {
+                let l = denali::net::conn::bind_listener(&t.listen, backlog, acceptors > 1)
+                    .map_err(|e| anyhow::anyhow!("binding {}: {e}", t.listen))?;
+                listeners.spawn(srv.clone().serve_tls(l, reloader.clone()));
+            }
+            tracing::info!(addr = %t.listen, acceptors, "TLS listener up");
             Some(reloader)
         }
         None => None,

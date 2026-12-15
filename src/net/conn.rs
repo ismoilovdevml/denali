@@ -149,6 +149,38 @@ pub fn tune_socket(stream: &tokio::net::TcpStream, keepalive: Option<Duration>) 
     }
 }
 
+/// Bind a TCP listener with `backlog`; with `reuse_port` several listeners can share the address
+/// (SO_REUSEPORT, Linux and BSD) and the kernel balances new connections between them.
+pub fn bind_listener(
+    addr: &str,
+    backlog: u32,
+    reuse_port: bool,
+) -> anyhow::Result<tokio::net::TcpListener> {
+    use std::net::ToSocketAddrs;
+    let sa = addr
+        .to_socket_addrs()
+        .map_err(|e| anyhow::anyhow!("{addr}: {e}"))?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("{addr}: no address"))?;
+    let domain = if sa.is_ipv6() {
+        socket2::Domain::IPV6
+    } else {
+        socket2::Domain::IPV4
+    };
+    let s = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
+    s.set_reuse_address(true)?;
+    #[cfg(unix)]
+    if reuse_port {
+        s.set_reuse_port(true)?;
+    }
+    #[cfg(not(unix))]
+    let _ = reuse_port;
+    s.set_nonblocking(true)?;
+    s.bind(&sa.into())?;
+    s.listen(backlog.clamp(128, 65_535) as i32)?;
+    Ok(tokio::net::TcpListener::from_std(s.into())?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

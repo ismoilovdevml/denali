@@ -483,6 +483,15 @@ pub struct ServerConfig {
     pub inspect_queue_per_ip: usize,
     /// CIDRs whose X-Forwarded-For / X-Real-IP we trust for the client address.
     pub trusted_proxies: Vec<String>,
+    /// Read a PROXY protocol header (v1 or v2) from connections of `trusted_proxies`: an L4 load
+    /// balancer (HAProxy, NLB, F5) in front passes the client address that way. Connections from
+    /// other peers are never read for one.
+    pub proxy_protocol: bool,
+    /// Listen queue for connections not yet accepted (the kernel caps it at net.core.somaxconn).
+    pub listen_backlog: u32,
+    /// Accept loops per listener. Above 1 they share the port with SO_REUSEPORT (Linux), and the
+    /// kernel spreads new connections across them: more accepts per second on many cores.
+    pub acceptors: usize,
     /// Time to the upstream's response headers.
     pub upstream_timeout_secs: u64,
     /// Whole upstream exchange including the response body; 0 = no limit (streams, downloads).
@@ -556,6 +565,9 @@ impl Default for ServerConfig {
             upstream_client_cert: None,
             upstream_client_key: None,
             upstream_pool_max_idle: 256,
+            proxy_protocol: false,
+            listen_backlog: 4096,
+            acceptors: 1,
             upstream_http2: false,
             health_path: None,
             health_interval_secs: 10,

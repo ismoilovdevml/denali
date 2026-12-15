@@ -7,6 +7,7 @@ pub mod conn;
 pub mod host;
 pub mod inspect;
 pub mod path;
+pub mod proxy_proto;
 pub mod tls;
 pub mod upstream;
 

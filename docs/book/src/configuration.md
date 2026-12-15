@@ -51,6 +51,9 @@ it to the file. With `[cluster]` they are replicated to every node.
 | `upstream_ca_file` | unset | Extra CA certificates (PEM bundle) trusted for `https://` upstreams, next to the public roots: an internal or corporate CA. Read at start; a restart applies a change. |
 | `upstream_client_cert`, `upstream_client_key` | unset | Client certificate chain and key (PEM) presented to `https://` upstreams that require mutual TLS. Both or neither. |
 | `upstream_pool_max_idle` | `256` | Idle keep-alive connections kept per upstream host. Raise it (1,024 to 4,096) when one backend takes thousands of concurrent requests, so connections are reused instead of re-opened (CPU and TIME_WAIT ports). |
+| `proxy_protocol` | `false` | Read a PROXY protocol header (v1 or v2) from connections of `trusted_proxies`: an L4 load balancer in front (HAProxy, NLB, F5, LVS with TLS passthrough) passes the client address that way. The client then counts for bans, rate limits, rules and the per-client connection cap. Other peers are never read for one; a trusted peer without a header (a health check) keeps its own address. |
+| `listen_backlog` | `4096` | Listen queue for connections not yet accepted; the kernel caps it at `net.core.somaxconn`. |
+| `acceptors` | `1` | Accept loops per listener. Above 1 they share the port with SO_REUSEPORT and the kernel spreads new connections across them: more accepts per second on many cores (Linux). A restart applies a change. |
 | `upstream_http2` | `false` | Speak HTTP/2 to http(s) upstreams (h2c prior knowledge for http://). |
 | `health_path` | unset | Active health check: GET this path on every upstream target. |
 | `health_interval_secs` | `10` | Seconds between active health checks (with `health_path`). |

@@ -2360,3 +2360,30 @@ async fn internal_ca_and_mutual_tls_to_the_upstream() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn proxy_protocol_from_a_trusted_balancer_only() {
+    let hdr = "PROXY TCP4 203.0.113.7 10.0.0.1 51234 80\r\n";
+    // On, peer trusted: the client address comes from the header (v1 here; v2 has unit tests).
+    let (on, state) = spawn_denali_with(
+        "trusted_proxies = [\"127.0.0.1/32\"]\nproxy_protocol = true",
+        "",
+    )
+    .await;
+    let (st, body) = send(on, &format!("{hdr}{}", get("/x"))).await;
+    assert_eq!(st, 200, "{body}");
+    assert!(body.contains("xff=203.0.113.7"), "{body}");
+    // The client address decides like a direct client's: ban it and it is refused.
+    state.bans.ban("203.0.113.7".parse().unwrap(), 60, "test");
+    assert_eq!(send(on, &format!("{hdr}{}", get("/x"))).await.0, 403);
+    // A trusted peer without a header (a health check) keeps its own address.
+    let (st, body) = send(on, &get("/x")).await;
+    assert_eq!(st, 200);
+    assert!(body.contains("xff=127.0.0.1"), "{body}");
+    // On, but the peer is not a trusted proxy: the header is never read (an invalid request).
+    let (untrusted, _) = spawn_denali_with("proxy_protocol = true", "").await;
+    assert_eq!(send(untrusted, &format!("{hdr}{}", get("/x"))).await.0, 400);
+    // Off: same.
+    let (off, _) = spawn_denali_with("trusted_proxies = [\"127.0.0.1/32\"]", "").await;
+    assert_eq!(send(off, &format!("{hdr}{}", get("/x"))).await.0, 400);
+}

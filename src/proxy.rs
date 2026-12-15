@@ -259,6 +259,11 @@ impl Proxy {
     }
 
     /// True if `ip` is in the current `server.trusted_proxies`.
+    /// `server.proxy_protocol` of the running config.
+    pub fn proxy_protocol(&self) -> bool {
+        self.derived().cfg.server.proxy_protocol
+    }
+
     pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
         self.derived().is_trusted(ip)
     }
