@@ -42,7 +42,7 @@ pub const PACKS: &[PackDef] = &[
     },
     PackDef {
         name: "nodejs",
-        description: "Next.js and Node.js frameworks",
+        description: "React Server Components, Next.js, Vite and Node.js frameworks",
     },
     PackDef {
         name: "edge",
@@ -51,6 +51,10 @@ pub const PACKS: &[PackDef] = &[
     PackDef {
         name: "apache",
         description: "Apache HTTP Server",
+    },
+    PackDef {
+        name: "dotnet",
+        description: "ASP.NET on .NET Framework and IIS",
     },
     PackDef {
         name: "bitrix",
@@ -327,6 +331,62 @@ pub const SIGS: &[Sig] = &[
             "CVE-2025-30208",
             Category::Lfi,
             "Vite dev server: file read through /@fs/ with a doubled or stacked query (also CVE-2025-31125)",
+        )
+    },
+    Sig {
+        header: Some(("next-action", "")),
+        param_value: Some(
+            r#"\$[0-9a-z@]*:(__proto__|constructor|prototype)\b|"status"\s*:\s*"resolved_model""#,
+        ),
+        ..sig(
+            "vp-node-003",
+            "nodejs",
+            "CVE-2025-55182",
+            Category::Rce,
+            "React2Shell: prototype reference in a React Server Components (Flight) action payload",
+        )
+    },
+    Sig {
+        path: Some(r"__vite-(browser-external|optional-peer-dep):[^?#]*[^a-z0-9@/._:?#-]"),
+        ..sig(
+            "vp-node-004",
+            "nodejs",
+            "CVE-2026-140097",
+            Category::Rce,
+            "Vite dev server: code injection through a virtual-module id (__vite-browser-external / __vite-optional-peer-dep)",
+        )
+    },
+    // ------------------------------------------------------------------ dotnet
+    Sig {
+        path: Some(
+            r"\((?:[a-z]\([^)/]*\))+\)[^\n]*(\x{2028}|\x{2029}|[\x{201c}\x{201d}\x{2018}\x{2019}]|\.\.\.[/\\])|(\x{2028}|\x{2029})[^\n]*\((?:[a-z]\([^)/]*\))+\)",
+        ),
+        ..sig(
+            "vp-dotnet-001",
+            "dotnet",
+            "CVE-2026-142748",
+            Category::Rce,
+            "NemesIIS: cookieless-session segment with a line separator, curly quote or three-dot traversal (ASP.NET runtime compilation)",
+        )
+    },
+    Sig {
+        path: Some(r"\x{2028}|\x{2029}"),
+        ..sig(
+            "vp-dotnet-002",
+            "dotnet",
+            "CVE-2026-142748",
+            Category::Rce,
+            "Unicode line or paragraph separator in the path (NemesIIS code injection; never in a real link)",
+        )
+    },
+    Sig {
+        header: Some(("x-nemesiis", "")),
+        ..sig(
+            "vp-dotnet-003",
+            "dotnet",
+            "CVE-2026-142748",
+            Category::Scanner,
+            "NemesIIS exploit kit marker header",
         )
     },
     // ------------------------------------------------------------------ edge
@@ -1073,6 +1133,32 @@ mod tests {
                 "",
             ),
             ("vp-web-002", "GET", "/", &[("x-rewrite-url", "/admin")], ""),
+            (
+                "vp-node-003",
+                "POST",
+                "/",
+                &[
+                    ("next-action", "x"),
+                    ("content-type", "multipart/form-data; boundary=b"),
+                ],
+                "--b\r\nContent-Disposition: form-data; name=\"0\"\r\n\r\n{\"then\":\"$1:__proto__:then\",\"status\":\"resolved_model\",\"reason\":-1}\r\n--b--\r\n",
+            ),
+            (
+                "vp-node-004",
+                "GET",
+                "/@id/__vite-browser-external:fs%22);process.exit()//",
+                &[],
+                "",
+            ),
+            (
+                "vp-dotnet-001",
+                "GET",
+                "/(X(A))/kIn8:%E2%80%9D,1)%E2%80%A8%23If%20P=0%E2%80%A8End%20Sub",
+                &[],
+                "",
+            ),
+            ("vp-dotnet-002", "GET", "/default.aspx%E2%80%A8x", &[], ""),
+            ("vp-dotnet-003", "GET", "/", &[("x-nemesiis", "1")], ""),
         ];
         let mut seen = std::collections::HashSet::new();
         for (id, m, uri, h, body) in cases {
@@ -1176,6 +1262,24 @@ mod tests {
                 "",
             ),
             ("GET", "/restore-password", &[], ""),
+            (
+                "POST",
+                "/",
+                &[
+                    ("next-action", "7f3a9c"),
+                    ("content-type", "text/plain;charset=UTF-8"),
+                ],
+                "[\"$K1\",{\"name\":\"Ali\"}]",
+            ),
+            ("GET", "/@id/__vite-browser-external:fs", &[], ""),
+            (
+                "GET",
+                "/@id/__vite-optional-peer-dep:@vue/compiler-sfc:vite",
+                &[],
+                "",
+            ),
+            ("GET", "/(S(abcdefghij0123456789))/default.aspx", &[], ""),
+            ("GET", "/blog/%E2%80%9Cquoted%E2%80%9D-title", &[], ""),
         ];
         for (m, uri, h, body) in benign {
             let got = hits(&e, m, uri, h, body);
