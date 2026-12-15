@@ -310,7 +310,7 @@ fn inspect(
         Some(p) => Config::load(&p)?,
         None => Config::default(),
     };
-    let engine = denali::detect::Engine::new(&cfg.detect);
+    let engine = denali::detect::Engine::for_config(&cfg);
     let uri: http::Uri = target.parse()?;
     let m: http::Method = method.parse()?;
     let mut hm = http::HeaderMap::new();

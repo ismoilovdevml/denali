@@ -904,10 +904,12 @@ mod tests {
         let mut h = http::HeaderMap::new();
         h.insert("host", "app.example.com".parse().unwrap());
         for (k, v) in headers {
-            h.append(
-                http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-                v.parse().unwrap(),
-            );
+            let name = http::header::HeaderName::from_bytes(k.as_bytes()).unwrap();
+            if name == http::header::HOST {
+                h.insert(name, v.parse().unwrap());
+            } else {
+                h.append(name, v.parse().unwrap());
+            }
         }
         let req = ReqView {
             client_ip: "203.0.113.7".parse().unwrap(),
@@ -1462,6 +1464,33 @@ mod tests {
             let got = hits(&e, m, uri, h, body);
             assert!(got.is_empty(), "{m} {uri} -> {got:?}");
         }
+    }
+
+    #[test]
+    fn route_packs_replace_the_global_list() {
+        let cfg = crate::config::Config::parse(concat!(
+            "[server]\nupstream = \"http://a:1\"\n[detect]\npacks = [\"edge\"]\n",
+            "[[route]]\nhosts = [\"sp.test\"]\nupstream = \"http://b:1\"\npacks = [\"sharepoint\"]\n",
+            "[[route]]\nhosts = [\"*.off.test\"]\nupstream = \"http://c:1\"\npacks = []\n",
+            "[[route]]\nhosts = [\"plain.test\"]\nupstream = \"http://d:1\"\n",
+        ))
+        .unwrap();
+        let e = Engine::for_config(&cfg);
+        let shell = "/_layouts/15/spinstall0.aspx";
+        let f5 = "/mgmt/tm/util/bash";
+        let on = |host: &str, uri: &str| hits(&e, "POST", uri, &[("host", host)], "{}");
+        assert_eq!(on("SP.test:443", shell), ["vp-sp-002"]);
+        assert!(on("sp.test", f5).is_empty());
+        assert!(on("a.off.test", f5).is_empty());
+        assert_eq!(on("plain.test", f5), ["vp-edge-004"]);
+        assert_eq!(on("other.test", f5), ["vp-edge-004"]);
+        assert!(on("other.test", shell).is_empty());
+        assert!(
+            crate::config::Config::parse(
+                "[server]\nupstream = \"http://a:1\"\n[[route]]\nhosts = [\"x\"]\nupstream = \"http://b:1\"\npacks = [\"nope\"]\n"
+            )
+            .is_err()
+        );
     }
 
     #[test]

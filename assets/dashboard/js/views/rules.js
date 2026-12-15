@@ -508,7 +508,7 @@ export function render(root, ctx, params) {
       h('div', { class: 'table-wrap' }, h('table', null,
         h('thead', null, h('tr', null, ['Pack', 'Covers', 'Signatures', 'Hits', 'State'].map((t, i) => h('th', { class: i === 2 || i === 3 ? 'right' : '', text: t })))),
         h('tbody', null, (data.packs || []).map((p) => h('tr', null,
-          h('td', null, h('button', { class: 'linkbtn mono', type: 'button', title: 'Show its signatures', text: p.name, onclick: () => { search.value = `vp-${p.name === 'atlassian' ? 'atl' : p.name === 'wordpress' ? 'wp' : p.name === 'nodejs' ? 'node' : p.name}-`; draw(); } })),
+          h('td', null, h('button', { class: 'linkbtn mono', type: 'button', title: 'Show its signatures', text: p.name, onclick: () => { search.value = `vp-${({ atlassian: 'atl', wordpress: 'wp', nodejs: 'node', sharepoint: 'sp', python: 'py' })[p.name] || p.name}-`; draw(); } })),
           h('td', { class: 'small', text: p.description }),
           h('td', { class: 'right num', text: p.signatures }),
           h('td', { class: 'right num' }, p.hits ? h('button', { class: 'linkbtn', type: 'button', text: fmtInt(p.hits), onclick: () => ctx.explore({ rule: 'vp-*' }) }) : '0'),
@@ -516,7 +516,13 @@ export function render(root, ctx, params) {
             try { data = await api(`/api/detect/packs/${encodeURIComponent(p.name)}`, { method: 'PUT', json: { enabled: on } }); toast(`Pack ${p.name}: ${on ? 'on' : 'off'}`); } catch (e) { toast(e.message, true); }
             drawCatalog();
           } }), p.console != null ? h('span', { class: 'small muted', text: ' console' }) : null)))))),
-      h('p', { class: 'small muted', text: 'Each signature matches the exploit request of one CVE (endpoint plus the parameter, header or encoding it needs), so a pack is safe to keep on in front of other applications. Set [detect] packs = ["all"] to turn them on in denali.toml.' }));
+      (data.route_packs || []).length ? h('div', { class: 'col gap4' }, h('b', { class: 'small', text: 'Routes with their own packs (replace the list above for their hosts)' }),
+        h('div', { class: 'table-wrap' }, h('table', null,
+          h('thead', null, h('tr', null, ['Hosts', 'Packs'].map((t) => h('th', { text: t })))),
+          h('tbody', null, data.route_packs.map((r) => h('tr', null,
+            h('td', { class: 'mono small', text: r.hosts.join(', ') }),
+            h('td', { class: 'mono small', text: r.packs.length ? r.packs.join(', ') : 'none' }))))))) : null,
+      h('p', { class: 'small muted', text: 'Each signature matches the exploit request of one CVE (endpoint plus the parameter, header or encoding it needs), so a pack is safe to keep on in front of other applications. Set [detect] packs = ["all"] to turn them on in denali.toml, or packs = [...] on a [[route]] for its hosts only.' }));
     mount(catalogBox,
       packs,
       h('div', { class: 'row wrap between' }, h('div', null, h('h2', { text: 'Detection engine' }),

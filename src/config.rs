@@ -95,20 +95,10 @@ impl Config {
                 "[rate_store] and cluster.rate_scale = \"divide\" both scale the rate limits for the cluster: use one (rate_store counts exactly, divide only splits the limit)"
             );
         }
-        for p in &self.detect.packs {
-            if !p.eq_ignore_ascii_case("all")
-                && !crate::detect::packs::PACKS
-                    .iter()
-                    .any(|d| d.name.eq_ignore_ascii_case(p))
-            {
-                anyhow::bail!(
-                    "detect.packs: unknown pack {p:?} (known: all, {})",
-                    crate::detect::packs::PACKS
-                        .iter()
-                        .map(|d| d.name)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+        validate_packs("detect.packs", &self.detect.packs)?;
+        for (i, r) in self.routes.iter().enumerate() {
+            if let Some(p) = &r.packs {
+                validate_packs(&format!("route[{i}].packs"), p)?;
             }
         }
         crate::branding::BrandingConfig::validate(&self.branding)?;
@@ -329,6 +319,26 @@ pub(crate) fn host_glob_matches(pattern: &str, host: &str) -> bool {
 }
 
 /// `pattern` (exact or `*.suffix`) against an already normalized host.
+fn validate_packs(field: &str, packs: &[String]) -> anyhow::Result<()> {
+    for p in packs {
+        if !p.eq_ignore_ascii_case("all")
+            && !crate::detect::packs::PACKS
+                .iter()
+                .any(|d| d.name.eq_ignore_ascii_case(p))
+        {
+            anyhow::bail!(
+                "{field}: unknown pack {p:?} (known: all, {})",
+                crate::detect::packs::PACKS
+                    .iter()
+                    .map(|d| d.name)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
     let p = crate::net::host::normalized_host(pattern);
     if let Some(suffix) = p.strip_prefix("*.") {
@@ -704,6 +714,11 @@ pub struct RouteConfig {
     /// entry (file or console) wins over it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<Mode>,
+    /// Managed rule packs for these hosts, in place of `detect.packs`: the Java signatures in
+    /// front of the Java application, the SharePoint ones in front of SharePoint. `[]` turns
+    /// packs off here; unset = `detect.packs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packs: Option<Vec<String>>,
 }
 
 #[cfg(test)]

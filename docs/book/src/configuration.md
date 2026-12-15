@@ -119,6 +119,7 @@ it follows the largest `inspect_body_bytes` here, so compressed bodies get the s
 | `upstream` | required | One URL or a list (round-robin with health checks). |
 | `upstream_http2` | unset | Overrides `server.upstream_http2` for this route. |
 | `upstream_timeout_secs`, `upstream_total_timeout_secs` | unset | Override the server's timeouts for these hosts: a long report export, a fast API. |
+| `packs` | unset | Managed rule packs for these hosts in place of `detect.packs`: `["java"]` in front of the Java application, `["sharepoint", "dotnet"]` in front of SharePoint. `[]` turns packs off here; unset = `detect.packs`. Console pack switches change `detect.packs` only. |
 | `mode` | unset | `"block"` or `"monitor"` for these hosts; unset = `waf.mode`. A matching `waf.host_mode` entry (file or console) wins over it. |
 
 ## `[waf]`

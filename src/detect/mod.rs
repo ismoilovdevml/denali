@@ -715,6 +715,9 @@ pub struct Engine {
     cfg: DetectConfig,
     /// Signatures of the enabled managed packs.
     packs: packs::Packs,
+    /// `[[route]]` hosts in order, with the route's own packs when it sets them. Empty when no
+    /// route does.
+    route_packs: Vec<(Vec<String>, Option<packs::Packs>)>,
     /// Indexed by `Rule as usize`.
     enabled: Vec<bool>,
     exclusions: Vec<CompiledExclusion>,
@@ -731,6 +734,39 @@ pub struct Engine {
 }
 
 impl Engine {
+    /// The engine for a whole configuration: `detect` plus the packs routes set for their hosts.
+    pub fn for_config(cfg: &crate::config::Config) -> Self {
+        let mut e = Self::new(&cfg.detect);
+        if cfg.routes.iter().any(|r| r.packs.is_some()) {
+            e.route_packs = cfg
+                .routes
+                .iter()
+                .map(|r| {
+                    let packs = r
+                        .packs
+                        .as_ref()
+                        .map(|p| packs::Packs::new(p, &cfg.detect.disabled_rules));
+                    (r.hosts.clone(), packs)
+                })
+                .collect();
+        }
+        e
+    }
+
+    /// The packs that apply to this Host: those of the first route serving it, when it sets
+    /// its own.
+    fn packs_for(&self, host: &str) -> &packs::Packs {
+        if self.route_packs.is_empty() {
+            return &self.packs;
+        }
+        let h = crate::net::host::normalized_host(host);
+        self.route_packs
+            .iter()
+            .find(|(hosts, _)| hosts.iter().any(|x| crate::config::host_matches(x, &h)))
+            .and_then(|(_, p)| p.as_ref())
+            .unwrap_or(&self.packs)
+    }
+
     pub fn new(cfg: &DetectConfig) -> Self {
         let paranoia = cfg.paranoia.clamp(1, 4);
         let enabled = Rule::ALL
@@ -773,6 +809,7 @@ impl Engine {
             },
             enabled,
             packs: packs::Packs::new(&cfg.packs, &cfg.disabled_rules),
+            route_packs: Vec::new(),
             exclusions: cfg.exclusion.iter().map(CompiledExclusion::new).collect(),
             uploads: upload::Uploads::new(&cfg.upload_block_extensions, &cfg.upload_dirs),
             llm_paths: cfg
@@ -937,7 +974,8 @@ impl Engine {
             );
         }
         self.upload_checks(&ctx, &path, &collected, &mut findings);
-        if !self.packs.is_empty() {
+        let packs = self.packs_for(req.host());
+        if !packs.is_empty() {
             let raw = normalize::percent_decode(req.path.as_bytes(), false);
             let once = String::from_utf8_lossy(&raw);
             // Path parameters removed from every segment, dot segments kept (traversal signatures
@@ -952,7 +990,7 @@ impl Engine {
             } else {
                 once
             };
-            for f in self.packs.check(req, &once, &collected) {
+            for f in packs.check(req, &once, &collected) {
                 if !ctx
                     .excl
                     .iter()

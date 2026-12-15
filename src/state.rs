@@ -107,7 +107,7 @@ impl AppState {
         };
         let mut cfg = base.clone();
         overrides.apply(&mut cfg);
-        let detect = detect::Engine::new(&cfg.detect);
+        let detect = detect::Engine::for_config(&cfg);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
         let apisec = crate::apisec::ApiSec::compile(&cfg.api)?;
         let dlp = crate::dlp::Dlp::compile(&cfg.dlp)?;
@@ -396,7 +396,7 @@ impl AppState {
         self.geo.store(Arc::new(geo));
         self.audit.configure_scopes(&cfg);
         self.detect
-            .store(Arc::new(detect::Engine::new(&cfg.detect)));
+            .store(Arc::new(detect::Engine::for_config(&cfg)));
         self.rules.store(Arc::new(rules));
         self.apisec.store(Arc::new(apisec));
         self.dlp.store(Arc::new(dlp));
@@ -558,7 +558,7 @@ impl AppState {
             || guard.packs != next.packs
         {
             self.detect
-                .store(Arc::new(detect::Engine::new(&cfg.detect)));
+                .store(Arc::new(detect::Engine::for_config(&cfg)));
         }
         self.rules.store(Arc::new(rules));
         self.bot.reconfigure(&self.effective_bot(&cfg.bot));

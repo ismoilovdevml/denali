@@ -623,6 +623,10 @@ pub fn rules(st: &AppState) -> Value {
                 "console": st.overrides.lock().packs.get(p.name),
             })
         }).collect::<Vec<_>>(),
+        "route_packs": cfg.routes.iter().filter_map(|r| r.packs.as_ref().map(|p| json!({
+            "hosts": r.hosts,
+            "packs": p,
+        }))).collect::<Vec<_>>(),
         "custom": custom,
         "rate_limits": {
             "enabled": b.enabled && b.rate_limit_enabled,

@@ -170,6 +170,7 @@ async fn host_cap_and_off_switch() {
             upstream_timeout_secs: None,
             upstream_total_timeout_secs: None,
             mode: None,
+            packs: None,
         }];
     })
     .await;
