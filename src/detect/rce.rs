@@ -605,6 +605,41 @@ fn skip_space(b: &[u8], mut i: usize) -> (usize, bool) {
     (i, i > start)
 }
 
+/// Shell glob `pat` (`?`, `*`, `[...]` as any one character) against `name`.
+fn shell_glob(pat: &[u8], name: &[u8]) -> bool {
+    match pat.split_first() {
+        None => name.is_empty(),
+        Some((b'*', rest)) => (0..=name.len()).any(|i| shell_glob(rest, &name[i..])),
+        Some((b'?', rest)) => !name.is_empty() && shell_glob(rest, &name[1..]),
+        Some((b'[', rest)) => match rest.iter().position(|c| *c == b']') {
+            Some(close) if !name.is_empty() => {
+                let set = &rest[..close];
+                let neg = set.first().is_some_and(|c| matches!(c, b'!' | b'^'));
+                let hit = set.contains(&name[0]);
+                (hit != neg) && shell_glob(&rest[close + 1..], &name[1..])
+            }
+            _ => false,
+        },
+        Some((c, rest)) => name.first() == Some(c) && shell_glob(rest, &name[1..]),
+    }
+}
+
+/// A command name spelled with shell wildcards (`c?t`, `/b?n/w*ami`): the known command it
+/// expands to, if one does. At least one literal letter is needed (`???` names nothing).
+fn glob_command(name: &str) -> Option<&'static str> {
+    if name.len() > 16
+        || !name.bytes().any(|c| matches!(c, b'?' | b'*' | b'['))
+        || !name.bytes().any(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    STRONG
+        .iter()
+        .chain(ARGCMD.iter())
+        .find(|c| c.len() > 1 && shell_glob(name.as_bytes(), c.as_bytes()))
+        .copied()
+}
+
 /// Read a command word starting at `i`; returns (basename without quotes/escapes, end).
 fn read_command(b: &[u8], i: usize) -> (String, usize) {
     let mut j = i;
@@ -612,7 +647,21 @@ fn read_command(b: &[u8], i: usize) -> (String, usize) {
         && (b[j].is_ascii_alphanumeric()
             || matches!(
                 b[j],
-                b'_' | b'.' | b'/' | b'\\' | b'\'' | b'"' | b'-' | b':'
+                b'_' | b'.'
+                    | b'/'
+                    | b'\\'
+                    | b'\''
+                    | b'"'
+                    | b'-'
+                    | b':'
+                    | b'?'
+                    | b'*'
+                    | b'['
+                    | b']'
+                    | b'$'
+                    | b'@'
+                    | b'{'
+                    | b'}'
             ))
     {
         // Stop at a quote that is followed by whitespace (end of a quoted token).
@@ -632,8 +681,39 @@ fn read_command(b: &[u8], i: usize) -> (String, usize) {
         .chars()
         .filter(|c| !matches!(c, '\'' | '"' | '\\'))
         .collect();
+    // Empty expansions inside a word (`u$@name`, `who$1ami`, `ca$*t`) vanish in the shell.
+    let name = strip_empty_expansions(&name);
     let name = name.strip_suffix(".exe").unwrap_or(&name).to_string();
+    if let Some(cmd) = glob_command(&name) {
+        return (cmd.to_string(), j);
+    }
     (name, j)
+}
+
+/// Remove `$@`, `$*`, `$0`-`$9` and `${}` from a word: they expand to nothing in a fresh shell.
+fn strip_empty_expansions(s: &str) -> String {
+    if !s.contains('$') {
+        return s.to_string();
+    }
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'$'
+            && i + 1 < b.len()
+            && (matches!(b[i + 1], b'@' | b'*') || b[i + 1].is_ascii_digit())
+        {
+            i += 2;
+            continue;
+        }
+        if b[i] == b'$' && b.get(i + 1) == Some(&b'{') && b.get(i + 2) == Some(&b'}') {
+            i += 3;
+            continue;
+        }
+        out.push(b[i] as char);
+        i += 1;
+    }
+    out
 }
 
 /// `x.attacker.example`, `10.0.0.1`: hostname-shaped argument for network commands.
@@ -706,14 +786,20 @@ fn shell_commands(lower: &str, out: &mut Vec<Hit>) {
     let mut i = 0;
     while i < b.len() {
         let c = b[i];
-        let is_meta = matches!(c, b';' | b'|' | b'&') || matches!(c, b'\n' | b'\r') && i < lead;
+        // A line break also starts a command when the next line begins with an absolute path
+        // (`127.0.0.1%0a/bin/cat …`): prose lines do not start with `/`.
+        let is_meta = matches!(c, b';' | b'|' | b'&')
+            || matches!(c, b'\n' | b'\r') && (i < lead || b.get(i + 1).is_some_and(|n| *n == b'/'));
         if !is_meta {
             if i < lead {
                 i += 1;
             } else {
-                match memchr::memchr3(b';', b'|', b'&', &b[i..]) {
-                    Some(p) => i += p,
-                    None => break,
+                let next_nl =
+                    memchr::memchr(b'\n', &b[i..]).filter(|p| b.get(i + p + 1) == Some(&b'/'));
+                match (memchr::memchr3(b';', b'|', b'&', &b[i..]), next_nl) {
+                    (Some(p), Some(q)) => i += p.min(q),
+                    (Some(p), None) | (None, Some(p)) => i += p,
+                    (None, None) => break,
                 }
             }
             continue;
@@ -974,5 +1060,42 @@ mod tests {
         ] {
             assert!(ids(p).is_empty(), "FP on {p}: {:?}", ids(p));
         }
+    }
+}
+
+#[cfg(test)]
+mod obfuscation_tests {
+    use super::*;
+
+    fn hit(s: &str) -> bool {
+        let mut h = Vec::new();
+        shell_commands(&s.to_ascii_lowercase(), &mut h);
+        !h.is_empty()
+    }
+
+    #[test]
+    fn wildcards_empty_expansions_and_line_breaks() {
+        for s in [
+            "127.0.0.1;/b?n/c?t /e?c/p?sswd",
+            "127.0.0.1\n/b?n/c?t /etc/passwd",
+            ";/???/??t /etc/passwd",
+            ";u$@name -a",
+            ";who$1ami",
+            ";w*ami",
+            ";ca${}t /etc/shadow",
+        ] {
+            assert!(hit(s), "{s:?}");
+        }
+        for s in [
+            "Requirements:\nPython 3.12",
+            "what? is this; c?",
+            "price $10; see /docs/faq",
+            "/usr/share/doc\n/home/user",
+            "a; ???",
+        ] {
+            assert!(!hit(s), "{s:?}");
+        }
+        assert_eq!(glob_command("c?t"), Some("cat"));
+        assert_eq!(glob_command("???"), None);
     }
 }
