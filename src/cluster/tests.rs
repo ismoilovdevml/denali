@@ -776,13 +776,23 @@ async fn listening_node(
     name: &str,
     edit: impl FnOnce(&mut Config),
 ) -> (Arc<AppState>, Arc<Cluster>, SocketAddr) {
-    let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
-    let mut cfg = base_cfg(name, vec!["http://127.0.0.1:1".into()]);
-    cfg.cluster.listen = Some(addr.to_string());
-    edit(&mut cfg);
-    let st = AppState::new(cfg, None).unwrap();
-    let c = Cluster::start(st.clone()).await.unwrap().unwrap();
-    (st, c, addr)
+    // free_port() picks a port that another test may bind before this node does: try again with a
+    // fresh one instead of failing on the race.
+    let mut base = base_cfg(name, vec!["http://127.0.0.1:1".into()]);
+    edit(&mut base);
+    let mut last = None;
+    for _ in 0..5 {
+        let addr: SocketAddr = format!("127.0.0.1:{}", free_port()).parse().unwrap();
+        let mut cfg = base.clone();
+        cfg.cluster.listen = Some(addr.to_string());
+        let st = AppState::new(cfg, None).unwrap();
+        match Cluster::start(st.clone()).await {
+            Ok(Some(c)) => return (st, c, addr),
+            Ok(None) => panic!("cluster not enabled"),
+            Err(e) => last = Some(e),
+        }
+    }
+    panic!("no free port for the cluster listener: {last:?}")
 }
 
 /// An authenticated `GET /cluster/v1/status` on a new keep-alive connection; the connection
