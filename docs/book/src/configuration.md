@@ -222,7 +222,7 @@ paths = ["/api/*/accounts/*", "/api/*/cards/*", "/api/*/customers/*"]
 | `exclusion` | `[]` | Per-path false-positive tuning, see `[[detect.exclusion]]`. |
 | `upload_block_extensions` | `["php", "php3", "php4", "php5", "php6", "php7", "php8", "phtml", "phar", "pht", "phps", "pgif", "shtml", "htaccess", "jsp", "jspx", "jspf", "jsw", "jsv", "asp", "aspx", "ashx", "asmx", "asa", "cer", "cdx", "cgi", "pl", "war"]` | Multipart file names with any of these extensions are blocked (`upload-001`); double extensions (`x.php.jpg`) and NUL / `;` / `::$DATA` / trailing-dot tricks are unwrapped. The default lists types a web server runs from an upload directory. `py`, `sh` and `jar` are not in it (ordinary attachments on developer, LMS and support portals); to block them again, repeat the list with them added, e.g. `upload_block_extensions = ["php", ..., "war", "py", "sh", "jar"]`. Web-shell content in an upload (`rce-*`) is checked whatever the extension. |
 | `upload_dirs` | `["/uploads/", "/upload/", "/files/", "/images/", "/static/", "/media/", "/wp-content/uploads/"]` | Directories that hold user files: requesting a server-side script there is blocked (`upload-002`). |
-| `packs` | `[]` | Managed rule packs to turn on: `java`, `atlassian`, `php`, `wordpress`, `drupal`, `nodejs`, `dotnet`, `edge`, `apache`, `bitrix`, `devops`, `web`, or `all`. |
+| `packs` | `[]` | Managed rule packs to turn on: `java`, `atlassian`, `php`, `wordpress`, `drupal`, `nodejs`, `dotnet`, `sharepoint`, `python`, `edge`, `apache`, `bitrix`, `devops`, `web`, or `all`. |
 
 ### Managed rule packs
 
@@ -242,6 +242,8 @@ same product do not match, so a pack can stay on in front of applications that d
 | `drupal` | Drupalgeddon 2 render arrays |
 | `nodejs` | Next.js middleware bypass (CVE-2025-29927), React2Shell: prototype references in a Server Action payload (CVE-2025-55182), Vite `/@fs/` file read (CVE-2025-30208, CVE-2025-31125), Vite virtual-module code injection (CVE-2026-140097) |
 | `dotnet` | NemesIIS (CVE-2026-142748): a cookieless-session segment `/(X(...))/` with a line separator, curly quote or three-dot traversal, any U+2028 / U+2029 in a path, and the exploit kit's `X-NemesIIS` header |
+| `sharepoint` | ToolShell (CVE-2025-53770): `ToolPane.aspx` posted with a `SignOut.aspx` referer, and the `spinstall0.aspx` web shell; CVE-2026-50522: a serialized .NET object or a `SecurityContextToken` posted to `/_trust/` or `/_windows/` |
+| `python` | Langflow (CVE-2025-3248): code with `exec` / `eval` / `os.system` sent to `/api/v1/validate/code`; ShadowRay (CVE-2023-48022): a shell command as a Ray job `entrypoint`; the Werkzeug / Flask debugger console running code; MLflow (CVE-2023-1177): a model version sourced from a server path |
 | `edge` | Citrix ADC traversal, FortiOS traversal and auth bypass, F5 iControl bash, Ivanti Connect Secure, PAN-OS GlobalProtect SESSID, vCenter vROps upload, Workspace ONE SSTI, MOVEit, Exchange ProxyShell and ProxyLogon |
 | `apache` | Apache 2.4.49/50 encoded traversal, mod_proxy unix-socket SSRF |
 | `bitrix` | 1C-Bitrix vote module RCE (CVE-2022-27228), `restore.php` / `bitrixsetup.php` left on the site, internal directories (`/bitrix/modules/`, `php_interface`, `backup`, caches). `rk.php` and `redirect.php` are not touched. |

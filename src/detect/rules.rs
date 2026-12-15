@@ -95,6 +95,7 @@ rules! {
     UploadExtension => ("upload-001", Rce, CRITICAL, 1, "Uploaded file name with a server-side script extension (incl. double extensions, NUL, ::$DATA, trailing dots); list in detect.upload_block_extensions"),
     UploadDirScript => ("upload-002", Rce, CRITICAL, 1, "Request for a server-side script inside an upload/static directory (detect.upload_dirs)"),
     UploadBidiName => ("upload-004", Rce, CRITICAL, 1, "Right-to-left override in an uploaded file name (an executable disguised as invoice\u{202e}fdp.exe)"),
+    UploadActiveContent => ("upload-005", Xss, CRITICAL, 1, "Uploaded SVG with script, an event handler or a javascript: link: stored XSS once the image is served from the site's own origin"),
     UploadShellParam => ("upload-003", Rce, CRITICAL, 1, "Web-shell access: shell command in a cmd/c/exec/command/shell/pass parameter of a script path"),
     SsiDirective => ("ssi-001", Rce, CRITICAL, 1, "Server-side include directive (<!--#exec, <!--#include, <!--#echo ...); category rce"),
     LdapInjection => ("ldap-001", Rce, CRITICAL, 1, "LDAP filter injection (*)(|(objectclass=*)), (&(...)(!(...))), extensible match :oid:=); category rce"),
@@ -148,6 +149,7 @@ rules! {
     ProtoBadHost => ("proto-012", Protocol, CRITICAL, 1, "Host header with characters no hostname can contain"),
     ProtoAuthority => ("proto-015", Protocol, CRITICAL, 1, "Request target names another host than the Host header (HTTP/2 :authority or absolute-form URL): the WAF and the backend may route it differently"),
     ProtoCharset => ("proto-014", Protocol, CRITICAL, 1, "Body in an EBCDIC character set (ibm037, ibm500, ...): some servers decode it, which hides any payload from byte inspection"),
+    ProtoJsonDupKey => ("proto-016", Protocol, CRITICAL, 1, "JSON object repeats a key: one parser keeps the first value, another the last, so the WAF, an authorization check and the backend can each read a different value"),
     ProtoDotSegmentParam => ("proto-013", Protocol, CRITICAL, 1, "Path parameter on a dot segment (/..;/, /.;/): the Tomcat / Spring access-rule bypass"),
     MailInjection => ("mail-001", Protocol, CRITICAL, 1, "IMAP/SMTP command or mail header injection after CR/LF; category protocol"),
 

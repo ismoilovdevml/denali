@@ -927,6 +927,15 @@ impl Engine {
                 &mut findings,
             );
         }
+        if let Some(dup) = &collected.dup_key {
+            self.push(
+                &ctx,
+                Rule::ProtoJsonDupKey,
+                Location::Body("json".into()),
+                dup.clone(),
+                &mut findings,
+            );
+        }
         self.upload_checks(&ctx, &path, &collected, &mut findings);
         if !self.packs.is_empty() {
             let raw = normalize::percent_decode(req.path.as_bytes(), false);
@@ -1084,6 +1093,7 @@ impl Engine {
         if item.kind == Kind::File {
             self.rce.scan_file(&norm.text, &norm.lower, hits);
             upload::shell_content(&norm.lower, hits);
+            upload::active_content(&norm.lower, hits);
             if norm.lower.contains("<!") {
                 self.misc.xxe(&norm.lower, hits);
             }

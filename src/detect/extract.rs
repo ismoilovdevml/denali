@@ -17,7 +17,21 @@ pub const MAX_ITEMS: usize = 8192;
 const DEDUP_MAX_LEN: usize = 4096;
 /// JSON nesting reported as an anomaly (values past it are still extracted: the scanner is flat).
 pub const MAX_JSON_DEPTH: usize = 64;
+/// Bytes of an uploaded file inspected at each end: the first and the last 64 KiB. Padding a web
+/// shell or a script behind megabytes of image data does not move it out of view.
 const MAX_FILE_INSPECT: usize = 64 * 1024;
+
+/// What of a file body is inspected: all of it up to twice `MAX_FILE_INSPECT`, else its head and
+/// its tail joined by a newline.
+fn file_window(c: &[u8]) -> Cow<'_, str> {
+    if c.len() <= 2 * MAX_FILE_INSPECT {
+        return String::from_utf8_lossy(c);
+    }
+    let mut s = String::from_utf8_lossy(&c[..MAX_FILE_INSPECT]).into_owned();
+    s.push('\n');
+    s.push_str(&String::from_utf8_lossy(&c[c.len() - MAX_FILE_INSPECT..]));
+    Cow::Owned(s)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Source {
@@ -101,6 +115,10 @@ pub struct Collected<'a> {
     /// The body declares a character set the WAF does not read and some servers do (EBCDIC
     /// code pages): evidence for `proto-014`.
     pub charset: Option<String>,
+    /// A JSON object repeats a key (after escape decoding): parsers disagree on which value wins
+    /// (first, last, error), so an authorization layer and the backend can read different
+    /// values. Evidence for `proto-016`.
+    pub dup_key: Option<String>,
     /// Keyed (per-process random) hashes of (source, kind, name, value) already collected: bulk
     /// bodies repeat values, and each distinct one is analyzed once.
     seen: HashSet<u64>,
@@ -321,22 +339,31 @@ fn json_string<'a>(raw: &'a [u8]) -> Cow<'a, str> {
     })
 }
 
+/// Keys per JSON object compared for duplicates; bulk objects past this are not checked.
+const MAX_KEYS_TRACKED: usize = 128;
+
+struct Frame<'a> {
+    obj: bool,
+    /// Name for values at this level (the nearest key).
+    name: Cow<'a, str>,
+    keys: Vec<Cow<'a, str>>,
+}
+
 /// Streaming JSON value extraction: one linear pass, no DOM. Emits every string value (named by
 /// its nearest key, like before) and every unusual key. Lenient: a document cut by the inspect
 /// limit yields all complete strings (plus the cut one). Returns false on a syntax error, so the
 /// caller can fall back to inspecting the raw text of a malformed (non-truncated) body.
 fn scan_json<'a>(b: &'a [u8], truncated: bool, out: &mut Collected<'a>) -> bool {
-    // (is_object, name for values at this level)
-    let mut stack: Vec<(bool, Cow<'a, str>)> = Vec::with_capacity(16);
+    let mut stack: Vec<Frame<'a>> = Vec::with_capacity(16);
     let mut expect_key = false;
     let mut done = false;
     let mut ok = true;
     let mut i = 0;
     let n = b.len();
-    let name_of = |stack: &Vec<(bool, Cow<'a, str>)>| -> Cow<'a, str> {
+    let name_of = |stack: &Vec<Frame<'a>>| -> Cow<'a, str> {
         stack
             .last()
-            .map(|(_, n)| n.clone())
+            .map(|f| f.name.clone())
             .unwrap_or(Cow::Borrowed(""))
     };
     while i < n {
@@ -352,7 +379,11 @@ fn scan_json<'a>(b: &'a [u8], truncated: bool, out: &mut Collected<'a>) -> bool 
             }
             b'{' | b'[' => {
                 let name = name_of(&stack);
-                stack.push((c == b'{', name));
+                stack.push(Frame {
+                    obj: c == b'{',
+                    name,
+                    keys: Vec::new(),
+                });
                 expect_key = c == b'{';
                 if stack.len() > MAX_JSON_DEPTH {
                     out.flag(format!("JSON nested deeper than {MAX_JSON_DEPTH}"));
@@ -361,7 +392,7 @@ fn scan_json<'a>(b: &'a [u8], truncated: bool, out: &mut Collected<'a>) -> bool 
             }
             b'}' | b']' => {
                 match stack.pop() {
-                    Some((obj, _)) if obj == (c == b'}') => {}
+                    Some(f) if f.obj == (c == b'}') => {}
                     _ => {
                         ok = false;
                         break;
@@ -372,7 +403,7 @@ fn scan_json<'a>(b: &'a [u8], truncated: bool, out: &mut Collected<'a>) -> bool 
                 i += 1;
             }
             b',' => {
-                expect_key = matches!(stack.last(), Some((true, _)));
+                expect_key = matches!(stack.last(), Some(f) if f.obj);
                 i += 1;
             }
             b':' => {
@@ -397,7 +428,7 @@ fn scan_json<'a>(b: &'a [u8], truncated: bool, out: &mut Collected<'a>) -> bool 
                     }
                 };
                 let s = json_string(raw);
-                if expect_key && matches!(stack.last(), Some((true, _))) {
+                if expect_key && matches!(stack.last(), Some(f) if f.obj) {
                     if !plain_key(&s)
                         && !push(
                             out,
@@ -412,7 +443,16 @@ fn scan_json<'a>(b: &'a [u8], truncated: bool, out: &mut Collected<'a>) -> bool 
                         return true;
                     }
                     if let Some(top) = stack.last_mut() {
-                        top.1 = s;
+                        if top.keys.len() < MAX_KEYS_TRACKED {
+                            if out.dup_key.is_none() && top.keys.contains(&s) {
+                                out.dup_key = Some(format!(
+                                    "\"{}\" twice in one object",
+                                    s.chars().take(64).collect::<String>()
+                                ));
+                            }
+                            top.keys.push(s.clone());
+                        }
+                        top.name = s;
                     }
                     expect_key = false;
                 } else {
@@ -571,14 +611,13 @@ fn parse_multipart<'a>(body: &'a [u8], ct: &str, truncated: bool, out: &mut Coll
                         },
                     );
                 }
-                let c = &content[..content.len().min(MAX_FILE_INSPECT)];
                 push(
                     out,
                     Item {
                         source: Source::Body,
                         name: Cow::Owned(name),
                         kind: Kind::File,
-                        value: String::from_utf8_lossy(c),
+                        value: file_window(content),
                     },
                 );
             }
@@ -829,7 +868,7 @@ fn parse_typed<'a>(
                     source: Source::Body,
                     name: Cow::Borrowed(""),
                     kind: Kind::File,
-                    value: String::from_utf8_lossy(&body[..body.len().min(MAX_FILE_INSPECT)]),
+                    value: file_window(body),
                 },
             );
         }
@@ -1228,6 +1267,22 @@ mod tests {
             .map(|i| (i.name.to_string(), i.value.to_string(), i.kind == Kind::Key))
             .collect();
         (ok, v, out.overflow)
+    }
+
+    #[test]
+    fn json_duplicate_keys() {
+        let dup = |doc: &str| {
+            let mut out = Collected::default();
+            scan_json(doc.as_bytes(), false, &mut out);
+            out.dup_key
+        };
+        assert!(dup(r#"{"role":"user","role":"admin"}"#).is_some());
+        // Escapes decode to the same key.
+        assert!(dup(r#"{"role":"user","rol\u0065":"admin"}"#).is_some());
+        assert!(dup(r#"{"a":{"id":1},"b":{"id":2}}"#).is_none());
+        assert!(dup(r#"[{"id":1},{"id":2}]"#).is_none());
+        assert!(dup(r#"{"id":"1","ID":"2"}"#).is_none());
+        assert!(dup(r#"{"a":{"x":1,"x":2}}"#).is_some());
     }
 
     #[test]
