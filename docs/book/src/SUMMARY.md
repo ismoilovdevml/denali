@@ -14,6 +14,8 @@
 - [TLS](tls.md)
 - [Kubernetes and Helm](kubernetes.md)
 - [Cluster (several nodes)](cluster.md)
+- [High load](high-load.md)
+- [Rolling out at a bank or an enterprise](enterprise-rollout.md)
 
 # Operating
 

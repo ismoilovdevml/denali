@@ -1,0 +1,69 @@
+    Finished `release` profile [optimized] target(s) in 6m 58s
+denali 0.4.5
+denali 0.4.5
+######## perf v045
+[17:40:41] == 1. protocols at fixed rates
+http/1.1 rate=1000           rps=     1000 p50=  0.233ms p99=  0.514ms p99.9=  1.348ms ok=1.0000
+https h1 rate=1000           rps=     1000 p50=  0.258ms p99=  0.550ms p99.9=  5.447ms ok=1.0000
+https h2 rate=1000           rps=     1019 p50=  0.317ms p99=  0.588ms p99.9=  4.140ms ok=1.0000
+http/1.1 rate=10000          rps=     9999 p50=  0.309ms p99=  0.774ms p99.9=  1.388ms ok=1.0000
+https h1 rate=10000          rps=     9998 p50=  0.343ms p99=  1.379ms p99.9=  7.986ms ok=1.0000
+https h2 rate=10000          rps=    10009 p50=  0.436ms p99=  8.248ms p99.9= 41.284ms ok=1.0000
+http/1.1 rate=0              rps=    54406 p50=  2.304ms p99=  4.204ms p99.9=  5.546ms ok=1.0000
+https h1 rate=0              rps=    48627 p50=  2.583ms p99=  4.546ms p99.9=  5.648ms ok=1.0000
+https h2 rate=0              rps=    48827 p50= 20.978ms p99= 35.308ms p99.9= 42.861ms ok=1.0000
+[17:43:43] == 2. small GETs while 40 clients POST 512 KiB
+GET alone 2k rps             rps=     2000 p50=  0.271ms p99=  0.628ms p99.9=  1.362ms ok=1.0000
+GET under 40x512KiB POST     rps=     2000 p50=  0.313ms p99=  5.350ms p99.9=  7.916ms ok=1.0000
+######## perf head
+[17:44:44] == 1. protocols at fixed rates
+http/1.1 rate=1000           rps=     1000 p50=  0.270ms p99=  1.062ms p99.9=  6.297ms ok=1.0000
+https h1 rate=1000           rps=     1000 p50=  0.266ms p99=  0.722ms p99.9= 10.927ms ok=1.0000
+https h2 rate=1000           rps=     1019 p50=  0.328ms p99=  0.641ms p99.9=  4.650ms ok=1.0000
+http/1.1 rate=10000          rps=     9999 p50=  0.314ms p99=  0.789ms p99.9=  1.502ms ok=1.0000
+https h1 rate=10000          rps=     9999 p50=  0.358ms p99=  1.617ms p99.9=  6.540ms ok=1.0000
+https h2 rate=10000          rps=    10019 p50=  0.408ms p99=  1.161ms p99.9= 32.140ms ok=1.0000
+http/1.1 rate=0              rps=    56839 p50=  2.219ms p99=  3.885ms p99.9=  5.133ms ok=1.0000
+https h1 rate=0              rps=    47841 p50=  2.613ms p99=  4.810ms p99.9=  7.283ms ok=1.0000
+https h2 rate=0              rps=    49093 p50= 20.862ms p99= 35.216ms p99.9= 41.954ms ok=1.0000
+[17:47:46] == 2. small GETs while 40 clients POST 512 KiB
+GET alone 2k rps             rps=     2000 p50=  0.252ms p99=  0.496ms p99.9=  1.059ms ok=1.0000
+GET under 40x512KiB POST     rps=     2000 p50=  0.245ms p99=  1.755ms p99.9=  4.328ms ok=1.0000
+######## perf v045b
+[17:48:47] == 1. protocols at fixed rates
+http/1.1 rate=1000           rps=     1000 p50=  0.227ms p99=  0.457ms p99.9=  1.069ms ok=1.0000
+https h1 rate=1000           rps=     1000 p50=  0.270ms p99=  0.821ms p99.9=  6.833ms ok=1.0000
+https h2 rate=1000           rps=     1019 p50=  0.322ms p99=  0.672ms p99.9=  8.948ms ok=1.0000
+http/1.1 rate=10000          rps=     9999 p50=  0.316ms p99=  1.093ms p99.9=  4.773ms ok=1.0000
+https h1 rate=10000          rps=     9999 p50=  0.369ms p99=  4.003ms p99.9=  9.945ms ok=1.0000
+https h2 rate=10000          rps=    10020 p50=  0.422ms p99=  6.271ms p99.9= 48.440ms ok=1.0000
+http/1.1 rate=0              rps=    55824 p50=  2.260ms p99=  3.916ms p99.9=  4.786ms ok=1.0000
+https h1 rate=0              rps=    48253 p50=  2.604ms p99=  4.577ms p99.9=  5.565ms ok=1.0000
+https h2 rate=0              rps=    49980 p50= 20.509ms p99= 34.321ms p99.9= 39.572ms ok=1.0000
+[17:51:49] == 2. small GETs while 40 clients POST 512 KiB
+GET alone 2k rps             rps=     2000 p50=  0.255ms p99=  0.495ms p99.9=  1.047ms ok=1.0000
+GET under 40x512KiB POST     rps=     2000 p50=  0.247ms p99=  0.522ms p99.9=  1.017ms ok=1.0000
+######## perf headb
+[17:52:50] == 1. protocols at fixed rates
+http/1.1 rate=1000           rps=     1000 p50=  0.215ms p99=  0.428ms p99.9=  0.876ms ok=1.0000
+https h1 rate=1000           rps=     1000 p50=  0.248ms p99=  0.534ms p99.9=  7.931ms ok=1.0000
+https h2 rate=1000           rps=     1001 p50=  0.313ms p99=  0.597ms p99.9=  4.341ms ok=1.0000
+http/1.1 rate=10000          rps=    10000 p50=  0.294ms p99=  0.639ms p99.9=  1.144ms ok=1.0000
+https h1 rate=10000          rps=     9999 p50=  0.397ms p99=  2.248ms p99.9=  5.187ms ok=1.0000
+https h2 rate=10000          rps=    10018 p50=  0.401ms p99=  1.019ms p99.9= 27.021ms ok=1.0000
+http/1.1 rate=0              rps=    49649 p50=  2.493ms p99=  4.919ms p99.9=  6.427ms ok=1.0000
+https h1 rate=0              rps=    47505 p50=  2.646ms p99=  4.647ms p99.9=  5.566ms ok=1.0000
+https h2 rate=0              rps=    48968 p50= 20.851ms p99= 35.546ms p99.9= 45.145ms ok=1.0000
+[17:55:52] == 2. small GETs while 40 clients POST 512 KiB
+GET alone 2k rps             rps=     2000 p50=  0.274ms p99=  0.606ms p99.9=  1.500ms ok=1.0000
+GET under 40x512KiB POST     rps=     2000 p50=  0.242ms p99=  0.554ms p99.9=  0.994ms ok=1.0000
+######## datasets head PL1
+│ API Security         │ 100.00%                       │ n/a                          │ 100.00% │
+│ Application Security │ 99.85%                        │ 100.00%                      │ 99.93%  │
+│                      │                               │                        Score │  99.97% │
+检出率: 92.71% (恶意样本总数: 658 , 正确拦截: 610 , 漏报放行: 48)
+误报率: 0.04% (正常样本总数: 33219 , 正确放行: 33206 , 误报拦截: 13)
+准确率: 99.82% (正确拦截 + 正确放行）/样本总数 
+平均耗时: 0.76毫秒
+DATASETS_DONE
+BENCH_DONE

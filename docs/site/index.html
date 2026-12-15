@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Denali: a self-hosted web application firewall</title>
+<meta name="description" content="A fast, self-hosted web application firewall in one Rust binary: injection attacks, scanners, credential stuffing, object enumeration and AI crawlers, with a live console and a tamper-evident audit log.">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; base-uri 'none'; form-action 'none'">
+<style>
+:root{--bg:#0b0f17;--panel:#111827;--line:#1f2937;--ink:#e5e7eb;--muted:#9ca3af;--accent:#38bdf8;--good:#34d399}
+@media (prefers-color-scheme:light){:root{--bg:#f8fafc;--panel:#fff;--line:#e2e8f0;--ink:#0f172a;--muted:#475569;--accent:#0369a1;--good:#047857}}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.6 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink)}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:1080px;margin:0 auto;padding:0 20px}
+header{border-bottom:1px solid var(--line)}
+nav{display:flex;align-items:center;justify-content:space-between;height:60px}
+nav b{font-size:18px;letter-spacing:.3px}
+nav span a{margin-left:20px;color:var(--muted)}
+.hero{padding:64px 0 40px}
+.hero h1{font-size:clamp(30px,5vw,48px);line-height:1.15;margin:0 0 16px;max-width:820px}
+.hero p{font-size:19px;color:var(--muted);max-width:760px;margin:0 0 28px}
+.cta{display:flex;flex-wrap:wrap;gap:12px}
+.btn{display:inline-block;padding:11px 18px;border-radius:9px;border:1px solid var(--line);font-weight:600;color:var(--ink)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#04121c}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto;font:14px/1.5 ui-monospace,SFMono-Regular,Menlo,monospace;margin:0}
+.shot{margin:40px 0 8px;border:1px solid var(--line);border-radius:12px;width:100%;height:auto;display:block}
+.cap{color:var(--muted);font-size:14px;margin:0 0 48px}
+h2{font-size:26px;margin:56px 0 18px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:18px}
+.card h3{margin:0 0 6px;font-size:16px}
+.card p{margin:0;color:var(--muted);font-size:15px}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th,td{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line)}
+th{color:var(--muted);font-weight:600}
+td.n{font-variant-numeric:tabular-nums;white-space:nowrap}
+.note{color:var(--muted);font-size:14px;margin-top:10px}
+footer{border-top:1px solid var(--line);margin-top:72px;padding:28px 0;color:var(--muted);font-size:14px}
+</style>
+</head>
+<body>
+<header><div class="wrap"><nav><b>Denali</b><span><a href="introduction.html">Documentation</a><a href="benchmarks.html">Benchmarks</a><a href="https://github.com/ismoilovdevml/denali/releases">Releases</a><a href="https://github.com/ismoilovdevml/denali">GitHub</a></span></nav></div></header>
+<main class="wrap">
+<section class="hero">
+<h1>A self-hosted web application firewall in one Rust binary</h1>
+<p>Put it in front of one application or a few hundred sites. It stops injection attacks, scanners, credential stuffing, object enumeration and unwanted AI crawlers. Every decision shows up on a live console and goes to a tamper-evident audit log.</p>
+<div class="cta"><a class="btn primary" href="quick-start.html">Quick start</a><a class="btn" href="introduction.html">Read the documentation</a><a class="btn" href="enterprise-rollout.html">Rolling out at a bank</a></div>
+</section>
+<pre>curl -fsSL https://raw.githubusercontent.com/ismoilovdevml/denali/main/install.sh | sudo sh</pre>
+<p class="note">Installs a systemd service in monitor mode on Linux x86_64 or arm64. Also as a container image (<code>ghcr.io/ismoilovdevml/denali</code>) and a Helm chart.</p>
+<img class="shot" src="img/console-map.jpg" alt="The Denali console: live threat map, blocked requests and top rules" width="1600" height="900">
+<p class="cap">The console: live traffic, attacks on a map, the reason for every block.</p>
+
+<h2>What it stops</h2>
+<div class="grid">
+<div class="card"><h3>Injection and exploits</h3><p>SQL, command, template, LDAP and NoSQL injection, XSS, path traversal, SSRF, XXE, JNDI, deserialization, web shells, script in uploaded SVGs. Bodies are read the way the server reads them: JSON, multipart, XML, UTF-16, compressed.</p></div>
+<div class="card"><h3>Parser tricks</h3><p>Path parameters (<code>/admin;x=1</code>), duplicate JSON keys, a request target that names another host, EBCDIC bodies, request smuggling (Content-Length with Transfer-Encoding), oversized or slow requests.</p></div>
+<div class="card"><h3>Known CVEs, as data</h3><p>Virtual patches for exploited CVEs in Java, .NET, SharePoint, Node.js, PHP, Python AI stacks, VPN gateways and 1C-Bitrix. New ones arrive as signed rule bundles, without a new binary.</p></div>
+<div class="card"><h3>Automated attackers</h3><p>Scanners, attack tools rewriting their payload until it passes, browsers driven by automation, AI crawlers by policy, rate limits per path and per identity.</p></div>
+<div class="card"><h3>Account takeover</h3><p>Credential stuffing per IP and TLS fingerprint, distributed attacks on one account, replicated across a cluster.</p></div>
+<div class="card"><h3>API abuse</h3><p>Bearer tokens checked against the identity provider's keys, object enumeration (BOLA/IDOR), GraphQL limits, OpenAPI schemas, WebSocket messages.</p></div>
+<div class="card"><h3>Data leaving</h3><p>Card numbers, private keys, secrets and stack traces in responses: logged, masked or withheld. Card numbers are masked in every log.</p></div>
+<div class="card"><h3>Evidence</h3><p>A hash-chained audit log with an HMAC key, delivery to Loki, Splunk, syslog and webhooks, and a readiness view that says when a site can move from monitor to block mode.</p></div>
+</div>
+
+<h2>Measured, not claimed</h2>
+<table>
+<thead><tr><th>Payload suite (lab run, v0.2.0, same hardware)</th><th>Denali PL1</th><th>SafeLine 9.2.7</th><th>Coraza + CRS PL1</th><th>ModSecurity + CRS PL1</th></tr></thead>
+<tbody>
+<tr><td>GoTestWAF score</td><td class="n"><b>99.97%</b></td><td class="n">58.28%</td><td class="n">86.28%</td><td class="n">63.39%</td></tr>
+<tr><td>blazehttp attacks blocked</td><td class="n"><b>92.71%</b></td><td class="n">70.21%</td><td class="n">81.46%</td><td class="n">80.40%</td></tr>
+<tr><td>blazehttp benign requests blocked</td><td class="n"><b>0.04%</b></td><td class="n">0.05%</td><td class="n">20.39%</td><td class="n">18.40%</td></tr>
+</tbody>
+</table>
+<p class="note">Denali was tuned on half of the blazehttp set; on the other half it blocks 88.95% with 0.05% false positives. Method, raw output, the newer runs and where Denali falls short: <a href="benchmarks.html">Benchmarks</a>.</p>
+
+<h2>Built to run, not to babysit</h2>
+<div class="grid">
+<div class="card"><h3>One binary</h3><p>No database, no container stack. About a 10 MB download, static on Linux x86_64 and arm64.</p></div>
+<div class="card"><h3>Monitor first</h3><p>Starts in monitor mode. Per host and per route you switch to block when the readiness view shows only what you meant to stop.</p></div>
+<div class="card"><h3>Cluster</h3><p>Bans, console changes and login-attack blocks replicate between nodes. Rate limits can be shared through Valkey or Redis.</p></div>
+<div class="card"><h3>Your identity provider</h3><p>Console sign-in with OIDC or LDAP, roles per host, API tokens, and every admin action in the audit log.</p></div>
+</div>
+</main>
+<footer><div class="wrap">Denali is open source (Apache License 2.0). <a href="https://github.com/ismoilovdevml/denali">Source</a> · <a href="security.html">Security policy</a> · <a href="https://github.com/ismoilovdevml/denali/releases">Releases</a></div></footer>
+</body>
+</html>

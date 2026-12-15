@@ -9,7 +9,7 @@ const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
 
 export function render(root, ctx) {
   ctx.setHeader('Health', 'What keeps the traffic flowing: upstream servers, connections, the audit trail, SIEM delivery, data-leak protection and blocked login attacks. Refreshes every 10 seconds.');
-  const summary = h('div', { class: 'grid g-kpi' });
+  const summary = h('div', { class: 'grid g-kpi g-kpi-6' });
   const up = h('div');
   const conn = h('div');
   const audit = h('div');

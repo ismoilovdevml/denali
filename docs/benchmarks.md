@@ -1,4 +1,4 @@
-# Benchmarks (v0.2.0)
+# Benchmarks (v0.2.0; v0.5.0 against v0.4.5 below)
 
 Every number on this page comes from one lab run on 2026-12-07/08, made with the v0.2.0 release build.
 - **Raw output:** [`bench/results-v0.2/`](../bench/results-v0.2).
@@ -125,6 +125,35 @@ Each tool ran against a fresh OWASP Juice Shop and DVWA, once without a WAF and 
   - 60 minutes at 3,000 benign and 300 attack requests per second;
   - all 10,799,999 benign requests got 200 and all 1,080,000 attacks got 403;
   - resident memory settled at 184 MB after 20 minutes and grew 0.09 MB per hour in the second half.
+
+## v0.5.0 against v0.4.5
+
+Run on 2026-12-15 on the same host as above, each build twice, alternating (v0.4.5, v0.5.0,
+v0.4.5, v0.5.0). The 4-core setup and the `perf.sh` sections 1 and 2 are those above. Another
+team's container installs were running on the host at the same time, so the spread between two
+runs of one build is the noise floor. Raw output: [`bench/results-v0.5.0/`](../bench/results-v0.5.0).
+
+| 4 cores | v0.4.5 (run 1 / run 2) | v0.5.0 (run 1 / run 2) |
+|---|---|---|
+| HTTP/1.1 small GET, 10k rps p50 / p99 | 0.31 / 0.77 ms, 0.32 / 1.09 ms | 0.31 / 0.79 ms, 0.29 / 0.64 ms |
+| HTTPS HTTP/1.1, 10k rps p50 / p99 | 0.34 / 1.38 ms, 0.37 / 4.00 ms | 0.36 / 1.62 ms, 0.40 / 2.25 ms |
+| HTTPS HTTP/2, 10k rps p50 / p99 | 0.44 / 8.25 ms, 0.42 / 6.27 ms | 0.41 / 1.16 ms, 0.40 / 1.02 ms |
+| HTTP/1.1 max rps | 54,406 / 55,824 | 56,839 / 49,649 |
+| HTTPS HTTP/1.1 max rps | 48,627 / 48,253 | 47,841 / 47,505 |
+| HTTPS HTTP/2 max rps | 48,827 / 49,980 | 49,093 / 48,968 |
+| 512 KiB base64 form POST, 40 clients | 350 / 360 req/s | 359 / 363 req/s |
+| small GET p50 / p99 during those POSTs | 0.31 / 5.35 ms, 0.25 / 0.52 ms | 0.25 / 1.76 ms, 0.24 / 0.55 ms |
+
+- **Throughput and latency:** no difference beyond the noise of the host. The new checks
+  (duplicate JSON keys, both ends of uploads, packs per route) add no measurable cost on this
+  traffic. `[[jwt]]`, `[bola]` and `[bundles]` are off in this configuration, as they are by
+  default. WebSocket inspection does not touch these requests.
+- **Detection (v0.5.0, PL1):** unchanged.
+  - GoTestWAF: 99.97%.
+  - blazehttp: 92.71% of 658 attacks blocked, 0.04% of 33,219 benign requests blocked (13), the
+    same counts as v0.2.0.
+- **Not measured in this run:** WebSocket message throughput, `[[jwt]]` verification cost per
+  request, a multi-node cluster.
 
 ## SIEM delivery
 

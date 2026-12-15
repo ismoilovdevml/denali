@@ -1,0 +1,16 @@
+[server]
+listen = "127.0.0.1:29880"
+upstream = "http://127.0.0.1:29890"
+# One load-generator IP sends the 40 parallel large POSTs (builds before 0.2.1 ignore the key).
+inspect_queue_per_ip = 0
+[tls]
+listen = "127.0.0.1:29881"
+cert = "/data/denali/bench-v050/out/perf-v045/cert.pem"
+key = "/data/denali/bench-v050/out/perf-v045/key.pem"
+[audit]
+path = "/data/denali/bench-v050/out/perf-v045/audit.jsonl"
+[admin]
+enabled = false
+[bot]
+# One load-generator IP: lift per-IP limits; every other check stays on.
+rate_limit_enabled = false

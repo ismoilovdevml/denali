@@ -2,7 +2,7 @@ name: docs
 on:
   push:
     branches: [main]
-    paths: ["docs/book/**", ".github/workflows/docs.yml"]
+    paths: ["docs/book/**", "docs/site/**", ".github/workflows/docs.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +22,12 @@ jobs:
             | tar -xz -C "$HOME/.local/bin" mdbook
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - run: mdbook build docs/book
+      # The landing page replaces mdBook's copy of the first chapter (still at introduction.html).
+      - name: Landing page
+        run: |
+          cp docs/site/index.html docs/book/book/index.html
+          mkdir -p docs/book/book/img
+          cp docs/img/console-map.jpg docs/book/book/img/
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with: { path: docs/book/book }

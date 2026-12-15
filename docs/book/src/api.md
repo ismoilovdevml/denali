@@ -268,14 +268,45 @@ score 0 one minute and 5 the next: the event drawer shows it as "Bot defence now
 `proxy` (connections against the caps, the inspection pool, body counters, WebSockets, and every
 upstream target with `healthy`, `probe_down`, `ejected_for_ms` and `ejections`), `sinks` (each SIEM
 sink's sent, failed, dropped, queue and last error), `audit` and `index`, `dlp` (scope, the mode per
-detector and the buffering budget), `ato` (below), `proxy_protocol` and `upstream_tls`. The console's
-Health page shows it.
+detector and the buffering budget), `ato` (below), `bola` (settings and the identities flagged in the
+last hour), `jwt` (per `[[jwt]]` policy: keys loaded, their age, the last fetch error, and counts of
+valid, missing, bad and expired tokens), `proxy_protocol` and `upstream_tls`. `proxy` also carries
+`websocket_messages` (inspected, uninspected, flagged, connections cut). The console's Health page
+shows it.
 
 `GET /api/ato` (viewer) lists the watched login endpoints and what is blocked now: accounts under a
 distributed attack (`kind: account`, with how many IPs failed on it), and IPs and TLS fingerprints
 used for credential stuffing (`ip`, `ja4`, with how many accounts they tried). `POST /api/ato/unblock`
 with `{"kind", "value", "endpoint"?}` (operator, `manage_bans`) lifts one; it is recorded in the
 admin log.
+
+In a cluster a block made on one node, and an unblock, reach every node (`ato/` keys).
+
+## Rule bundles
+
+`GET /api/bundles` (admin, `read_config`) lists the loaded signed rule bundles (name, version, signing
+key, file and its SHA-256, signatures) and the files that were refused with the reason. `POST
+/api/bundles` with a bundle envelope as the JSON body (admin, `reload_config`, up to 4 MiB) verifies it,
+writes it to `[bundles] dir` and rebuilds the detection engine; `DELETE /api/bundles/{name}` removes
+one. All three are recorded in the admin log (a refused import too). See
+[Signed rule bundles](bundles.md).
+
+## Clients, limits and pages
+
+`GET /api/console/traffic` (viewer) returns, for `service_clients`, `path_limits`,
+`trusted_networks`, `body_overrides` and `branding`, the entries of `denali.toml` (`file`) and those
+made in the console (`console`). `PUT /api/console/{kind}/{key}` creates or replaces one console
+entry with the JSON body in the shape of the file entry (`trusted_networks`: `{"trusted": true}` or
+`false` to stop trusting a file entry); `DELETE` drops it. The key is the name (service clients,
+body overrides, branding), the path glob (path limits) or the network, percent-encoded. The whole
+configuration is validated before a change applies. Service clients, path limits and trusted
+networks need `manage_policies` (operator); body overrides and branding need `reload_config`
+(admin).
+
+`GET /api/branding/preview?host=&page=block|challenge|withheld&lang=en|uz|ru` (viewer) renders the
+page a visitor of `host` gets; `draft=` (a `[[branding]]` entry as JSON) or a `POST` body renders a
+draft instead. The answer has its own policy (styles only, no script, `frame-ancestors 'self'`) so
+the console can show it in a frame.
 
 ## Console change history
 
