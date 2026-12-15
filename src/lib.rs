@@ -6,6 +6,7 @@ pub mod apisec;
 pub mod ato;
 pub mod audit;
 pub mod auth;
+pub mod bola;
 pub mod bot;
 pub mod branding;
 pub mod cluster;

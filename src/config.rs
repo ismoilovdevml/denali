@@ -32,6 +32,8 @@ pub struct Config {
     pub dlp: crate::dlp::DlpConfig,
     /// Account-takeover and credential-stuffing detection (`[[ato.endpoint]]`).
     pub ato: crate::ato::AtoConfig,
+    /// Object enumeration (BOLA / IDOR) detection (`[bola]`).
+    pub bola: crate::bola::BolaConfig,
     /// Cluster-wide rate limits through Valkey / Redis (`[rate_store]`).
     pub rate_store: crate::ratestore::RateStoreConfig,
     /// Branded block and challenge pages per host (`[[branding]]`).

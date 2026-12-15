@@ -176,6 +176,36 @@ a **Promote now** button (`POST /api/rules/{id}/promote`) ends the stage early. 
 are in the events explorer under `rule=<id>`, so the false positives can be checked before the rule
 blocks anyone.
 
+## `[bola]`
+
+Object enumeration (BOLA / IDOR): one client walking through other people's objects with a valid
+token and a clean request (`/api/v1/accounts/10001`, `10002`, `10003` ...). No signature sees it; the
+pattern does. For each identity and route template (`/api/v1/accounts/{id}`, per host) the distinct
+ids within `window_secs` are counted, and past `max_ids` the identity is flagged
+(`bola-enumeration`) and, with `action = "block"` or `"challenge"`, stopped on that route for
+`block_secs`. Start with `action = "log"` and a `max_ids` above what your own screens load at once.
+
+```toml
+[bola]
+enabled = true
+key = "jwt_sub"                 # or header:x-api-key, cookie:SESSION, ja4, ip
+max_ids = 30
+window_secs = 300
+action = "log"                  # then challenge or block
+paths = ["/api/*/accounts/*", "/api/*/cards/*", "/api/*/customers/*"]
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `enabled` | `false` | |
+| `key` | `"jwt_sub"` | Who is counted: `jwt_sub`, `header:<name>`, `cookie:<name>`, `ja4` or `ip`. Requests without that identity are counted by IP. |
+| `max_ids` | `30` | Distinct object ids one identity may touch on one route within the window. |
+| `window_secs` | `300` | |
+| `action` | `"log"` | `log`, `challenge` or `block`. |
+| `block_secs` | `900` | How long a flagged identity stays challenged or blocked on that route. |
+| `paths` | `[]` | Path globs to watch; empty = every path with an id in it. |
+| `hosts` | `[]` | Hosts to watch; empty = every host. |
+
 ## `[detect]`
 
 | Key | Default | Meaning |

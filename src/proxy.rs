@@ -667,6 +667,25 @@ impl Proxy {
         if let Some(n) = declared_len {
             bytes_in = bytes_in.max(n);
         }
+        // Object enumeration (`[bola]`): one identity walking through other people's ids.
+        let bola = state.bola.load();
+        if bola.enabled() && !v.bypass {
+            let view = ReqView {
+                client_ip,
+                method: &parts.method,
+                uri: &uri,
+                path: &path,
+                query: &query,
+                headers: &parts.headers,
+                body: b"",
+                body_truncated: false,
+                tls: tls.as_deref(),
+            };
+            if let Some((f, a)) = bola.check(&view, &norm_path, &host, now) {
+                v.findings.push(f);
+                v.forced = Some(v.forced.map_or(a, |cur| cur.max(a)));
+            }
+        }
 
         let (mut action, score) = decide(&v.findings, v.bypass, v.forced, &cfg.waf);
         let mut monitored = false;

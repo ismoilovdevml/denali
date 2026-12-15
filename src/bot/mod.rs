@@ -96,7 +96,7 @@ impl LimitKey {
     }
 
     /// The identity of a request under this key (None = absent: the IP limit applies).
-    fn identity(&self, req: &ReqView) -> Option<String> {
+    pub(crate) fn identity(&self, req: &ReqView) -> Option<String> {
         let v = match self {
             LimitKey::Ip => return None,
             LimitKey::Header(n) => req.header(n)?.trim().to_string(),

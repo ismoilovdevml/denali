@@ -49,6 +49,8 @@ pub struct AppState {
     pub dlp: ArcSwap<crate::dlp::Dlp>,
     /// Account-takeover detection (`[[ato.endpoint]]`).
     pub ato: ArcSwap<crate::ato::Ato>,
+    /// Object enumeration detection (`[bola]`).
+    pub bola: ArcSwap<crate::bola::Bola>,
     /// Endpoints seen in the traffic (`[api] discovery`).
     pub apis: crate::apisec::discovery::Catalog,
     /// Every version of the console overrides, oldest first (see [`OverridesVersion`]).
@@ -110,6 +112,7 @@ impl AppState {
         let apisec = crate::apisec::ApiSec::compile(&cfg.api)?;
         let dlp = crate::dlp::Dlp::compile(&cfg.dlp)?;
         let ato = crate::ato::Ato::compile(&cfg.ato)?;
+        let bola = crate::bola::Bola::compile(&cfg.bola)?;
         let state_dir = crate::persist::state_dir(&cfg);
         let bot = bot::BotGuard::with_state_dir(&cfg.bot, state_dir.as_deref());
         let audit = audit::Auditor::new(&cfg.audit)?;
@@ -185,6 +188,7 @@ impl AppState {
             apisec: ArcSwap::from_pointee(apisec),
             dlp: ArcSwap::from_pointee(dlp),
             ato: ArcSwap::from_pointee(ato),
+            bola: ArcSwap::from_pointee(bola),
             apis: crate::apisec::discovery::Catalog::default(),
             history_lines: AtomicUsize::new(
                 hist_path
@@ -382,6 +386,9 @@ impl AppState {
         let ato = (cfg.ato != self.cfg.load().ato)
             .then(|| crate::ato::Ato::compile(&cfg.ato))
             .transpose()?;
+        let bola = (cfg.bola != self.cfg.load().bola)
+            .then(|| crate::bola::Bola::compile(&cfg.bola))
+            .transpose()?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         // Validate the sign-in providers before anything is swapped.
         let token = cfg.admin.resolve_token()?;
@@ -396,6 +403,9 @@ impl AppState {
         // Counts survive a reload that does not change [ato].
         if let Some(a) = ato {
             self.ato.store(Arc::new(a));
+        }
+        if let Some(b) = bola {
+            self.bola.store(Arc::new(b));
         }
         self.apis.set_capacity(if cfg.api.discovery {
             cfg.api.discovery_capacity
