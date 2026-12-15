@@ -608,11 +608,14 @@ impl Admin {
                     Ok(u) => u,
                     Err(r) => return r,
                 };
-                if st
-                    .ato
-                    .load()
-                    .unblock(&u.endpoint, &u.kind, &u.value, crate::core::now_ms())
-                {
+                let lifted =
+                    st.ato
+                        .load()
+                        .unblock(&u.endpoint, &u.kind, &u.value, crate::core::now_ms());
+                for (ep, value) in &lifted {
+                    crate::cluster::on_ato_unblock(ep, &u.kind, value);
+                }
+                if !lifted.is_empty() {
                     st.audit
                         .record_admin(
                             &actor,

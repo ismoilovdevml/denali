@@ -449,6 +449,25 @@ pub fn on_unban(ip: IpAddr) {
     }
 }
 
+/// Hook: a login endpoint blocked an account, IP or JA4 here (`crate::ato`). Never blocks.
+pub fn on_ato_block(endpoint: &str, kind: &str, value: &str, until_ms: u64, count: u32) {
+    if let Some(c) = get() {
+        c.record_ato(
+            endpoint,
+            kind,
+            value,
+            json!({ "until_ms": until_ms, "count": count }),
+        );
+    }
+}
+
+/// Hook: an operator lifted a login-attack block. Never blocks.
+pub fn on_ato_unblock(endpoint: &str, kind: &str, value: &str) {
+    if let Some(c) = get() {
+        c.record_ato(endpoint, kind, value, Value::Null);
+    }
+}
+
 /// Hook: the console overrides were saved (mode, bot policy, rules, console bans). Call it inside
 /// `AppState::update_overrides` while still holding the overrides lock, with the old and new value.
 pub fn on_overrides_saved(prev: &Overrides, next: &Overrides) {
@@ -729,6 +748,42 @@ impl Cluster {
         self.emit(vec![c]);
     }
 
+    pub fn record_ato(&self, endpoint: &str, kind: &str, value: &str, v: Value) {
+        let key = keys::ato_key(endpoint, kind, value);
+        if key.len() > 256 {
+            return; // an account name too long to replicate: the block stays on this node
+        }
+        let c = Change {
+            key,
+            value: v,
+            hlc: self.clock.tick(now_ms()),
+        };
+        self.store.lock().merge(c.clone());
+        self.emit(vec![c]);
+    }
+
+    /// Apply `ato/` entries of the store to the login-attack tracker (`only` = these keys).
+    fn apply_ato_from_store(&self, only: Option<&[String]>) {
+        let now = now_ms();
+        let entries: Vec<(String, Value)> = {
+            let s = self.store.lock();
+            s.iter()
+                .filter(|(k, _)| {
+                    k.starts_with(keys::ATO) && only.is_none_or(|o| o.iter().any(|x| x == *k))
+                })
+                .map(|(k, e)| (k.clone(), e.value.clone()))
+                .collect()
+        };
+        let ato = self.state.ato.load();
+        for (k, v) in entries {
+            let Some((ep, kind, value)) = keys::parse_ato_key(&k) else {
+                continue;
+            };
+            let (until, count) = keys::parse_ato_value(&v).unwrap_or((0, 0));
+            ato.restore(ep, kind, value, until, count, now);
+        }
+    }
+
     pub fn record_unban(&self, ip: IpAddr) {
         let c = Change {
             key: keys::ban_key(ip),
@@ -809,6 +864,7 @@ impl Cluster {
             }
         }
         self.apply_users_from_store(None);
+        self.apply_ato_from_store(None);
         // The ban table was filled from the overrides file by AppState::new; the store decides.
         let now = now_ms();
         let bans: Vec<(IpAddr, Option<crate::admin::overrides::SavedBan>)> = self
@@ -935,6 +991,7 @@ impl Cluster {
         let mut ban_ips = BTreeSet::new();
         let mut tok_keys = Vec::new();
         let mut usr_keys = Vec::new();
+        let mut ato_keys = Vec::new();
         self.stats
             .received
             .fetch_add(changes.len() as u64, Ordering::Relaxed);
@@ -977,6 +1034,9 @@ impl Cluster {
                     if key.starts_with(keys::USR) {
                         usr_keys.push(key.clone());
                     }
+                    if key.starts_with(keys::ATO) {
+                        ato_keys.push(key.clone());
+                    }
                     if let Some(ip) = key.strip_prefix(keys::BAN).and_then(|s| s.parse().ok()) {
                         ban_ips.insert(ip);
                     }
@@ -1014,6 +1074,9 @@ impl Cluster {
         }
         if !usr_keys.is_empty() {
             self.apply_users_from_store(Some(&usr_keys));
+        }
+        if !ato_keys.is_empty() {
+            self.apply_ato_from_store(Some(&ato_keys));
         }
         if !ov_keys.is_empty() && !self.apply_overrides_from_store(origin) {
             ov_keys.clear();

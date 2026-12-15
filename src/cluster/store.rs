@@ -148,7 +148,8 @@ impl Store {
         self.iter().map(|(_, e)| e.hlc.wall).max().unwrap_or(0)
     }
 
-    /// Drop tombstones older than `ttl_ms` and bans that expired more than `ban_grace_ms` ago.
+    /// Drop tombstones older than `ttl_ms`, and bans and login-attack blocks that expired more
+    /// than `ban_grace_ms` ago.
     /// Returns how many keys were removed.
     pub fn gc(&mut self, now_ms: u64, ttl_ms: u64, ban_grace_ms: u64) -> usize {
         let dead: Vec<String> = self
@@ -157,7 +158,7 @@ impl Store {
                 if e.value.is_null() {
                     return e.hlc.wall.saturating_add(ttl_ms) < now_ms;
                 }
-                if k.starts_with(super::keys::BAN) {
+                if k.starts_with(super::keys::BAN) || k.starts_with(super::keys::ATO) {
                     let until = e.value.get("until_ms").and_then(Value::as_u64).unwrap_or(0);
                     return until != 0 && until.saturating_add(ban_grace_ms) < now_ms;
                 }

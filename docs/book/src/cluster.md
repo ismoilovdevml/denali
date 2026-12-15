@@ -6,6 +6,7 @@ Run several Denali nodes behind one load balancer and keep them consistent:
 |---|---|---|
 | Bans (automatic and console) | per node | replicated |
 | Console changes: mode (global and per host), AI policy, bot switches, under-attack mode, console rules and exceptions | per node | replicated |
+| Login-attack blocks (`[[ato.endpoint]]`: an account under attack, a stuffing JA4) and their lifts | per node | replicated; the failure counts behind them stay per node |
 | Challenge passes | valid on every node only with the same `bot.challenge_secret` | the same secret is **required** |
 | Used challenge solutions (one-time use) | per node | per node, **not replicated** (see [Limits](#limits)) |
 | Rate limits | per node | per node, optionally divided by the live node count; counters are **not shared** |
@@ -82,7 +83,8 @@ A node with peers refuses to start when:
 
 - Each replicated item is a key with a **last-writer-wins** value. Keys: `ban/<ip>`, `ov/<field>`
   (e.g. `ov/mode`), `bot/<field>` (e.g. `bot/challenge_all`), `ai/<crawler>`, `rule/<id>`,
-  `hostmode/<host>` (per-host mode) and `excl/<id>` (console detection exceptions).
+  `hostmode/<host>` (per-host mode), `excl/<id>` (console detection exceptions) and
+  `ato/<endpoint>/<kind>/<value>` (login-attack blocks).
   Deleting writes a tombstone (`null`).
 - Every write carries a **hybrid logical clock** stamp `(wall ms, counter, node name)`. The larger
   stamp wins on every node, so all nodes pick the same winner regardless of the order in which

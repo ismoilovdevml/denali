@@ -122,6 +122,23 @@ enum Kind {
     Ja4,
 }
 
+fn kind_of(s: &str) -> Option<Kind> {
+    match s {
+        "account" => Some(Kind::User),
+        "ip" => Some(Kind::Ip),
+        "ja4" => Some(Kind::Ja4),
+        _ => None,
+    }
+}
+
+fn kind_name(k: Kind) -> &'static str {
+    match k {
+        Kind::User => "account",
+        Kind::Ip => "ip",
+        Kind::Ja4 => "ja4",
+    }
+}
+
 const MAX_TRACKS: usize = 200_000;
 /// Values kept per track at most (limits above it count as this).
 const MAX_SEEN: usize = 64;
@@ -157,6 +174,12 @@ impl Ato {
         for e in &cfg.endpoints {
             if e.paths.is_empty() || e.user_fields.is_empty() {
                 anyhow::bail!("ato.endpoint {:?}: set paths and user_fields", e.name);
+            }
+            if e.name.is_empty() || e.name.contains('/') {
+                anyhow::bail!(
+                    "ato.endpoint {:?}: name must be set and have no '/'",
+                    e.name
+                );
             }
             out.push((
                 e.clone(),
@@ -340,7 +363,7 @@ impl Ato {
                     v.blocked_until,
                     serde_json::json!({
                         "endpoint": self.cfg.get(ep).map(|e| e.0.name.as_str()),
-                        "kind": match k { Kind::User => "account", Kind::Ip => "ip", Kind::Ja4 => "ja4" },
+                        "kind": kind_name(k),
                         "value": v.label.as_deref(),
                         "count": v.blocked_at_count,
                         "until_ms": v.blocked_until,
@@ -363,19 +386,24 @@ impl Ato {
         })
     }
 
-    /// Lift a block: `kind` is account, ip or ja4, `value` as listed. True when one was lifted.
-    pub fn unblock(&self, endpoint: &str, kind: &str, value: &str, now: u64) -> bool {
-        let k = match kind {
-            "account" => Kind::User,
-            "ip" => Kind::Ip,
-            "ja4" => Kind::Ja4,
-            _ => return false,
+    /// Lift a block: `kind` is account, ip or ja4, `value` as listed. Returns the endpoints and
+    /// the normalized value where one was lifted.
+    pub fn unblock(
+        &self,
+        endpoint: &str,
+        kind: &str,
+        value: &str,
+        now: u64,
+    ) -> Vec<(String, String)> {
+        let Some(k) = kind_of(kind) else {
+            return Vec::new();
         };
-        let key = match k {
-            Kind::User => self.hash(&value.trim().to_lowercase()),
-            _ => self.hash(value.trim()),
+        let value = match k {
+            Kind::User => value.trim().to_lowercase(),
+            _ => value.trim().to_string(),
         };
-        let mut lifted = false;
+        let key = self.hash(&value);
+        let mut lifted = Vec::new();
         for (i, (e, _)) in self.cfg.iter().enumerate() {
             if !endpoint.is_empty() && e.name != endpoint {
                 continue;
@@ -385,10 +413,43 @@ impl Ato {
             {
                 t.blocked_until = 0;
                 t.seen.clear();
-                lifted = true;
+                lifted.push((e.name.clone(), value.clone()));
             }
         }
         lifted
+    }
+
+    /// A block or a lift from another node (`ato/` cluster keys): `until_ms` at or before `now`
+    /// lifts it. Not replicated again.
+    pub fn restore(
+        &self,
+        endpoint: &str,
+        kind: &str,
+        value: &str,
+        until_ms: u64,
+        count: u32,
+        now: u64,
+    ) {
+        let (Some(ep), Some(k)) = (
+            self.cfg.iter().position(|(e, _)| e.name == endpoint),
+            kind_of(kind),
+        ) else {
+            return;
+        };
+        let key = self.hash(value);
+        if until_ms <= now {
+            if let Some(mut t) = self.tracks.get_mut(&(ep, k, key)) {
+                t.blocked_until = 0;
+                t.seen.clear();
+            }
+            return;
+        }
+        self.block(ep, k, key, now, until_ms, value, count);
+    }
+
+    /// Tell the other cluster nodes about a block made here.
+    fn replicate(&self, ep: usize, k: Kind, value: &str, until_ms: u64, count: u32) {
+        crate::cluster::on_ato_block(&self.cfg[ep].0.name, kind_name(k), value, until_ms, count);
     }
 
     /// After the upstream answered: count a failed login and say what tripped.
@@ -421,6 +482,13 @@ impl Ato {
                 ips,
             )
         {
+            self.replicate(
+                l.endpoint,
+                Kind::User,
+                &l.user,
+                now + e.block_secs * 1000,
+                ips,
+            );
             f.push(finding(
                 "ato-account-attack",
                 &l.user,
@@ -443,6 +511,13 @@ impl Ato {
                 users,
             )
         {
+            self.replicate(
+                l.endpoint,
+                Kind::Ip,
+                &ip.to_string(),
+                now + e.ban_ip_secs.max(1) * 1000,
+                users,
+            );
             let msg = format!(
                 "credential stuffing: failed logins to {users} accounts from one IP within {} s on {}",
                 e.window_secs, e.name
@@ -467,6 +542,7 @@ impl Ato {
                     users,
                 )
             {
+                self.replicate(l.endpoint, Kind::Ja4, j, now + e.block_secs * 1000, users);
                 f.push(finding("ato-ja4-stuffing", j, format!("failed logins to {users} accounts from one TLS fingerprint within {} s on {}", e.window_secs, e.name)));
             }
         }
@@ -600,12 +676,15 @@ mod tests {
             vals.contains(&"alice@example.com") && vals.contains(&"203.0.113.9"),
             "{vals:?}"
         );
-        assert!(a.unblock("", "account", "Alice@Example.com", t + 300));
+        assert_eq!(
+            a.unblock("", "account", "Alice@Example.com", t + 300),
+            [("login".to_string(), "alice@example.com".to_string())]
+        );
         assert!(
             a.check(&l, &req(&m, &u, &h, b""), t + 300).is_none(),
             "lifted"
         );
-        assert!(!a.unblock("", "account", "nobody", t + 300));
+        assert!(a.unblock("", "account", "nobody", t + 300).is_empty());
         assert_eq!(a.json(t + 300, 50)["blocked_total"], 1);
         // Successful logins do not count.
         assert!(

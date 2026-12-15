@@ -9,6 +9,7 @@
 //! | `rule/<id>`      | `{pos, rule}`: a console rule; `pos` orders rules            |
 //! | `hostmode/<host>`| per-host mode (`Overrides::host_modes`)                      |
 //! | `excl/<id>`      | a console detection exception (`Overrides::exclusions`)      |
+//! | `ato/<ep>/<kind>/<value>` | `{until_ms, count}`: a login-attack block (`crate::ato`) |
 //!
 //! Fields are discovered through serde, so fields added to `Overrides` / `BotOverrides` later are
 //! replicated without changes here. `null` is a delete (tombstone).
@@ -31,6 +32,28 @@ pub const EXCL: &str = "excl/";
 pub const TOK: &str = "tok/";
 /// `usr/<name>`: a local console user (`crate::auth::local`), password hash included.
 pub const USR: &str = "usr/";
+/// `ato/<endpoint>/<kind>/<value>`: a login-attack block (account, IP or JA4) on an endpoint.
+pub const ATO: &str = "ato/";
+
+pub fn ato_key(endpoint: &str, kind: &str, value: &str) -> String {
+    format!("{ATO}{endpoint}/{kind}/{value}")
+}
+
+/// (endpoint, kind, value) of an `ato/` key.
+pub fn parse_ato_key(key: &str) -> Option<(&str, &str, &str)> {
+    let mut it = key.strip_prefix(ATO)?.splitn(3, '/');
+    let (ep, kind, value) = (it.next()?, it.next()?, it.next()?);
+    (!ep.is_empty() && matches!(kind, "account" | "ip" | "ja4") && !value.is_empty())
+        .then_some((ep, kind, value))
+}
+
+/// (until_ms, count) of an `ato/` value; None for a lift (tombstone).
+pub fn parse_ato_value(v: &Value) -> Option<(u64, u32)> {
+    Some((
+        v.get("until_ms")?.as_u64()?,
+        v.get("count").and_then(Value::as_u64).unwrap_or(0) as u32,
+    ))
+}
 
 const OV_SKIP: &[&str] = &[
     "version",
@@ -365,6 +388,15 @@ pub fn validate(c: &Change) -> Result<(), String> {
     }
     if let Some(name) = c.key.strip_prefix(USR) {
         return crate::auth::local::validate_replicated(name, &c.value);
+    }
+    if c.key.starts_with(ATO) {
+        if parse_ato_key(&c.key).is_none() {
+            return Err(format!("{}: malformed login-attack key", c.key));
+        }
+        if !c.value.is_null() && parse_ato_value(&c.value).is_none() {
+            return Err(format!("{}: malformed login-attack block", c.key));
+        }
+        return Ok(());
     }
     Err(format!("{}: unknown key space", c.key))
 }

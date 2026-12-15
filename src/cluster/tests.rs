@@ -1218,3 +1218,100 @@ async fn console_searches_span_the_cluster() {
     let e = json(crate::admin::explore::events(&a, "limit=10").await).await;
     assert_eq!(e["total"], 5);
 }
+
+#[tokio::test]
+async fn login_attack_blocks_replicate() {
+    let ls = [
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+        TcpListener::bind("127.0.0.1:0").await.unwrap(),
+    ];
+    let urls: Vec<String> = ls
+        .iter()
+        .map(|l| format!("http://{}", l.local_addr().unwrap()))
+        .collect();
+    let mut nodes = Vec::new();
+    for (i, l) in ls.into_iter().enumerate() {
+        let mut cfg = base_cfg(["a1", "a2"][i], vec![urls[1 - i].clone()]);
+        cfg.ato.endpoints = vec![crate::ato::AtoEndpoint {
+            name: "login".into(),
+            paths: vec!["/login".into()],
+            user_fields: vec!["username".into()],
+            ..Default::default()
+        }];
+        let st = AppState::new(cfg, None).unwrap();
+        let c = Cluster::start(st.clone()).await.unwrap().unwrap();
+        tokio::spawn(serve_admin_mount(l, c.clone()));
+        nodes.push((st, c));
+    }
+    eventually("peers live", 10, || {
+        nodes.iter().all(|n| n.1.live_nodes() == 2)
+    })
+    .await;
+    let blocked = |st: &AppState| {
+        st.ato.load().json(now_ms(), 10)["blocked"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|b| {
+                        format!(
+                            "{}:{}",
+                            b["kind"].as_str().unwrap_or(""),
+                            b["value"].as_str().unwrap_or("")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let until = now_ms() + 600_000;
+    // As `Ato::observe` does: blocked here, then told to the peers.
+    nodes[0]
+        .0
+        .ato
+        .load()
+        .restore("login", "account", "victim@bank.uz", until, 9, now_ms());
+    assert_eq!(blocked(&nodes[0].0), ["account:victim@bank.uz"]);
+    nodes[0].1.record_ato(
+        "login",
+        "account",
+        "victim@bank.uz",
+        serde_json::json!({ "until_ms": until, "count": 9 }),
+    );
+    eventually("the account block on the other node", 10, || {
+        blocked(&nodes[1].0) == ["account:victim@bank.uz"]
+    })
+    .await;
+    // The other node now refuses that account too.
+    let (m, u) = (::http::Method::POST, ::http::Uri::from_static("/login"));
+    let mut h = ::http::HeaderMap::new();
+    h.insert("content-type", "application/json".parse().unwrap());
+    let body = br#"{"username":"Victim@Bank.uz","password":"x"}"#;
+    let view = crate::core::ReqView {
+        client_ip: "198.51.100.4".parse().unwrap(),
+        method: &m,
+        uri: &u,
+        path: "/login",
+        query: "",
+        headers: &h,
+        body,
+        body_truncated: false,
+        tls: None,
+    };
+    let ato = nodes[1].0.ato.load();
+    let decoded = crate::detect::decode_body(&view, &nodes[1].0.cfg.load().detect);
+    let l = ato.login(&view, &decoded, "/login").expect("a login");
+    assert!(ato.check(&l, &view, now_ms()).is_some());
+    // A lift on the second node reaches the first.
+    nodes[1]
+        .1
+        .record_ato("login", "account", "victim@bank.uz", Value::Null);
+    nodes[1]
+        .0
+        .ato
+        .load()
+        .restore("login", "account", "victim@bank.uz", 0, 0, now_ms());
+    eventually("the lift on the first node", 10, || {
+        blocked(&nodes[0].0).is_empty()
+    })
+    .await;
+}
