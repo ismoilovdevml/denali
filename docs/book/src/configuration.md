@@ -859,6 +859,14 @@ Kinds:
 - **ops:** the node itself: records dropped by the audit log, the event index or the alert engine,
   audit write errors, SIEM sink failures, or cluster peers that are down.
 
+**From the console.** Admins add, change and remove channels and rules on the Alerts page (with
+ready-made rules: own servers blocked, block wave, 5xx share, Log4Shell, login attack, audit
+records lost, cluster node down), or through `PUT` / `DELETE /api/alerts/channels/{name}` and
+`/api/alerts/rules/{name}`. Console entries are layered over the file (one of the same name
+replaces it), apply at once, survive restarts and reach every cluster node. Secrets (bot tokens,
+webhook keys, Slack URLs) are kept in the console file (mode 0600) and never shown back;
+`GET /api/alerts/config` lists them as `(set)`, and sending `(set)` keeps the stored one.
+
 **Blocking your own infrastructure.** One rule catches a block of your own servers, pods or
 service clients the moment it happens (before a whole service fails):
 

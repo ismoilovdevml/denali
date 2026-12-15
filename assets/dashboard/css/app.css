@@ -232,6 +232,8 @@ input::placeholder, textarea::placeholder { color: var(--muted); }
 .g-2-1 { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
 .g-2-1 > .wide { grid-column: span 2; }
 .g-3 { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }
+.g-2 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+.modal-card .g-3 { grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); }
 .g-layers { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
 .section-title { font-size: 14px; font-weight: 700; color: var(--ink); }
 

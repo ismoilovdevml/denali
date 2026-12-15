@@ -529,6 +529,13 @@ impl AppState {
         let mut cfg = (**self.base_cfg.load()).clone();
         next.apply(&mut cfg);
         let rules = rules::RuleSet::compile(&cfg.rules, &cfg.access)?;
+        let alerts_changed = serde_json::to_value(&guard.alert_channels).ok()
+            != serde_json::to_value(&next.alert_channels).ok()
+            || serde_json::to_value(&guard.alert_rules).ok()
+                != serde_json::to_value(&next.alert_rules).ok();
+        if alerts_changed {
+            cfg.alert.validate()?;
+        }
         if let Some(p) = &self.overrides_path {
             next.save(p)?;
         }
@@ -546,6 +553,9 @@ impl AppState {
         self.rules.store(Arc::new(rules));
         self.bot.reconfigure(&self.effective_bot(&cfg.bot));
         self.set_mode(cfg.waf.mode);
+        if alerts_changed && let Err(e) = self.start_alerts(&cfg) {
+            tracing::error!(error = %e, "alert engine did not take the console change");
+        }
         self.cfg.store(Arc::new(cfg));
         *guard = next.clone();
         Ok(next)

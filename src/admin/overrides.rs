@@ -67,6 +67,13 @@ pub struct Overrides {
     /// `[detect] packs`.
     #[serde(default)]
     pub packs: BTreeMap<String, bool>,
+    /// Alert channels made or replaced in the console, by name (a file channel of the same name is
+    /// replaced). Secrets in them are kept in the console file (mode 0600) and never shown back.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alert_channels: BTreeMap<String, crate::alert::config::ChannelConfig>,
+    /// Alert rules made or replaced in the console, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub alert_rules: BTreeMap<String, crate::alert::config::AlertRule>,
 }
 
 impl BotOverrides {
@@ -261,6 +268,18 @@ impl Overrides {
         cfg.detect
             .exclusion
             .extend(self.exclusions.values().cloned());
+        for (name, c) in &self.alert_channels {
+            cfg.alert.channels.retain(|x| &x.name != name);
+            let mut c = c.clone();
+            c.name = name.clone();
+            cfg.alert.channels.push(c);
+        }
+        for (name, r) in &self.alert_rules {
+            cfg.alert.rules.retain(|x| &x.name != name);
+            let mut r = r.clone();
+            r.name = name.clone();
+            cfg.alert.rules.push(r);
+        }
         let b = &self.bot;
         let bc = &mut cfg.bot;
         let set = |dst: &mut bool, v: Option<bool>| {

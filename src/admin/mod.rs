@@ -572,6 +572,23 @@ impl Admin {
             }
             (&Method::POST, "/api/alerts/test") => alerts::test(st, req, &actor).await,
             (&Method::POST, "/api/alerts/mute") => alerts::mute(st, req, &actor).await,
+            (&Method::GET, "/api/alerts/config") => alerts::config(st),
+            (&Method::PUT, p) if p.starts_with("/api/alerts/channels/") => {
+                let name = percent_decode(&p["/api/alerts/channels/".len()..]);
+                alerts::put_channel(st, &name, req, &actor).await
+            }
+            (&Method::PUT, p) if p.starts_with("/api/alerts/rules/") => {
+                let name = percent_decode(&p["/api/alerts/rules/".len()..]);
+                alerts::put_rule(st, &name, req, &actor).await
+            }
+            (&Method::DELETE, p) if p.starts_with("/api/alerts/channels/") => {
+                let name = percent_decode(&p["/api/alerts/channels/".len()..]);
+                alerts::delete(st, "channels", &name, &actor).await
+            }
+            (&Method::DELETE, p) if p.starts_with("/api/alerts/rules/") => {
+                let name = percent_decode(&p["/api/alerts/rules/".len()..]);
+                alerts::delete(st, "rules", &name, &actor).await
+            }
             (&Method::GET, "/api/bans") => self.list_bans(),
             (&Method::POST, "/api/bans") => self.add_ban(req, &actor).await,
             (&Method::GET, "/api/geo") => json_ok(&st.audit.geo(60)),

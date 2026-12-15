@@ -481,3 +481,100 @@ async fn trusted_proxies_and_service_networks_need_force_to_ban() {
     assert_eq!(ban(r#"{"ip":"203.0.113.9","secs":60}"#).await.status, 200);
     assert_eq!(st.bans.list().len(), 2);
 }
+
+#[tokio::test]
+async fn alert_channels_and_rules_from_the_console() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    let (k, v) = bearer();
+    let h = [(k, v.as_str()), ("content-type", "application/json")];
+    let put = |what: &str, name: &str, body: &str| {
+        let c = c.clone();
+        let url = format!("{base}/api/alerts/{what}/{name}");
+        let body = body.to_string();
+        async move { call(&c, "PUT", &url, &h, Some(&body)).await }
+    };
+    // Off until something is configured.
+    let a = call(&c, "GET", &format!("{base}/api/alerts"), &h, None)
+        .await
+        .json();
+    assert_eq!(a["enabled"], false);
+    let r = put(
+        "channels",
+        "ops",
+        r#"{"type":"webhook","url":"http://127.0.0.1:9/hook","hmac_secret":"s3cret-key-123456"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // A rule naming a channel that does not exist is refused, nothing changes.
+    let r = put(
+        "rules",
+        "bad",
+        r#"{"filter":"action=block","threshold":5,"channels":["nope"]}"#,
+    )
+    .await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let r = put("rules", "own-infra", r#"{"kind":"event","filter":"action=block&client=internal","channels":["ops"],"severity":"critical"}"#).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // The engine started with both, without a reload.
+    let a = call(&c, "GET", &format!("{base}/api/alerts"), &h, None)
+        .await
+        .json();
+    assert_eq!(a["enabled"], true, "{a}");
+    assert!(
+        a["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["name"] == "own-infra"),
+        "{a}"
+    );
+    // Secrets are never shown back, and "(set)" keeps them.
+    let cfg = call(&c, "GET", &format!("{base}/api/alerts/config"), &h, None).await;
+    assert!(!cfg.body.contains("s3cret"), "{}", cfg.body);
+    let j = cfg.json();
+    assert_eq!(j["channels"][0]["hmac_secret"], "(set)");
+    assert_eq!(j["channels"][0]["source"], "console");
+    let r = put(
+        "channels",
+        "ops",
+        r#"{"type":"webhook","url":"http://127.0.0.1:9/hook2","hmac_secret":"(set)"}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let kept = state.cfg.load().alert.channels[0].hmac_secret.clone();
+    assert_eq!(kept.as_deref(), Some("s3cret-key-123456"));
+    // Bad names are refused; a console entry can be deleted.
+    assert_eq!(
+        put("rules", "a%20b", r#"{"filter":"action=block"}"#)
+            .await
+            .status,
+        400
+    );
+    let d = call(
+        &c,
+        "DELETE",
+        &format!("{base}/api/alerts/rules/own-infra"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(d.status, 200, "{}", d.body);
+    assert!(
+        state
+            .cfg
+            .load()
+            .alert
+            .rules
+            .iter()
+            .all(|r| r.name != "own-infra")
+    );
+    let d = call(
+        &c,
+        "DELETE",
+        &format!("{base}/api/alerts/rules/own-infra"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(d.status, 404);
+}
