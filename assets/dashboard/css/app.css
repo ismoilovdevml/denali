@@ -703,3 +703,6 @@ table.admin-log td { vertical-align: top; }
 .trace li.hit b { color: var(--ink); }
 .trace .badge { margin-left: 6px; }
 table.headers td { height: auto; padding: 3px 6px; vertical-align: top; overflow-wrap: anywhere; }
+/* Settings > Block pages: the page preview and colour swatches. */
+.preview-frame { width: 100%; height: 520px; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
+.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 3px; vertical-align: -1px; border: 1px solid rgba(0,0,0,.2); }

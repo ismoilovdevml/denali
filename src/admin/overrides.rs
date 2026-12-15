@@ -74,6 +74,34 @@ pub struct Overrides {
     /// Alert rules made or replaced in the console, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub alert_rules: BTreeMap<String, crate::alert::config::AlertRule>,
+    /// `[[bot.service_clients]]` made or replaced in the console, by name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub service_clients: BTreeMap<String, crate::bot::service::ServiceClient>,
+    /// `[[bot.path_limits]]` made or replaced in the console, by path glob.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub path_limits: BTreeMap<String, crate::bot::PathLimit>,
+    /// `bot.trusted_networks` added (true) or removed (false) in the console, by CIDR.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub trusted_networks: BTreeMap<String, bool>,
+    /// `[[server.body_override]]` made in the console, by name; they come before the file's (the
+    /// first entry whose paths match wins).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub body_overrides: BTreeMap<String, crate::config::BodyOverride>,
+    /// `[[branding]]` made in the console, by name; they come before the file's.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub branding: BTreeMap<String, crate::branding::BrandingConfig>,
+}
+
+/// The console-editable lists, as one JSON value per field (to tell whether a change touched
+/// them).
+pub fn traffic_value(o: &Overrides) -> Value {
+    json!({
+        "service_clients": o.service_clients,
+        "path_limits": o.path_limits,
+        "trusted_networks": o.trusted_networks,
+        "body_overrides": o.body_overrides,
+        "branding": o.branding,
+    })
 }
 
 impl BotOverrides {
@@ -305,6 +333,34 @@ impl Overrides {
             // The bot module matches names case-insensitively: drop any spelling from the file.
             bc.ai_crawlers.retain(|k, _| !k.eq_ignore_ascii_case(name));
             bc.ai_crawlers.insert(name.clone(), *action);
+        }
+        for (name, sc) in &self.service_clients {
+            cfg.bot.service_clients.retain(|x| &x.name != name);
+            let mut sc = sc.clone();
+            sc.name = name.clone();
+            cfg.bot.service_clients.push(sc);
+        }
+        for (path, l) in &self.path_limits {
+            cfg.bot.path_limits.retain(|x| &x.path != path);
+            let mut l = l.clone();
+            l.path = path.clone();
+            cfg.bot.path_limits.push(l);
+        }
+        for (net, on) in &self.trusted_networks {
+            cfg.bot.trusted_networks.retain(|x| x != net);
+            if *on {
+                cfg.bot.trusted_networks.push(net.clone());
+            }
+        }
+        if !self.body_overrides.is_empty() {
+            let mut v: Vec<_> = self.body_overrides.values().cloned().collect();
+            v.append(&mut cfg.server.body_override);
+            cfg.server.body_override = v;
+        }
+        if !self.branding.is_empty() {
+            let mut v: Vec<_> = self.branding.values().cloned().collect();
+            v.append(&mut cfg.branding);
+            cfg.branding = v;
         }
         if !self.packs.is_empty() {
             let p = &mut cfg.detect.packs;

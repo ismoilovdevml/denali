@@ -439,6 +439,8 @@ Built-in list (used when the file defines no `[[bot.path_limits]]`): `/login*`, 
 
 ## `[[bot.service_clients]]`
 
+Also editable in the console (Settings, *Clients & limits*), together with `bot.trusted_networks`, `[[bot.path_limits]]` and `[[server.body_override]]`: a console entry with the same name (path, network) replaces the file's, is kept in the console overrides and is replicated in a cluster.
+
 Application servers, cluster nodes and batch jobs calling each other's APIs usually send an empty
 or HTTP-library user agent. Without this section they are scored as "suspected automation" and
 fill the console, the categories and the reports with low bot signals. A request that matches an
@@ -838,6 +840,8 @@ With a schema, the API catalog marks endpoints **documented** or **shadow** (ser
 schema) and lists schema operations never called as **zombie** candidates.
 
 ## `[[branding]]`
+
+Also editable in the console (Settings, *Block pages*), with a live preview of the block, browser-check and withheld pages per host and language.
 
 Branded block and challenge pages, per host. The block page shows the logo, name, accent colour,
 message and support contact (the email link carries the reference number); the challenge page

@@ -89,7 +89,7 @@ impl Config {
         }
     }
 
-    fn validate(&self) -> anyhow::Result<()> {
+    pub(crate) fn validate(&self) -> anyhow::Result<()> {
         if self.server.upstream.is_empty() && self.routes.is_empty() {
             anyhow::bail!("set server.upstream or at least one [[route]]");
         }
@@ -112,6 +112,29 @@ impl Config {
         for l in &self.bot.path_limits {
             crate::bot::LimitKey::parse(&l.key)
                 .map_err(|e| anyhow::anyhow!("bot.path_limits {:?}: {e}", l.path))?;
+            if l.path.is_empty()
+                || l.rps.is_nan()
+                || l.rps <= 0.0
+                || l.burst.is_nan()
+                || l.burst < 1.0
+            {
+                anyhow::bail!(
+                    "bot.path_limits {:?}: set path, rps > 0 and burst >= 1",
+                    l.path
+                );
+            }
+        }
+        crate::rules::parse_nets(&self.bot.trusted_networks)
+            .map_err(|e| anyhow::anyhow!("bot.trusted_networks: {e}"))?;
+        for c in &self.bot.service_clients {
+            crate::rules::parse_nets(&c.networks)
+                .map_err(|e| anyhow::anyhow!("bot.service_clients {:?}: {e}", c.name))?;
+            if c.networks.is_empty() && c.user_agents.is_empty() {
+                anyhow::bail!(
+                    "bot.service_clients {:?}: set networks and/or user_agents",
+                    c.name
+                );
+            }
         }
         for u in self.server.upstream.iter() {
             crate::net::upstream::parse_target(u, self.server.upstream_http2)?;

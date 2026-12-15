@@ -41,6 +41,7 @@ mod tests_users;
 #[cfg(test)]
 mod tests_wire;
 mod tokens;
+mod traffic;
 mod users;
 
 use crate::audit::{EventFilter, chain::ct_eq};
@@ -295,6 +296,18 @@ impl Admin {
             || path == "/logout";
         let mut resp = self.route(req, peer, &path).await;
         security_headers(resp.headers_mut(), is_api);
+        if path == "/api/branding/preview" && resp.status() == StatusCode::OK {
+            // Shown in a frame of the console, scripts off.
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_SECURITY_POLICY,
+                http::HeaderValue::from_static(traffic::PREVIEW_CSP),
+            );
+            h.insert(
+                header::X_FRAME_OPTIONS,
+                http::HeaderValue::from_static("SAMEORIGIN"),
+            );
+        }
         resp
     }
 
@@ -588,6 +601,25 @@ impl Admin {
             (&Method::DELETE, p) if p.starts_with("/api/alerts/rules/") => {
                 let name = percent_decode(&p["/api/alerts/rules/".len()..]);
                 alerts::delete(st, "rules", &name, &actor).await
+            }
+            (&Method::GET, "/api/console/traffic") => traffic::list(st),
+            (&Method::PUT, p) | (&Method::DELETE, p) if p.starts_with("/api/console/") => {
+                let rest = &p["/api/console/".len()..];
+                let Some((kind, key)) = rest.split_once('/') else {
+                    return err(StatusCode::NOT_FOUND, "unknown list");
+                };
+                if !traffic::KINDS.contains(&kind) {
+                    return err(StatusCode::NOT_FOUND, "unknown list");
+                }
+                let key = percent_decode(key);
+                if req.method() == Method::PUT {
+                    traffic::put(st, kind, &key, req, &actor).await
+                } else {
+                    traffic::delete(st, kind, &key, &actor).await
+                }
+            }
+            (&Method::GET, "/api/branding/preview") | (&Method::POST, "/api/branding/preview") => {
+                traffic::preview(st, req).await
             }
             (&Method::GET, "/api/bundles") => {
                 json_ok(&st.bundles.load().json(&st.cfg.load().bundles))

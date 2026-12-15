@@ -575,6 +575,13 @@ impl AppState {
         if alerts_changed {
             cfg.alert.validate()?;
         }
+        // Service clients, path limits, trusted networks, body overrides, branding: the whole
+        // config is checked as at load.
+        if crate::admin::overrides::traffic_value(&guard)
+            != crate::admin::overrides::traffic_value(&next)
+        {
+            cfg.validate()?;
+        }
         if let Some(p) = &self.overrides_path {
             next.save(p)?;
         }

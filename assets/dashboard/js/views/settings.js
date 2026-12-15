@@ -1,5 +1,6 @@
 // Settings: protection mode, console overrides, configuration, session and audit, appearance.
 import { h, mount, icon, api, store, toast, confirmBox, copyText, fmtInt, fmtTime, fmtAgo, fmtDur, THEMES, currentTheme, setTheme, radioGroup, can, cannotText, currentDensity, setDensity, scopedHosts } from '../lib.js';
+import { trafficTab, pagesTab } from './traffic.js';
 
 let tab = 'protection';
 
@@ -41,7 +42,7 @@ export function render(root, ctx) {
   const panel = h('div', { class: 'col gap16', role: 'tabpanel', id: 'settings-panel' });
   const tabs = h('div', { class: 'tabs glass-dark', role: 'tablist', 'aria-label': 'Settings sections' });
   // Security first: Protection opens by default, Appearance comes last.
-  const TABS = [['protection', 'Protection'], ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy'], ...(store.authRequired ? [['tokens', 'API tokens']] : []), ...(can('manage_auth') ? [['identity', 'Identity']] : []), ['appearance', 'Appearance']];
+  const TABS = [['protection', 'Protection'], ...(scopedHosts() ? [] : [['traffic', 'Clients & limits'], ['pages', 'Block pages']]), ['config', 'Configuration'], ['audit', 'Session & audit'], ['sinks', 'SIEM & privacy'], ...(store.authRequired ? [['tokens', 'API tokens']] : []), ...(can('manage_auth') ? [['identity', 'Identity']] : []), ['appearance', 'Appearance']];
   if (!TABS.some((t) => t[0] === tab)) tab = 'protection';
   const btns = TABS.map(([k, l], i) => {
     const b = h('button', { class: 'seg-tab', type: 'button', role: 'tab', id: 'tab-' + k, 'aria-controls': 'settings-panel', 'aria-selected': String(k === tab), tabindex: k === tab ? '0' : '-1', text: l, dataset: k === 'config' ? { need: 'read_config' } : undefined });
@@ -60,7 +61,7 @@ export function render(root, ctx) {
     tab = k;
     for (const b of btns) { const on = b.id === 'tab-' + k; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; }
     panel.setAttribute('aria-labelledby', 'tab-' + k);
-    ({ appearance, protection, config, audit, sinks, tokens, identity })[k]();
+    ({ appearance, protection, config, audit, sinks, tokens, identity, traffic: () => trafficTab(panel, ctx), pages: () => pagesTab(panel, ctx) })[k]();
   }
 
   function appearance() {

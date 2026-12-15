@@ -636,3 +636,114 @@ async fn rule_bundles_import_and_remove() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn traffic_lists_and_branding_preview_from_the_console() {
+    let (state, base, c) = start(Some(TOKEN), |_| {}).await;
+    let (k, v) = bearer();
+    let h = [(k, v.as_str()), ("content-type", "application/json")];
+    let put = |kind: &str, key: &str, body: &str| {
+        let c = c.clone();
+        let url = format!(
+            "{base}/api/console/{kind}/{}",
+            key.replace('/', "%2F").replace(' ', "%20")
+        );
+        let body = body.to_string();
+        async move { call(&c, "PUT", &url, &h, Some(&body)).await }
+    };
+    let r = put(
+        "service_clients",
+        "core banking",
+        r#"{"networks":["10.20.0.0/16"],"user_agents":["CBS-Poller"]}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        state
+            .cfg
+            .load()
+            .bot
+            .service_clients
+            .iter()
+            .any(|s| s.name == "core banking")
+    );
+    // Bad entries are refused and change nothing.
+    let r = put("service_clients", "empty", r#"{"networks":["not-an-ip"]}"#).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let r = put("path_limits", "/api/otp/*", r#"{"rps":0.2,"burst":0}"#).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let r = put("path_limits", "/api/otp/*", r#"{"rps":0.2,"burst":3}"#).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        state
+            .cfg
+            .load()
+            .bot
+            .path_limits
+            .iter()
+            .any(|l| l.path == "/api/otp/*" && l.burst == 3.0)
+    );
+    let r = put("trusted_networks", "192.0.2.0/24", r#"{"trusted":true}"#).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(put("trusted_networks", "nope", "{}").await.status == 400);
+    let r = put(
+        "body_overrides",
+        "eimzo",
+        r#"{"paths":["/eimzo/*"],"inspect_body_bytes":4194304}"#,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(state.cfg.load().server.body_override[0].paths, ["/eimzo/*"]);
+    let r = put(
+        "branding",
+        "bank",
+        r##"{"name":"Bank","accent":"#00aa55","language":"uz"}"##,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = put("branding", "bad", r#"{"accent":"green"}"#).await;
+    assert_eq!(r.status, 400, "{}", r.body);
+    let list = call(&c, "GET", &format!("{base}/api/console/traffic"), &h, None)
+        .await
+        .json();
+    assert!(
+        list["path_limits"]["console"]["/api/otp/*"].is_object(),
+        "{list}"
+    );
+    // The preview: the page a visitor gets, in a frame of the console, scripts off.
+    let p = call(
+        &c,
+        "GET",
+        &format!("{base}/api/branding/preview?host=app.test&page=block"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(p.status, 200);
+    assert!(p.body.contains("Bank"), "{}", p.body);
+    assert!(
+        p.headers["content-security-policy"]
+            .to_str()
+            .unwrap()
+            .contains("sandbox")
+    );
+    assert_eq!(p.headers["x-frame-options"], "SAMEORIGIN");
+    let r = call(
+        &c,
+        "DELETE",
+        &format!("{base}/api/console/path_limits/%2Fapi%2Fotp%2F*"),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert!(
+        !state
+            .cfg
+            .load()
+            .bot
+            .path_limits
+            .iter()
+            .any(|l| l.path == "/api/otp/*")
+    );
+}
