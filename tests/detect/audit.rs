@@ -890,6 +890,20 @@ fn dangerous_upload_names() {
         ),
     );
     assert!(f.iter().any(|x| x.rule_id == "upload-001"), "{f:?}");
+    // Both names present and different: the harmless `filename` must not hide `filename*`, which
+    // Spring, Django, ASP.NET and Go use to save the file.
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"ok.jpg\"; filename*=UTF-8''shell.php\r\n\r\nx\r\n--{boundary}--\r\n"
+    );
+    let f = inspect(
+        &e,
+        &Req::post(
+            "/u",
+            &format!("multipart/form-data; boundary={boundary}"),
+            body.into_bytes(),
+        ),
+    );
+    assert!(f.iter().any(|x| x.rule_id == "upload-001"), "{f:?}");
     // The list is configurable.
     let custom = Engine::new(&DetectConfig {
         upload_block_extensions: vec!["exe".into()],

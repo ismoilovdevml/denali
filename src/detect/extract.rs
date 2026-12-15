@@ -504,21 +504,42 @@ fn parse_multipart<'a>(body: &'a [u8], ct: &str, truncated: bool, out: &mut Coll
         let head = String::from_utf8_lossy(head);
         let mut name = String::new();
         let mut filename: Option<String> = None;
+        // Every file name the part declares: `filename` and `filename*` (RFC 5987) can differ, and
+        // servers disagree on which one wins (Spring, Django, ASP.NET and Go prefer `filename*`),
+        // so both are checked.
+        let mut all_names: Vec<String> = Vec::new();
         for line in head.lines() {
             if line.to_ascii_lowercase().starts_with("content-disposition") {
                 if let Some(n) = header_param(line, "name") {
                     name = n.to_string();
                 }
                 if let Some(f) = header_param(line, "filename") {
-                    filename = Some(f.to_string());
-                } else if let Some(f) = header_param(line, "filename*") {
+                    all_names.push(f.to_string());
+                }
+                if let Some(f) = header_param(line, "filename*") {
                     // RFC 5987: charset'lang'percent-encoded
                     let v = f.rsplit('\'').next().unwrap_or(f);
-                    filename = Some(
+                    all_names.push(
                         String::from_utf8_lossy(&percent_decode(v.as_bytes(), false)).into_owned(),
                     );
                 }
             }
+        }
+        all_names.dedup();
+        if let Some(f) = all_names.first() {
+            filename = Some(f.clone());
+        }
+        for extra in all_names.iter().skip(1) {
+            out.filenames.push((name.clone(), extra.clone()));
+            push(
+                out,
+                Item {
+                    source: Source::Body,
+                    name: Cow::Owned(format!("{name}:filename*")),
+                    kind: Kind::Value,
+                    value: Cow::Owned(extra.clone()),
+                },
+            );
         }
         if !name.is_empty() && !plain_key(&name) {
             push(
