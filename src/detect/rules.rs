@@ -94,6 +94,7 @@ rules! {
     RceCgiShell => ("rce-020", Rce, CRITICAL, 1, "Perl/Python/shell CGI script with an execution primitive in an upload or raw body"),
     UploadExtension => ("upload-001", Rce, CRITICAL, 1, "Uploaded file name with a server-side script extension (incl. double extensions, NUL, ::$DATA, trailing dots); list in detect.upload_block_extensions"),
     UploadDirScript => ("upload-002", Rce, CRITICAL, 1, "Request for a server-side script inside an upload/static directory (detect.upload_dirs)"),
+    UploadBidiName => ("upload-004", Rce, CRITICAL, 1, "Right-to-left override in an uploaded file name (an executable disguised as invoice\u{202e}fdp.exe)"),
     UploadShellParam => ("upload-003", Rce, CRITICAL, 1, "Web-shell access: shell command in a cmd/c/exec/command/shell/pass parameter of a script path"),
     SsiDirective => ("ssi-001", Rce, CRITICAL, 1, "Server-side include directive (<!--#exec, <!--#include, <!--#echo ...); category rce"),
     LdapInjection => ("ldap-001", Rce, CRITICAL, 1, "LDAP filter injection (*)(|(objectclass=*)), (&(...)(!(...))), extensible match :oid:=); category rce"),

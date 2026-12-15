@@ -183,7 +183,7 @@ blocks anyone.
 | `enabled` | `true` | detection engine on/off |
 | `paranoia` | `1` | 1 (fewest false positives) .. 4 (most aggressive). |
 | `disabled_rules` | `[]` | Rule ids to switch off. |
-| `llm_paths` | `[]` | Path prefixes that front an LLM; prompt-injection checks run only there. Matched on the normalized path ignoring ASCII case, so `/API/Chat` cannot dodge them on a backend that routes case-insensitively. |
+| `llm_paths` | `[]` | Path prefixes that front an LLM; prompt-injection checks run only there, except hidden Unicode tag text (U+E0000-E007F, `pi-006`), which is flagged on every path: a payment memo or a support message carrying hidden instructions is read later by an AI assistant (indirect prompt injection). Emoji flag sequences do not count. Matched on the normalized path ignoring ASCII case, so `/API/Chat` cannot dodge them on a backend that routes case-insensitively. |
 | `max_findings` | `32` | Upper bound on findings returned per request. |
 | `overflow` | `"block"` | What an inspection-limit finding (too many parameters, JSON too deep, CPU budget spent) does: `block` (scores like a critical rule) or `log` (recorded with score 0). |
 | `cpu_budget_ms` | `100.0` | Wall-clock budget for inspecting one request, in milliseconds; 0 disables it. When it runs out, inspection stops with a `proto-011` finding whose action follows `overflow`. |

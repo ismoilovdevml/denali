@@ -997,6 +997,21 @@ impl Engine {
         findings: &mut Vec<Finding>,
     ) {
         for (field, name) in &collected.filenames {
+            // A bidi override flips how the name is shown: "invoice\u{202e}fdp.exe" reads as
+            // "invoiceexe.pdf". No real file name needs one.
+            if name.contains(['\u{202e}', '\u{202d}', '\u{2066}', '\u{2067}', '\u{2068}']) {
+                self.push(
+                    ctx,
+                    Rule::UploadBidiName,
+                    Location::Body(format!("{field}:filename")),
+                    name.escape_unicode()
+                        .to_string()
+                        .chars()
+                        .take(120)
+                        .collect(),
+                    findings,
+                );
+            }
             if let Some(ext) = self.uploads.blocked_filename(name) {
                 self.push(
                     ctx,
@@ -1239,6 +1254,14 @@ impl Engine {
         }
         if ctx.llm && matches!(item.kind, Kind::Value) {
             self.prompt.scan(lower, norm.invisible, hits);
+        } else if norm.invisible.tag_chars >= 4 && matches!(item.kind, Kind::Value | Kind::Key) {
+            // Hidden Unicode tag text anywhere, not only on LLM paths: a payment memo or a
+            // support message carrying instructions is read later by an AI assistant.
+            hits.push(Hit {
+                rule: Rule::PiTagChars,
+                start: 0,
+                end: lower.len().min(60),
+            });
         }
         for h in hits.iter_mut() {
             h.start = h.start.min(lower.len());
