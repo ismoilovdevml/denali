@@ -98,6 +98,22 @@ pub fn check_request(req: &ReqView, out: &mut Vec<(Rule, &'static str, String)>)
             "multiple host headers".to_string(),
         ));
     }
+    // `/..;/` and `/.;/`: Java servers strip the `;...` and then resolve the dot segment, which is
+    // how path-based access rules in front of them are walked around. No real link has them.
+    {
+        let lower = crate::net::path::percent_decode(req.path).to_ascii_lowercase();
+        if lower
+            .replace('\\', "/")
+            .split('/')
+            .any(|seg| matches!(seg.split(';').next(), Some(".." | ".")) && seg.contains(';'))
+        {
+            out.push((
+                Rule::ProtoDotSegmentParam,
+                "",
+                crate::core::truncate(req.path, 120),
+            ));
+        }
+    }
     let p = req.path.as_bytes();
     if p.contains(&0)
         || p.windows(3)

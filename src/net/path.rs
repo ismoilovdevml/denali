@@ -10,6 +10,9 @@ use std::borrow::Cow;
 ///
 /// - percent-decoded once (invalid escapes are kept literally, invalid UTF-8 is replaced);
 /// - `\` treated as `/` (IIS and some Java containers do this);
+/// - path parameters removed from every segment (`/admin;x=1/users` -> `/admin/users`,
+///   `/..;/admin` -> `/admin`): Tomcat, Jetty, Spring and other Java servers strip them before
+///   routing, so a rule on `/admin*` must see the same path;
 /// - empty segments (`//`) and `.` segments dropped;
 /// - `..` resolved against the previous segment, never above the root;
 /// - always starts with `/`; a trailing slash is kept.
@@ -24,6 +27,7 @@ pub fn normalize_path(raw: &str) -> Cow<'_, str> {
     let s = decoded.replace('\\', "/");
     let mut out: Vec<&str> = Vec::new();
     for seg in s.split('/') {
+        let seg = seg.split(';').next().unwrap_or("");
         match seg {
             "" | "." => {}
             ".." => {
@@ -50,7 +54,7 @@ fn is_canonical(raw: &str) -> bool {
     if b.first() != Some(&b'/') {
         return false;
     }
-    if b.iter().any(|c| *c == b'%' || *c == b'\\') {
+    if b.iter().any(|c| matches!(*c, b'%' | b'\\' | b';')) {
         return false;
     }
     // Any `//`, `/.` + (`/` | `.` | end) means a segment to drop or resolve.
@@ -146,6 +150,12 @@ mod tests {
             ("/a%2", "/a%2"),
             ("/%252e%252e/x", "/%2e%2e/x"),
             ("/ADMIN", "/ADMIN"),
+            // Path parameters (Tomcat, Jetty, Spring strip them before routing).
+            ("/admin;x=1/users", "/admin/users"),
+            ("/actuator;a/heapdump", "/actuator/heapdump"),
+            ("/public/..;/admin", "/admin"),
+            ("/login;jsessionid=ABC123", "/login"),
+            ("/a%3bb/c", "/a/c"),
         ];
         for (raw, want) in cases {
             assert_eq!(normalize_path(raw), want, "{raw}");

@@ -922,6 +922,18 @@ impl Engine {
         if !self.packs.is_empty() {
             let raw = normalize::percent_decode(req.path.as_bytes(), false);
             let once = String::from_utf8_lossy(&raw);
+            // Path parameters removed from every segment, dot segments kept (traversal signatures
+            // need them): `/actuator;a/heapdump` is `/actuator/heapdump` to a Java server.
+            let once: std::borrow::Cow<'_, str> = if once.contains(';') {
+                std::borrow::Cow::Owned(
+                    once.split('/')
+                        .map(|s| s.split(';').next().unwrap_or(""))
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                )
+            } else {
+                once
+            };
             for f in self.packs.check(req, &once, &collected) {
                 if !ctx
                     .excl

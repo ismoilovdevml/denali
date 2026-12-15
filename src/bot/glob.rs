@@ -13,7 +13,7 @@ pub fn normalize_path(raw: &str) -> Cow<'_, str> {
     let b = raw.as_bytes();
     let needs = b
         .iter()
-        .any(|c| *c == b'%' || c.is_ascii_uppercase() || *c == b'\\')
+        .any(|c| matches!(*c, b'%' | b'\\' | b';') || c.is_ascii_uppercase())
         || raw.contains("//")
         || raw.contains("/./")
         || raw.contains("/..")
@@ -42,6 +42,8 @@ pub fn normalize_path(raw: &str) -> Cow<'_, str> {
     // Segment walk.
     let mut out: Vec<&str> = Vec::new();
     for seg in s.split('/') {
+        // Path parameters (`;jsessionid=…`, `..;`): Java servers strip them before routing.
+        let seg = seg.split(';').next().unwrap_or("");
         match seg {
             "" | "." => {}
             ".." => {
@@ -180,6 +182,13 @@ pub fn query_param(query: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn path_parameters_do_not_dodge_path_limits() {
+        assert_eq!(normalize_path("/api/login;jsessionid=1"), "/api/login");
+        assert_eq!(normalize_path("/static/..;/api/login"), "/api/login");
+        assert_eq!(normalize_path("/api;x/login"), "/api/login");
+    }
 
     #[test]
     fn globs() {

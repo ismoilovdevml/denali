@@ -12,6 +12,11 @@
 //!
 //! * captured request headers whose name looks like a credential, and the same patterns inside
 //!   any other header value (`Authorization` and cookie values are masked when captured).
+//! * payment card numbers anywhere (path, query, evidence, headers), whatever the parameter is
+//!   called: 13 to 19 digits, optionally grouped by spaces or dashes, with a card network's prefix
+//!   (UzCard 8600, Humo 9860, Visa, Mastercard, Mir, UnionPay, Amex, JCB, Discover, Maestro) and a
+//!   valid Luhn check digit become `[CARD ****1234]` (PCI DSS 3.3/3.4: no full PAN at rest). Card
+//!   verification codes, PINs and one-time codes are caught by name (`cvv`, `pin`, `otp`, ...).
 //!
 //! Attack evidence in other parameters is kept, so `?token=…&q=1' or 1=1` still shows the injection.
 
@@ -38,7 +43,146 @@ pub const DEFAULT_PARAMS: &[&str] = &[
     "signature",
     "auth",
     "jwt",
+    // Payment and identity data (PCI DSS, personal-data law): verification codes, PINs, one-time
+    // codes, card fields, national ids. Card numbers themselves are also caught by value.
+    "cvv",
+    "cvv2",
+    "cvc",
+    "cvc2",
+    "cvn",
+    "pin",
+    "pincode",
+    "pin_code",
+    "otp",
+    "sms_code",
+    "card_number",
+    "cardnumber",
+    "card_no",
+    "pan",
+    "pinfl",
+    "jshshir",
+    "passport",
 ];
+
+/// Mask card numbers in an event whose other redaction is off.
+fn cards_only(ev: &mut Event) -> bool {
+    let mut changed = false;
+    let mut fix = |s: &mut String| {
+        if let Cow::Owned(m) = mask_cards(s) {
+            *s = m;
+            changed = true;
+        }
+    };
+    fix(&mut ev.path);
+    fix(&mut ev.query);
+    for f in &mut ev.findings {
+        fix(&mut f.evidence);
+    }
+    if let Some(fx) = ev.forensics.as_mut() {
+        for (_, v) in fx.headers.iter_mut() {
+            fix(v);
+        }
+    }
+    changed
+}
+
+/// Does this digit string look like a card number (network prefix, 13-19 digits, Luhn)?
+fn is_card(d: &[u8]) -> bool {
+    if !(13..=19).contains(&d.len()) {
+        return false;
+    }
+    let p = |n: usize| -> u32 {
+        d[..n]
+            .iter()
+            .fold(0u32, |a, b| a * 10 + u32::from(b - b'0'))
+    };
+    let prefix_ok = match d[0] {
+        b'4' => true,                                                           // Visa
+        b'5' => (50..=59).contains(&p(2)), // Mastercard, Maestro
+        b'2' => (2200..=2204).contains(&p(4)) || (2221..=2720).contains(&p(4)), // Mir, Mastercard
+        b'3' => (34..=39).contains(&p(2)), // Amex, JCB, Diners
+        b'6' => true,                      // Discover, UnionPay, Maestro
+        b'8' => p(4) == 8600,              // UzCard
+        b'9' => p(4) == 9860,              // Humo
+        _ => false,
+    };
+    if !prefix_ok {
+        return false;
+    }
+    // Luhn: double every second digit from the right.
+    let sum: u32 = d
+        .iter()
+        .rev()
+        .enumerate()
+        .map(|(i, c)| {
+            let v = u32::from(c - b'0');
+            if i % 2 == 1 {
+                let x = v * 2;
+                if x > 9 { x - 9 } else { x }
+            } else {
+                v
+            }
+        })
+        .sum();
+    sum.is_multiple_of(10)
+}
+
+/// Replace payment card numbers in `s` with `[CARD ****1234]`. Digits may be grouped by single
+/// spaces, dashes or `+` (a space in a query). Borrows when there is none.
+pub fn mask_cards(s: &str) -> Cow<'_, str> {
+    let b = s.as_bytes();
+    // Cheap exit: fewer than 13 digits cannot hold a card number.
+    if b.iter().filter(|c| c.is_ascii_digit()).count() < 13 {
+        return Cow::Borrowed(s);
+    }
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    let mut i = 0;
+    while i < b.len() {
+        // A run starts at a digit not preceded by a letter or digit.
+        if !b[i].is_ascii_digit() || (i > 0 && b[i - 1].is_ascii_alphanumeric()) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        let mut digits: Vec<u8> = Vec::with_capacity(19);
+        let mut j = i;
+        let mut end = i;
+        while j < b.len() && digits.len() <= 19 {
+            if b[j].is_ascii_digit() {
+                digits.push(b[j]);
+                j += 1;
+                end = j;
+            } else if matches!(b[j], b' ' | b'-' | b'+')
+                && j + 1 < b.len()
+                && b[j + 1].is_ascii_digit()
+                && j > start
+                && b[j - 1].is_ascii_digit()
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let bounded = end >= b.len() || !b[end].is_ascii_alphanumeric();
+        if bounded && is_card(&digits) {
+            let o = out.get_or_insert_with(|| String::with_capacity(s.len()));
+            o.push_str(&s[last..start]);
+            o.push_str("[CARD ****");
+            o.push_str(std::str::from_utf8(&digits[digits.len() - 4..]).unwrap_or(""));
+            o.push(']');
+            last = end;
+        }
+        i = end.max(i + 1);
+    }
+    match out {
+        Some(mut o) => {
+            o.push_str(&s[last..]);
+            Cow::Owned(o)
+        }
+        None => Cow::Borrowed(s),
+    }
+}
 
 /// Substrings that make any name a secret (`csrftoken`, `client_secret`, `newpassword`, `PHPSESSID`).
 const SECRET_SUBSTRINGS: &[&str] = &[
@@ -220,8 +364,12 @@ impl Redactor {
             .any(|w| self.names.iter().any(|x| x == w))
     }
 
-    /// Replace JWTs and long hex / base64 runs in free text.
+    /// Replace card numbers, JWTs and long hex / base64 runs in free text.
     pub fn patterns<'a>(&self, s: &'a str) -> Cow<'a, str> {
+        let carded = mask_cards(s);
+        if let Cow::Owned(c) = carded {
+            return Cow::Owned(self.patterns(&c).into_owned());
+        }
         if s.len() < 20 {
             return Cow::Borrowed(s);
         }
@@ -289,9 +437,15 @@ impl Redactor {
     /// Redact an event in place. Returns true when anything changed.
     pub fn event(&self, ev: &mut Event) -> bool {
         if !self.enabled {
-            return false;
+            // Card numbers are never kept, redaction on or off (PCI DSS).
+            return cards_only(ev);
         }
         let mut changed = false;
+        // REST paths carry card numbers too (/cards/8600.../balance).
+        if let Cow::Owned(p) = mask_cards(&ev.path) {
+            ev.path = p;
+            changed = true;
+        }
         if let Cow::Owned(q) = self.query(&ev.query) {
             ev.query = q;
             changed = true;
@@ -380,6 +534,60 @@ mod tests {
         ] {
             assert!(!r.is_secret_name(n), "{n} should be kept");
         }
+    }
+
+    #[test]
+    fn card_numbers_are_masked_by_value() {
+        // UzCard, Humo, Visa test numbers with valid check digits; grouped and plain.
+        let m = |s: &str| mask_cards(s).into_owned();
+        assert_eq!(
+            m("pay?from=8600123412341239&x=1"),
+            "pay?from=[CARD ****1239]&x=1"
+        );
+        assert_eq!(m("9860 1234 5678 9015"), "[CARD ****9015]");
+        assert_eq!(m("visa=4111-1111-1111-1111"), "visa=[CARD ****1111]");
+        assert_eq!(
+            m("/cards/4111111111111111/balance"),
+            "/cards/[CARD ****1111]/balance"
+        );
+        assert_eq!(m("q=4111+1111+1111+1111"), "q=[CARD ****1111]");
+        // Not cards: a bad check digit, a millisecond timestamp, an id inside a word, 12 digits.
+        assert_eq!(m("8600123412341234"), "8600123412341234");
+        assert_eq!(m("ts=1765480000000"), "ts=1765480000000");
+        assert_eq!(m("ord4111111111111111x"), "ord4111111111111111x");
+        assert_eq!(m("411111111111"), "411111111111");
+        // Short text borrows.
+        assert!(matches!(mask_cards("hello 123"), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn card_data_is_gone_from_the_event_even_with_redaction_off() {
+        let mut ev = crate::audit::host_stats::test_event(
+            "10.0.0.1",
+            "pay.bank.uz",
+            "/p2p/8600123412341239",
+            crate::core::Action::Log,
+        );
+        ev.query = "to=9860123456789015&cvv=123&amount=5000&pinfl=31234567890123".into();
+        ev.findings[0].evidence = "card 4111 1111 1111 1111 cvv 123".into();
+        let on = Redactor::new(true, &[]);
+        let mut a = ev.clone();
+        assert!(on.event(&mut a));
+        assert_eq!(a.path, "/p2p/[CARD ****1239]");
+        assert_eq!(
+            a.query,
+            "to=[CARD ****9015]&cvv=[REDACTED]&amount=5000&pinfl=[REDACTED]"
+        );
+        assert!(!a.findings[0].evidence.contains("4111 1111"));
+        let off = Redactor::new(false, &[]);
+        let mut b = ev.clone();
+        assert!(off.event(&mut b));
+        assert_eq!(b.path, "/p2p/[CARD ****1239]");
+        assert!(
+            b.query.contains("[CARD ****9015]") && b.query.contains("cvv=123"),
+            "{}",
+            b.query
+        );
     }
 
     #[test]

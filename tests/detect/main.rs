@@ -660,6 +660,28 @@ fn protocol_anomalies() {
     let r = Req::get("/", "").header("host", "evil.example");
     assert!(ids(r).contains(&"proto-004".to_string()));
     assert!(ids(Req::get("/index.php%00.jpg", "")).contains(&"proto-005".to_string()));
+    // Tomcat / Spring path-parameter bypass on a dot segment.
+    for p in [
+        "/public/..;/admin",
+        "/static/.;/actuator/env",
+        "/a/%2e%2e;x/b",
+        "/x/..;jsessionid=1/y",
+    ] {
+        assert!(
+            ids(Req::get(p, "")).contains(&"proto-013".to_string()),
+            "{p}"
+        );
+    }
+    for p in [
+        "/login;jsessionid=ABC",
+        "/a/b;v=1/c",
+        "/files/report..final;v2.pdf",
+    ] {
+        assert!(
+            !ids(Req::get(p, "")).contains(&"proto-013".to_string()),
+            "{p}"
+        );
+    }
     let r =
         Req::post("/x", "text/plain", b"hi".to_vec()).header("transfer-encoding", "gzip, chunked");
     assert!(ids(r).is_empty());

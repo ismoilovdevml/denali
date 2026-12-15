@@ -1021,6 +1021,7 @@ mod tests {
                 "",
             ),
             ("vp-java-006", "GET", "/actuator/heapdump", &[], ""),
+            ("vp-java-006", "GET", "/actuator;a=1/heapdump", &[], ""),
             (
                 "vp-php-005",
                 "GET",
