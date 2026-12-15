@@ -43,14 +43,14 @@ The installer:
 - upgrades in place when you run it again (config and keys are kept);
 - removes the binary and service with `| sudo sh -s -- --uninstall`.
 
-To pin a version, add `-s -- --version v0.4.3`.
+To pin a version, add `-s -- --version v0.4.5`.
 
 Other ways:
 
 ```sh
 docker run -p 8080:8080 -v ./denali.toml:/etc/denali/denali.toml ghcr.io/ismoilovdevml/denali:latest
 cargo install --git https://github.com/ismoilovdevml/denali
-helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.4.3   # Kubernetes
+helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.4.5   # Kubernetes
 ```
 
 ## Use
@@ -129,11 +129,11 @@ characters, the bot state of the client, and buttons for Copy as cURL, replay, e
 | **AI crawlers and agents** | A per-crawler policy (GPTBot, ClaudeBot, Bytespider, PerplexityBot and others) that can allow, log, challenge or block. A proof-of-work challenge for headless browsers and suspicious clients. JA4 TLS fingerprints. |
 | **Scanners and abuse** | Honeypot trap paths, bans based on scanner behaviour, rate limits per IP, path, API key, session, JWT subject or JA4 (429 with `Retry-After`; static files get their own bucket). Limits can be made exact across nodes with Valkey / Redis. Bans can cover only the offending client behind a shared NAT. Also account-takeover and credential-stuffing detection, threat-intelligence feeds and LLM prompt-injection checks. |
 | **Virtual patching and rules** | Rule packs for exploited CVEs: Spring, Struts, Spring Boot Actuator, Confluence, PHP frameworks, Symfony, WordPress, Drupal, 1C-Bitrix, Next.js, Vite, Grafana, GeoServer, Citrix, Fortinet, F5, Ivanti, PAN-OS, VMware, MOVEit, Exchange and Apache. Custom rules match paths, hosts (`stage-*`), headers, IPs, countries, ASNs, JA4 and feeds, with exceptions (`not_countries`, `not_paths`, ...). Staged rule rollout, change history with one-click rollback. |
-| **APIs** | OpenAPI positive security with parameter and JSON body validation, GraphQL depth, alias, batch and introspection limits, API discovery (shadow and zombie endpoints), response DLP (card numbers, keys, stack traces). |
-| **Audit** | Every blocked or logged request is written to an HMAC-SHA256 hash-chained JSONL file, and admin actions are recorded too. `verify-audit` finds edited, deleted or reordered records. An optional index makes days of events searchable in milliseconds. |
+| **APIs** | Object enumeration (BOLA / IDOR) per identity and route, OpenAPI positive security with parameter and JSON body validation, GraphQL depth, alias, batch and introspection limits, API discovery (shadow and zombie endpoints), response DLP (card numbers, keys, stack traces). |
+| **Audit** | Every blocked or logged request is written to an HMAC-SHA256 hash-chained JSONL file, and admin actions are recorded too. Payment card numbers are masked by value everywhere (PCI DSS), with CVV, PIN, OTP and national ids redacted by name. `verify-audit` finds edited, deleted or reordered records. An optional index makes days of events searchable in milliseconds. |
 | **Investigation** | An events explorer with a query bar, facets and drag-to-zoom timeline; dossiers for every IP, network, JA4, rule and host; request forensics with Copy as cURL; attack campaigns; searches across all nodes. Anomaly detection says what is unusual now and what changed, and a readiness report shows what block mode would stop on each host. |
-| **Alerts and reports** | Alert rules on traffic and on Denali itself to Telegram, Slack and webhooks, including one that fires the moment block mode stops one of your own servers. Scheduled PDF / XLSX reports. |
-| **Operations** | Live console, admin API, Prometheus `/metrics` with per-host and per-rule series, ready alert rules and a Grafana dashboard, text or JSON logs, `denali check` and `denali doctor`. Monitor and block mode per host, under-attack mode, hot reload on SIGHUP, graceful shutdown, TLS with SNI and certificate reload, upstream health checks and failover, gRPC, IP allow/deny lists. Statistics for up to 1,024 hosts by default. |
+| **Alerts and reports** | Alert rules on traffic and on Denali itself to Telegram, Slack and webhooks, set in the file or in the console, including one that fires the moment block mode stops one of your own servers. Scheduled PDF / XLSX reports. |
+| **Operations** | Live console, admin API, Prometheus `/metrics` with per-host and per-rule series, ready alert rules and a Grafana dashboard, text or JSON logs, `denali check` and `denali doctor`. Monitor and block mode per host, under-attack mode, hot reload on SIGHUP, graceful shutdown, TLS with SNI and certificate reload, upstream health checks and failover (a Health page shows them), internal CA and mutual TLS to upstreams, PROXY protocol behind L4 balancers, gRPC, IP allow/deny lists. Statistics for up to 1,024 hosts by default. |
 | **Teams** | Single sign-on with OIDC (Keycloak, Authentik, Entra ID, Okta, Google) or LDAP (FreeIPA, Active Directory), local console accounts next to SSO, viewer, operator and admin roles, and per-host access for teams. Branded block pages per host. Several nodes share bans, policies and rules. |
 | **Automation** | `denali ctl` manages a running instance from the shell (status, mode, bans, rules, live events, exports), with personal API tokens (`dnl_...`) bound to an account: role-capped, expiring, revocable, audited and replicated across nodes. |
 | **Integrations** | Events stream to Grafana Loki, Splunk HEC, syslog (RFC 5424, JSON or CEF) and signed webhooks. Exports to CSV, JSON, XLSX and PDF. A Helm chart. |
