@@ -207,6 +207,54 @@ paths = ["/api/*/accounts/*", "/api/*/cards/*", "/api/*/customers/*"]
 | `paths` | `[]` | Path globs to watch; empty = every path with an id in it. |
 | `hosts` | `[]` | Hosts to watch; empty = every host. |
 
+Flagged identities (last hour) are listed on the Health page.
+
+## `[[jwt]]`
+
+Bearer token verification on API paths. The signature is checked against the identity provider's
+keys (JWKS), then `iss`, `aud`, `exp` and `nbf`. A forged token, one signed by another
+provider, an expired one or a token for another audience is stopped before the API sees it, and
+`jwt_sub` (rate limits, `[bola]`) can no longer be gamed by inventing a new `sub` per request:
+with `action = "block"` only verified tokens get through.
+
+Only RS256, ES256 and EdDSA are accepted (the same list as console sign-in): `alg: none`, HMAC
+tokens and keys embedded in the token (`jwk`, `jku`, `x5u`, `x5c`) are refused. Keys from
+`jwks_url` are fetched at start and every `refresh_secs`; a token with an unknown `kid` triggers one
+early refetch (at most every 30 s). While no key has been loaded yet, tokens pass unchecked with a
+`jwt-000` note rather than locking everyone out. Air-gapped sites use `jwks_file` (re-read on
+reload).
+
+```toml
+[[jwt]]
+name = "mobile-api"
+hosts = ["api.bank.uz"]
+paths = ["/api/*"]
+except_paths = ["/api/auth/*", "/api/health"]
+issuer = "https://sso.bank.uz/realms/retail"
+audience = ["mobile-app"]
+jwks_url = "https://sso.bank.uz/realms/retail/protocol/openid-connect/certs"
+action = "log"                  # block once the Health page shows only expected refusals
+```
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | Shown in findings and on the Health page. |
+| `hosts`, `paths` | `[]` | Hosts and path globs covered; empty = all. The first policy that covers a request applies. |
+| `except_paths` | `[]` | Globs inside `paths` that need no token (sign-in, health checks). |
+| `issuer` | required | Expected `iss`, exactly. |
+| `audience` | `[]` | Accepted `aud` values; empty = not checked. |
+| `jwks_url` / `jwks_file` | | One of them. `jwks_url` must be https (http only on loopback). |
+| `ca_file` | | CA bundle for an internal identity provider. |
+| `algorithms` | `["RS256", "ES256", "EdDSA"]` | |
+| `required` | `true` | A request without a token is `jwt-001`. `false`: only tokens that are present are checked. |
+| `action` | `"log"` | `log` or `block`. |
+| `token` | `"authorization"` | `authorization` (`Bearer`), `header:<name>` or `cookie:<name>`. |
+| `leeway_secs` | `60` | Clock skew allowed on `exp` and `nbf`. |
+| `refresh_secs` | `3600` | JWKS refresh interval. |
+
+Findings: `jwt-001` no token, `jwt-002` bad signature, format or algorithm, `jwt-003` wrong
+issuer or audience, expired or not yet valid. Counts per policy are on the Health page.
+
 ## `[detect]`
 
 | Key | Default | Meaning |

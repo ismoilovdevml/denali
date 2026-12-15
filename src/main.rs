@@ -205,6 +205,10 @@ async fn run(path: PathBuf, cfg: Config) -> anyhow::Result<()> {
         });
     }
     tokio::spawn(denali::admin::schedule::run(state.clone()));
+    {
+        let jwt = state.jwt.load_full();
+        tokio::spawn(async move { jwt.prime().await });
+    }
     tokio::spawn(denali::metrics::summary_loop(
         state.clone(),
         std::time::Duration::from_secs(60),

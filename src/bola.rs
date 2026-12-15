@@ -58,6 +58,16 @@ struct Track {
     /// (unix seconds, id hash), distinct ids only, oldest first.
     ids: VecDeque<(u32, u64)>,
     blocked_until: u64,
+    /// Set once flagged: who, where, when and how often, for the Health page.
+    flagged: Option<Box<Flagged>>,
+}
+
+struct Flagged {
+    who: String,
+    host: String,
+    template: String,
+    at_ms: u64,
+    times: u32,
 }
 
 const MAX_TRACKS: usize = 100_000;
@@ -99,6 +109,42 @@ impl Bola {
 
     pub fn enabled(&self) -> bool {
         self.cfg.enabled
+    }
+
+    /// Settings, tracked identities and the most recent flagged ones (Health page).
+    pub fn status(&self, now_ms: u64, limit: usize) -> serde_json::Value {
+        let mut flagged: Vec<serde_json::Value> = Vec::new();
+        let mut all: Vec<(u64, serde_json::Value)> = self
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                let f = t.flagged.as_ref()?;
+                Some((
+                    f.at_ms,
+                    serde_json::json!({
+                        "who": f.who,
+                        "host": f.host,
+                        "route": f.template,
+                        "at_ms": f.at_ms,
+                        "times": f.times,
+                        "blocked_until_ms": (t.blocked_until > now_ms).then_some(t.blocked_until),
+                    }),
+                ))
+            })
+            .collect();
+        let total = all.len();
+        all.sort_by_key(|x| std::cmp::Reverse(x.0));
+        flagged.extend(all.into_iter().take(limit).map(|(_, v)| v));
+        serde_json::json!({
+            "enabled": self.cfg.enabled,
+            "key": self.cfg.key,
+            "max_ids": self.cfg.max_ids,
+            "window_secs": self.cfg.window_secs,
+            "action": self.cfg.action.as_str(),
+            "tracked": self.count.load(Relaxed),
+            "flagged_total": total,
+            "flagged": flagged,
+        })
     }
 
     fn hash(&self, parts: &[&str]) -> u64 {
@@ -166,7 +212,11 @@ impl Bola {
             {
                 let horizon = now_s.saturating_sub(window as u32);
                 self.tracks.retain(|_, t| {
-                    t.blocked_until > now_ms || t.ids.back().is_some_and(|(s, _)| *s >= horizon)
+                    t.blocked_until > now_ms
+                        || t.ids.back().is_some_and(|(s, _)| *s >= horizon)
+                        || t.flagged
+                            .as_ref()
+                            .is_some_and(|f| f.at_ms + 3_600_000 > now_ms)
                 });
                 self.count.store(self.tracks.len(), Relaxed);
             }
@@ -212,6 +262,14 @@ impl Bola {
                 t.blocked_until = now_ms + self.cfg.block_secs.max(1) * 1000;
             }
             t.ids.clear();
+            let times = t.flagged.as_ref().map_or(0, |f| f.times) + 1;
+            t.flagged = Some(Box::new(Flagged {
+                who: format!("{who_kind} {who_short}"),
+                host: host.clone(),
+                template: template.clone(),
+                at_ms: now_ms,
+                times,
+            }));
             return Some((
                 finding(
                     &template,
@@ -348,6 +406,11 @@ mod tests {
             )
             .is_none()
         );
+        let st = b.status(t0 + 6000, 10);
+        assert_eq!(st["flagged_total"], 1);
+        assert_eq!(st["flagged"][0]["who"], "JWT sub mallory");
+        assert_eq!(st["flagged"][0]["route"], "/api/v1/accounts/{id}");
+        assert!(st["flagged"][0]["blocked_until_ms"].is_u64());
         // Paths without an id are never counted; without a token the IP is the identity.
         let u: http::Uri = "/api/v1/accounts".parse().unwrap();
         assert!(

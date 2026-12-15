@@ -667,6 +667,25 @@ impl Proxy {
         if let Some(n) = declared_len {
             bytes_in = bytes_in.max(n);
         }
+        // Bearer tokens on API paths (`[[jwt]]`): forged, expired or foreign tokens.
+        let jwt = state.jwt.load();
+        if !jwt.is_empty() && !v.bypass {
+            let view = ReqView {
+                client_ip,
+                method: &parts.method,
+                uri: &uri,
+                path: &path,
+                query: &query,
+                headers: &parts.headers,
+                body: b"",
+                body_truncated: false,
+                tls: tls.as_deref(),
+            };
+            if let (Some((f, a)), _) = jwt.check(&view, &norm_path, &host, now) {
+                v.findings.push(f);
+                v.forced = Some(v.forced.map_or(a, |cur| cur.max(a)));
+            }
+        }
         // Object enumeration (`[bola]`): one identity walking through other people's ids.
         let bola = state.bola.load();
         if bola.enabled() && !v.bypass {

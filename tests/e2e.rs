@@ -2423,3 +2423,102 @@ async fn a_client_rewriting_its_payload_is_banned() {
     }
     assert!(state.bans.check(&ip, denali::core::now_ms()).is_none());
 }
+
+/// Serves one JWKS document at any path.
+async fn spawn_jwks(doc: String) -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    let doc = Arc::new(doc);
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = l.accept().await.unwrap();
+            let doc = doc.clone();
+            tokio::spawn(async move {
+                let svc = service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                    let doc = doc.clone();
+                    async move {
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                            Bytes::from(doc.as_bytes().to_vec()),
+                        )))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(s), svc)
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn api_tokens_are_verified_against_the_jwks() {
+    use base64::Engine as _;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let rng = ring::rand::SystemRandom::new();
+    let key = |rng: &ring::rand::SystemRandom| {
+        Ed25519KeyPair::from_pkcs8(Ed25519KeyPair::generate_pkcs8(rng).unwrap().as_ref()).unwrap()
+    };
+    let (idp, stranger) = (key(&rng), key(&rng));
+    let jwks = serde_json::json!({ "keys": [{
+        "kty": "OKP", "crv": "Ed25519", "kid": "k1", "alg": "EdDSA", "use": "sig",
+        "x": b64.encode(idp.public_key().as_ref()),
+    }]})
+    .to_string();
+    let now = denali::core::now_ms() / 1000;
+    let sign = |k: &Ed25519KeyPair, iss: &str, exp: u64| {
+        let h = b64.encode(r#"{"alg":"EdDSA","kid":"k1","typ":"JWT"}"#);
+        let c = b64.encode(
+            serde_json::json!({ "iss": iss, "aud": "mobile", "sub": "client-7", "exp": exp })
+                .to_string(),
+        );
+        let input = format!("{h}.{c}");
+        format!("{input}.{}", b64.encode(k.sign(input.as_bytes()).as_ref()))
+    };
+    let jwks_at = spawn_jwks(jwks).await;
+    let (addr, state) = spawn_denali(&format!(
+        "[[jwt]]\nname = \"api\"\nissuer = \"https://sso.bank.test\"\naudience = [\"mobile\"]\npaths = [\"/api/*\"]\nexcept_paths = [\"/api/auth/*\"]\njwks_url = \"http://{jwks_at}/certs\"\naction = \"block\"\n"
+    ))
+    .await;
+    state.jwt.load_full().prime().await;
+    let call = |tok: Option<String>| {
+        let auth = tok
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        get_with("/api/accounts/1", &auth)
+    };
+    let (st, _) = send(
+        addr,
+        &call(Some(sign(&idp, "https://sso.bank.test", now + 300))),
+    )
+    .await;
+    assert_eq!(st, 200, "a good token");
+    for (what, tok) in [
+        ("no token", None),
+        (
+            "another key",
+            Some(sign(&stranger, "https://sso.bank.test", now + 300)),
+        ),
+        (
+            "expired",
+            Some(sign(&idp, "https://sso.bank.test", now - 600)),
+        ),
+        (
+            "another issuer",
+            Some(sign(&idp, "https://evil.test", now + 300)),
+        ),
+    ] {
+        let (st, _) = send(addr, &call(tok)).await;
+        assert_eq!(st, 403, "{what}");
+    }
+    let (st, _) = send(addr, &get("/api/auth/login")).await;
+    assert_eq!(st, 200, "an excepted path");
+    let (st, _) = send(addr, &get("/")).await;
+    assert_eq!(st, 200, "outside the policy");
+    let s = state.jwt.load().status(denali::core::now_ms());
+    assert_eq!(
+        (s[0]["valid"].as_u64(), s[0]["keys"].as_u64()),
+        (Some(1), Some(1))
+    );
+}

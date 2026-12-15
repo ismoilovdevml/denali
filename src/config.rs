@@ -34,6 +34,9 @@ pub struct Config {
     pub ato: crate::ato::AtoConfig,
     /// Object enumeration (BOLA / IDOR) detection (`[bola]`).
     pub bola: crate::bola::BolaConfig,
+    /// Bearer token verification on API paths (`[[jwt]]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub jwt: Vec<crate::apijwt::JwtPolicy>,
     /// Cluster-wide rate limits through Valkey / Redis (`[rate_store]`).
     pub rate_store: crate::ratestore::RateStoreConfig,
     /// Branded block and challenge pages per host (`[[branding]]`).
@@ -125,6 +128,7 @@ impl Config {
         }
         // Upstream TLS files: readable and parseable, or the config is refused.
         crate::net::tls::upstream_client_config(&self.server)?;
+        crate::apijwt::JwtGate::compile(&self.jwt)?;
         if self
             .server
             .api_path_prefixes

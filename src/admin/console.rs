@@ -1837,6 +1837,8 @@ pub fn health(st: &AppState) -> Value {
             "over_budget": over_budget,
         },
         "ato": st.ato.load().json(crate::core::now_ms(), 50),
+        "bola": st.bola.load().status(crate::core::now_ms(), 50),
+        "jwt": st.jwt.load().status(crate::core::now_ms()),
         "proxy_protocol": cfg.server.proxy_protocol,
         "upstream_tls": {
             "ca_file": cfg.server.upstream_ca_file,

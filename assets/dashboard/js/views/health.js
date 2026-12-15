@@ -1,5 +1,6 @@
 // Health: the machinery behind the traffic. Upstream targets, connections and the inspection pool,
-// the audit log and event index, SIEM sinks, response DLP and account-takeover blocks.
+// the audit log and event index, SIEM sinks, response DLP, account-takeover blocks, object
+// enumeration (BOLA) and API token verification.
 import { h, mount, api, toast, confirmBox, fmtInt, fmtNum, fmtBytes, fmtAgo, fmtTime, fmtDur, badge, userBusy } from '../lib.js';
 
 const ok = (good, yes = 'OK', no = 'Problem') => badge(good ? 'allow' : 'block', good ? yes : no);
@@ -15,6 +16,8 @@ export function render(root, ctx) {
   const sinks = h('div');
   const dlp = h('div');
   const ato = h('div');
+  const bola = h('div');
+  const jwt = h('div');
   mount(root,
     summary,
     h('div', { class: 'grid g-2-1' },
@@ -25,7 +28,10 @@ export function render(root, ctx) {
       h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'SIEM delivery' }), h('p', { class: 'card-sub', text: 'Events streamed to Loki, Splunk, syslog and webhooks ([[audit.sink]]).' })), sinks)),
     h('div', { class: 'grid g-2-1' },
       h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'Response data-leak protection' }), h('p', { class: 'card-sub', text: 'Card numbers, private keys, secrets and error traces in upstream answers ([dlp]).' })), dlp),
-      h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'Login attacks' }), h('p', { class: 'card-sub', text: 'Accounts under a distributed attack, and IPs and TLS fingerprints used for credential stuffing, while they are blocked ([[ato.endpoint]]).' })), ato)));
+      h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'Login attacks' }), h('p', { class: 'card-sub', text: 'Accounts under a distributed attack, and IPs and TLS fingerprints used for credential stuffing, while they are blocked ([[ato.endpoint]]).' })), ato)),
+    h('div', { class: 'grid g-2-1' },
+      h('section', { class: 'glass card card-in' }, h('div', null, h('h2', { text: 'API tokens' }), h('p', { class: 'card-sub', text: 'Bearer tokens checked against the identity provider\'s keys: signature, issuer, audience, expiry ([[jwt]]).' })), jwt),
+      h('section', { class: 'glass card card-in wide' }, h('div', null, h('h2', { text: 'Object enumeration (BOLA)' }), h('p', { class: 'card-sub', text: 'Identities that walked through more object ids than a customer ever does: /api/accounts/10001, 10002, 10003 … ([bola]).' })), bola)));
 
   function drawSummary(j) {
     const p = j.proxy || {};
@@ -41,7 +47,8 @@ export function render(root, ctx) {
       card('Connections', fmtInt(c.open || 0), `of ${fmtInt(c.max || 0)} · ${pct(c.open || 0, c.max || 1)}% used`, pct(c.open || 0, c.max || 1) < 80),
       card('Audit trail', auditBad ? `${fmtInt(auditBad)} lost` : 'Complete', `chain #${fmtInt(j.audit.chain_seq || 0)} · ${j.audit.alg === 'hmac-sha256' ? 'HMAC' : 'SHA-256'}`, !auditBad),
       card('SIEM sinks', (j.sinks || []).length ? `${(j.sinks || []).length - sinkBad} / ${(j.sinks || []).length} delivering` : 'None', sinkBad ? `${sinkBad} failing` : (j.sinks || []).length ? 'all delivering' : 'no [[audit.sink]]', !sinkBad),
-      card('Login attacks', fmtInt(j.ato.blocked_total || 0), (j.ato.endpoints || []).length ? 'blocked now' : 'no [[ato.endpoint]]', !(j.ato.blocked_total > 0)));
+      card('Login attacks', fmtInt(j.ato.blocked_total || 0), (j.ato.endpoints || []).length ? 'blocked now' : 'no [[ato.endpoint]]', !(j.ato.blocked_total > 0)),
+      card('Enumeration', fmtInt((j.bola || {}).flagged_total || 0), (j.bola || {}).enabled ? 'identities flagged (last hour)' : '[bola] off', !((j.bola || {}).flagged_total > 0)));
   }
 
   function drawUpstreams(j) {
@@ -156,11 +163,50 @@ export function render(root, ctx) {
       h('button', { class: 'btn sm', type: 'button', text: 'Login-attack events', onclick: () => ctx.explore({ rule: 'ato-*' }) }));
   }
 
+  function drawJwt(j) {
+    const ps = j.jwt || [];
+    if (!ps.length) {
+      mount(jwt, h('p', { class: 'empty', text: 'No token policy. Add [[jwt]] (issuer, jwks_url or jwks_file, paths) to refuse forged, expired and foreign bearer tokens before they reach the API, and to make jwt_sub rate limits and BOLA key on verified identities only.' }));
+      return;
+    }
+    mount(jwt, ps.map((p) => h('div', { class: 'col gap4' },
+      h('b', { text: `${p.name} · ${p.action}` }),
+      kv([
+        ['Keys', p.keys ? h('span', { class: 'row' }, ok(!p.error, `${p.keys} loaded`, 'Refresh failing'), h('span', { class: 'small muted', text: `${p.source === 'file' ? 'from jwks_file' : 'from jwks_url'}${p.keys_age_secs != null ? ` · ${fmtDur(p.keys_age_secs)} ago` : ''}` })) : ok(false, '', 'Not loaded')],
+        p.error ? ['Last error', p.error] : null,
+        ['Issuer', p.issuer],
+        ['Scope', `${p.hosts.length ? p.hosts.join(', ') : 'every host'} · ${p.paths.length ? p.paths.join(', ') : 'every path'}${p.required ? '' : ' · token optional'}`],
+        ['Valid', fmtInt(p.valid)],
+        ['Refused', `${fmtInt(p.missing)} missing · ${fmtInt(p.invalid)} bad signature or format · ${fmtInt(p.bad_claims)} wrong issuer, audience or expired`],
+        p.unchecked ? ['Not checked (no keys yet)', fmtInt(p.unchecked)] : null,
+      ]))),
+      h('button', { class: 'btn sm', type: 'button', text: 'Token events', onclick: () => ctx.explore({ rule: 'jwt-*' }) }));
+  }
+
+  function drawBola(j) {
+    const b = j.bola || {};
+    if (!b.enabled) {
+      mount(bola, h('p', { class: 'empty', text: 'Off. [bola] enabled = true counts, per identity and route, how many different object ids are touched: one customer reading thousands of accounts is a scraper or a stolen token.' }));
+      return;
+    }
+    mount(bola,
+      h('p', { class: 'small muted', text: `Counted per ${b.key} · more than ${b.max_ids} ids in ${b.window_secs} s → ${b.action} · ${fmtInt(b.tracked)} tracked` }),
+      (b.flagged || []).length ? h('div', { class: 'table-wrap' }, h('table', null,
+        h('thead', null, h('tr', null, ['Who', 'Route', 'When', 'Times', 'State'].map((t, i) => h('th', { class: i === 3 ? 'right' : '', text: t })))),
+        h('tbody', null, b.flagged.map((f) => h('tr', null,
+          h('td', { class: 'mono small', text: f.who }),
+          h('td', { class: 'mono small', text: `${f.host}${f.route}` }),
+          h('td', { class: 'small nowrap', text: fmtAgo(f.at_ms) }),
+          h('td', { class: 'right num', text: fmtInt(f.times) }),
+          h('td', { class: 'small' }, f.blocked_until_ms ? badge('block', `${b.action} until ${fmtTime(f.blocked_until_ms)}`) : h('span', { class: 'muted', text: 'flagged' }))))))) : h('p', { class: 'empty', text: 'No identity has enumerated objects in the last hour.' }),
+      h('button', { class: 'btn sm', type: 'button', text: 'Enumeration events', onclick: () => ctx.explore({ rule: 'bola-*' }) }));
+  }
+
   async function load() {
     let j;
     try { j = await api('/api/health'); } catch (e) { if (e.status !== 401) mount(summary, h('p', { class: 'form-err', text: e.message })); return; }
     if (userBusy(root)) return;
-    drawSummary(j); drawUpstreams(j); drawConn(j); drawAudit(j); drawSinks(j); drawDlp(j); drawAto(j);
+    drawSummary(j); drawUpstreams(j); drawConn(j); drawAudit(j); drawSinks(j); drawDlp(j); drawAto(j); drawJwt(j); drawBola(j);
   }
   load();
   const timer = setInterval(() => { if (!document.hidden) load(); }, 10000);

@@ -2,6 +2,7 @@
 
 pub mod admin;
 pub mod alert;
+pub mod apijwt;
 pub mod apisec;
 pub mod ato;
 pub mod audit;

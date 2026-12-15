@@ -51,6 +51,8 @@ pub struct AppState {
     pub ato: ArcSwap<crate::ato::Ato>,
     /// Object enumeration detection (`[bola]`).
     pub bola: ArcSwap<crate::bola::Bola>,
+    /// Bearer token verification (`[[jwt]]`).
+    pub jwt: ArcSwap<crate::apijwt::JwtGate>,
     /// Endpoints seen in the traffic (`[api] discovery`).
     pub apis: crate::apisec::discovery::Catalog,
     /// Every version of the console overrides, oldest first (see [`OverridesVersion`]).
@@ -113,6 +115,7 @@ impl AppState {
         let dlp = crate::dlp::Dlp::compile(&cfg.dlp)?;
         let ato = crate::ato::Ato::compile(&cfg.ato)?;
         let bola = crate::bola::Bola::compile(&cfg.bola)?;
+        let jwt = crate::apijwt::JwtGate::compile(&cfg.jwt)?;
         let state_dir = crate::persist::state_dir(&cfg);
         let bot = bot::BotGuard::with_state_dir(&cfg.bot, state_dir.as_deref());
         let audit = audit::Auditor::new(&cfg.audit)?;
@@ -189,6 +192,7 @@ impl AppState {
             dlp: ArcSwap::from_pointee(dlp),
             ato: ArcSwap::from_pointee(ato),
             bola: ArcSwap::from_pointee(bola),
+            jwt: ArcSwap::from_pointee(jwt),
             apis: crate::apisec::discovery::Catalog::default(),
             history_lines: AtomicUsize::new(
                 hist_path
@@ -389,6 +393,8 @@ impl AppState {
         let bola = (cfg.bola != self.cfg.load().bola)
             .then(|| crate::bola::Bola::compile(&cfg.bola))
             .transpose()?;
+        // Recompiled on every reload: a jwks_file may have been replaced (key rotation offline).
+        let jwt = crate::apijwt::JwtGate::compile(&cfg.jwt)?;
         let geo = geo::Geo::open(&cfg.geoip)?;
         // Validate the sign-in providers before anything is swapped.
         let token = cfg.admin.resolve_token()?;
@@ -406,6 +412,11 @@ impl AppState {
         }
         if let Some(b) = bola {
             self.bola.store(Arc::new(b));
+        }
+        let jwt = Arc::new(jwt);
+        self.jwt.store(jwt.clone());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move { jwt.prime().await });
         }
         self.apis.set_capacity(if cfg.api.discovery {
             cfg.api.discovery_capacity
