@@ -485,19 +485,45 @@ fn heuristics_through_guard() {
     );
 }
 
+/// Edge report 2026-12-16: under `ban_scope = "ip_ua"` a script's 404s tripped the scanner
+/// threshold and the next request on the address, a browser with no errors of its own, took the
+/// ban. The flag now belongs to the client whose error crossed the threshold.
+#[test]
+fn scanner_ban_goes_to_the_client_that_scanned() {
+    let g = guard(|c| c.ban_scope = softban::BanScope::IpUa);
+    let ip: IpAddr = "192.0.2.60".parse().unwrap();
+    let script = "python-requests/2.32";
+    for i in 0..25u64 {
+        g.observe(
+            ip,
+            script,
+            None,
+            &format!("/api/files/{i}"),
+            404,
+            T0 + i * 400,
+        );
+    }
+    // A browser on the same address (office NAT) is not the scanner.
+    let v = g.check(&Req::browser("192.0.2.60", "/").view(), T0 + 11_000);
+    assert!(cats(&v).is_empty(), "{:?}", v.findings);
+    let s = Req::browser("192.0.2.60", "/next").header("user-agent", script);
+    let v = g.check(&s.view(), T0 + 11_100);
+    assert_eq!(cats(&v), vec![Category::Scanner]);
+}
+
 #[test]
 fn scanner_behaviour_bans_on_next_check() {
     let g = guard(|_| {});
     let ip: IpAddr = "192.0.2.50".parse().unwrap();
     for i in 0..24u64 {
-        g.observe(ip, "", &format!("/probe{i}.php"), 404, T0 + i * 500);
+        g.observe(ip, "", None, &format!("/probe{i}.php"), 404, T0 + i * 500);
     }
     assert!(
         g.check(&Req::browser("192.0.2.50", "/").view(), T0 + 13_000)
             .findings
             .is_empty()
     );
-    g.observe(ip, "", "/probe-last.php", 404, T0 + 13_000);
+    g.observe(ip, "", None, "/probe-last.php", 404, T0 + 13_000);
     let v = g.check(&Req::browser("192.0.2.50", "/").view(), T0 + 13_100);
     assert_eq!(cats(&v), vec![Category::Scanner]);
     assert_eq!((v.action, v.ban_secs), (Some(Action::Block), Some(600)));
@@ -510,9 +536,9 @@ fn scanner_behaviour_bans_on_next_check() {
     // 200s and 500s never count; nor does a broken asset hit many times.
     let ip2: IpAddr = "192.0.2.51".parse().unwrap();
     for i in 0..100u64 {
-        g.observe(ip2, "", "/missing.png", 404, T0 + i);
-        g.observe(ip2, "", &format!("/x{i}"), 200, T0 + i);
-        g.observe(ip2, "", &format!("/y{i}"), 500, T0 + i);
+        g.observe(ip2, "", None, "/missing.png", 404, T0 + i);
+        g.observe(ip2, "", None, &format!("/x{i}"), 200, T0 + i);
+        g.observe(ip2, "", None, &format!("/y{i}"), 500, T0 + i);
     }
     assert!(
         g.check(&Req::browser("192.0.2.51", "/").view(), T0 + 200)
@@ -846,7 +872,7 @@ fn challenge_pages_do_not_count_as_scanner_errors() {
             g.check(&r.view(), T0 + i * 100).action,
             Some(Action::Challenge)
         );
-        g.observe(r.ip, "", &r.path, 403, T0 + i * 100);
+        g.observe(r.ip, "", None, &r.path, 403, T0 + i * 100);
     }
     let v = g.check(&Req::browser(ip, "/next").view(), T0 + 5000);
     assert!(!cats(&v).contains(&Category::Scanner));
@@ -864,7 +890,7 @@ fn concurrent_use() {
                 let ip = std::net::Ipv4Addr::from(0x0a00_0000 + (t << 16) + (i % 700)).to_string();
                 let r = Req::browser(&ip, "/x");
                 g.check(&r.view(), T0 + i as u64);
-                g.observe(r.ip, "", "/missing", 404, T0 + i as u64);
+                g.observe(r.ip, "", None, "/missing", 404, T0 + i as u64);
                 if i % 1000 == 0 {
                     g.reconfigure(&BotConfig {
                         max_tracked_ips: 500,
@@ -1153,9 +1179,9 @@ fn client_state_shows_progress_towards_the_scanner_threshold() {
     assert_eq!(s["seen"], false);
     g.check(&Req::browser("192.0.2.60", "/").view(), T0);
     for i in 0..6u64 {
-        g.observe(ip, "", &format!("/missing{i}.php"), 404, T0 + i * 100);
+        g.observe(ip, "", None, &format!("/missing{i}.php"), 404, T0 + i * 100);
     }
-    g.observe(ip, "", "/missing0.php", 404, T0 + 700);
+    g.observe(ip, "", None, "/missing0.php", 404, T0 + 700);
     let s = g.client_state(ip, T0 + 1_000);
     assert_eq!(s["seen"], true, "{s}");
     assert_eq!(s["state"]["scanner"]["errors"], 7);

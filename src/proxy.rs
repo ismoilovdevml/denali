@@ -985,10 +985,18 @@ impl Proxy {
                 .and_then(|v| v.to_str().ok())
                 .map(|v| truncate(v, 100));
         }
-        if !v.bypass {
-            state
-                .bot
-                .observe(client_ip, &ev.user_agent, &path, ev.status, now);
+        // Scanner behaviour counts the application's answers only: a 403 Denali gave itself
+        // (a detection, a rule) is already a finding, and counting it would turn one false
+        // positive on an upload into a ban on every site.
+        if !v.bypass && ev.upstream_ms.is_some() {
+            state.bot.observe(
+                client_ip,
+                &ev.user_agent,
+                ev.ja4.as_deref(),
+                &path,
+                ev.status,
+                now,
+            );
         }
         // Allowed although the bot guard had a (low) suspicion: counted separately; the event is
         // still recorded so the totals stay right.

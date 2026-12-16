@@ -108,6 +108,7 @@ fn a_service_polling_missing_ids_is_not_a_scanner() {
             g.observe(
                 ip.parse().unwrap(),
                 "",
+                None,
                 &format!("/api/v1/signing-processes/{i}"),
                 404,
                 T0 + i * 10,

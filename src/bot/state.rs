@@ -79,8 +79,13 @@ pub struct IpState {
     pub denied: u32,
     /// Recent error responses: (unix seconds, path hash). Allocated lazily, bounded by the scanner thresholds.
     pub errors: Option<Box<VecDeque<(u32, u32)>>>,
-    /// Set by `observe` when the scanner threshold trips; consumed by the next `check`.
+    /// Set by `observe` when the scanner threshold trips; consumed by the next `check` of the
+    /// same client.
     pub scanner_flag: bool,
+    /// The client (ban-scope fingerprint: user agent or JA4) whose error crossed the threshold;
+    /// 0 = the whole address (`ban_scope = "ip"`). Under a narrow ban scope the flag is consumed
+    /// only by that client, so another browser on a shared address is not banned in its place.
+    pub scanner_client: u64,
     /// Challenge pages handed out (403) whose status `observe` should not count as errors.
     pub pending_challenges: u8,
     /// Last automation suspicion score (capped), used to raise the challenge difficulty.

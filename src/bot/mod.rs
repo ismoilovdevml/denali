@@ -1080,8 +1080,13 @@ impl BotGuard {
         let service_skip = v.service.as_ref().is_some_and(|m| m.skip_rate_limits);
         let skip_limits = static_get || service_skip;
         let skip_scanner = v.service.as_ref().is_some_and(|m| m.skip_scanner);
+        let client =
+            softban::fingerprint(cfg.ban_scope, req.user_agent(), req.ja4()).map_or(0, |f| f.0);
         let gate = self.ips.access(key, now_ms, &c.table, |s, overflow| {
-            if !overflow && s.scanner_flag {
+            if !overflow
+                && s.scanner_flag
+                && (s.scanner_client == 0 || s.scanner_client == client)
+            {
                 s.scanner_flag = false;
                 if !skip_scanner {
                     return Gate::Scanner;
@@ -1640,7 +1645,15 @@ impl BotGuard {
 
     /// Called after the response status is known (feeds scanner behaviour). Only the statuses in
     /// `scanner_statuses` (default 403, 404) on non-asset paths count.
-    pub fn observe(&self, ip: IpAddr, ua: &str, path: &str, status: u16, now_ms: u64) {
+    pub fn observe(
+        &self,
+        ip: IpAddr,
+        ua: &str,
+        ja4: Option<&str>,
+        path: &str,
+        status: u16,
+        now_ms: u64,
+    ) {
         let c = self.cfg.load();
         let cfg = &c.cfg;
         if !cfg.enabled || !cfg.scanner_enabled || !cfg.scanner_statuses.contains(&status) {
@@ -1659,6 +1672,7 @@ impl BotGuard {
         self.ips.maybe_sweep(now_ms);
         let h = path_hash(&norm);
         let key = client_key(ip, cfg.ipv6_prefix);
+        let client = softban::fingerprint(cfg.ban_scope, ua, ja4).map_or(0, |f| f.0);
         self.ips.access(key, now_ms, &c.table, |s, overflow| {
             if overflow {
                 return;
@@ -1675,6 +1689,7 @@ impl BotGuard {
                 cfg.scanner_min_paths,
             ) {
                 s.scanner_flag = true;
+                s.scanner_client = client;
                 s.errors = None;
             }
         });
