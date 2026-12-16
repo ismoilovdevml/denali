@@ -858,7 +858,15 @@ impl Proxy {
                     block_page(
                         &ev.id,
                         &cfg.server.server_header,
-                        crate::branding::block_html(&ev.id, brand, lang),
+                        crate::branding::block_html(
+                            &ev.id,
+                            brand,
+                            lang,
+                            crate::branding::Visit {
+                                host: &host,
+                                client_ip: &client_ip.to_string(),
+                            },
+                        ),
                     )
                 }
             },
@@ -941,8 +949,9 @@ impl Proxy {
                         .unwrap_or("")
                         .to_string();
                     if !is_head && dlp.wants(&host, &norm_path, &ct) {
-                        let withheld =
-                            |id: &str| withheld_response(id, dlp_api, cfg, &host, &dlp_lang);
+                        let withheld = |id: &str| {
+                            withheld_response(id, dlp_api, cfg, &host, client_ip, &dlp_lang)
+                        };
                         apply_dlp(r, &dlp, !monitor, &mut ev, &withheld).await
                     } else {
                         r
@@ -1846,6 +1855,7 @@ fn block_page(event_id: &str, server: &str, html: String) -> Response<RespBody> 
         .header(header::CACHE_CONTROL, "no-store")
         .header(header::SERVER, server)
         .header("x-denali-event", event_id)
+        .header(header::CONTENT_SECURITY_POLICY, crate::branding::page_csp())
         .body(full(Bytes::from(html)))
         .unwrap()
 }
@@ -1926,6 +1936,7 @@ fn withheld_response(
     api: bool,
     cfg: &crate::config::Config,
     host: &str,
+    client_ip: IpAddr,
     accept_language: &str,
 ) -> Response<RespBody> {
     let mut r = if api {
@@ -1940,7 +1951,15 @@ fn withheld_response(
         let mut r = block_page(
             event_id,
             &cfg.server.server_header,
-            crate::branding::withheld_html(event_id, brand, lang),
+            crate::branding::withheld_html(
+                event_id,
+                brand,
+                lang,
+                crate::branding::Visit {
+                    host,
+                    client_ip: &client_ip.to_string(),
+                },
+            ),
         );
         *r.status_mut() = StatusCode::BAD_GATEWAY;
         r

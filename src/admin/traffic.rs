@@ -196,7 +196,17 @@ pub async fn preview(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
         _ => String::new(),
     };
     let l = crate::branding::lang(brand, &accept);
-    let id = "preview-0000000000";
+    // A real-looking reference (its time is now) and a documentation address.
+    let id = crate::core::new_event_id();
+    let id = id.as_str();
+    let visit = crate::branding::Visit {
+        host: if host.is_empty() {
+            "app.example.com"
+        } else {
+            &host
+        },
+        client_ip: "192.0.2.10",
+    };
     let html = match page.as_str() {
         "challenge" => crate::bot::challenge::render_page_with(
             "0.0.preview.0",
@@ -204,8 +214,8 @@ pub async fn preview(st: &Arc<AppState>, req: Request<Incoming>) -> Resp {
             "/",
             &crate::branding::challenge_texts(brand, l),
         ),
-        "withheld" => crate::branding::withheld_html(id, brand, l),
-        _ => crate::branding::block_html(id, brand, l),
+        "withheld" => crate::branding::withheld_html(id, brand, l, visit),
+        _ => crate::branding::block_html(id, brand, l, visit),
     };
     let mut r = http::Response::new(full(html));
     r.headers_mut().insert(

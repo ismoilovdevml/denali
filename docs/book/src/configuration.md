@@ -843,6 +843,11 @@ schema) and lists schema operations never called as **zombie** candidates.
 
 Also editable in the console (Settings, *Block pages*), with a live preview of the block, browser-check and withheld pages per host and language.
 
+The block page names Denali Web Application Firewall as what stopped the request. It shows what the
+visitor can do, the reference with a copy button, the time (UTC), the visitor's IP and the site,
+and offers *Try again* and *Homepage*. It follows the visitor's light or dark setting. Its only
+script copies the reference and is allowed by hash in the page's content security policy.
+
 Branded block and challenge pages, per host. The block page shows the logo, name, accent colour,
 message and support contact (the email link carries the reference number); the challenge page
 keeps its strict content security policy, so it takes the language and the name only. Every value
