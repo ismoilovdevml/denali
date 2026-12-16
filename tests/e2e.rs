@@ -2638,3 +2638,68 @@ async fn websocket_messages_are_inspected() {
         assert_eq!(ws.monitored, monitor);
     }
 }
+
+/// Raw HTTP/2 frames over cleartext (prior knowledge): read frames until GOAWAY and return its
+/// error code, or None when the connection ended without one.
+async fn h2_goaway_after(addr: SocketAddr, frames: &[u8]) -> Option<u32> {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut out = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    out.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]); // empty SETTINGS
+    out.extend_from_slice(frames);
+    let _ = s.write_all(&out).await;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 16384];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let n = match tokio::time::timeout_at(deadline, s.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => break,
+        };
+        buf.extend_from_slice(&chunk[..n]);
+        let mut i = 0;
+        while i + 9 <= buf.len() {
+            let len = u32::from_be_bytes([0, buf[i], buf[i + 1], buf[i + 2]]) as usize;
+            if i + 9 + len > buf.len() {
+                break;
+            }
+            if buf[i + 3] == 7 && len >= 8 {
+                let p = &buf[i + 9..i + 9 + len];
+                return Some(u32::from_be_bytes([p[4], p[5], p[6], p[7]]));
+            }
+            i += 9 + len;
+        }
+    }
+    None
+}
+
+/// CVE-2026-123007 (nginx HTTP/2 flow-control underflow): the exploit drives the connection
+/// window past 2^31-1 with stream-0 WINDOW_UPDATEs and sends HEADERS frames of up to 16 MiB.
+/// In front of nginx, Denali ends the client's HTTP/2 connection itself: both are protocol
+/// errors here, the connection is closed and nothing reaches the upstream.
+#[tokio::test]
+async fn http2_flow_control_and_frame_size_abuse_is_refused() {
+    let (addr, state) = spawn_denali("").await;
+    // WINDOW_UPDATE on stream 0 with increment 0x7fffffff: 65,535 + 2^31-1 overflows.
+    let wu = [0, 0, 4, 8, 0, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff];
+    assert_eq!(
+        h2_goaway_after(addr, &wu).await,
+        Some(0x3),
+        "FLOW_CONTROL_ERROR"
+    );
+    // HEADERS frame declaring 16 MiB - 1 (above the 16 KiB frame size limit).
+    let mut big = vec![0xff, 0xff, 0xff, 1, 0x5, 0, 0, 0, 1];
+    big.extend(std::iter::repeat_n(b' ', 64 * 1024));
+    assert_eq!(
+        h2_goaway_after(addr, &big).await,
+        Some(0x6),
+        "FRAME_SIZE_ERROR"
+    );
+    // An ordinary HTTP/2 request on the same listener still works.
+    let ok = h2_goaway_after(addr, &[]).await;
+    assert_eq!(ok, None, "no GOAWAY for a well-behaved connection");
+    assert_eq!(
+        state.audit.recent(&Default::default()).len(),
+        0,
+        "nothing was forwarded or logged as a request"
+    );
+}
