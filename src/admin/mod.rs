@@ -507,7 +507,11 @@ impl Admin {
             (&Method::GET, "/api/events/stream") => self.stream(&query, &req, &auth),
             (&Method::GET, p) if p.starts_with("/api/events/") => {
                 let id = percent_decode(&p["/api/events/".len()..]);
-                match st.audit.get(&id) {
+                let found = match st.audit.get(&id) {
+                    Some(e) => Some(e),
+                    None => explore::event_from_index(st, &id).await,
+                };
+                match found {
                     Some(e)
                         if host_scope
                             .as_deref()
@@ -518,7 +522,7 @@ impl Admin {
                     Some(e) => json_ok(&json!(&*e)),
                     None => err(
                         StatusCode::NOT_FOUND,
-                        "event not in the in-memory ring (see the audit log)",
+                        "event not in the in-memory ring nor the event index (see the audit log)",
                     ),
                 }
             }

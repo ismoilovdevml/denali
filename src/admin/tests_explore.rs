@@ -378,3 +378,65 @@ fn query_syntax_in_q_becomes_conditions() {
     assert_eq!(f.rule.as_deref(), Some("sqli-*"));
     assert!(f.q.is_none());
 }
+
+/// Edge report 2026-12-16: a block page's reference could not be found a few minutes later
+/// (`GET /api/events/{id}` read the memory ring only). Now the event index answers too.
+#[tokio::test]
+async fn event_by_id_falls_back_to_the_index() {
+    let dir = std::env::temp_dir().join(format!(
+        "denali-explore-id-{}-{}",
+        std::process::id(),
+        crate::core::new_event_id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("audit.jsonl").to_string_lossy().to_string();
+    let (state, base, c) = start(Some(TOKEN), |cfg| {
+        cfg.audit.path = Some(log);
+        cfg.audit.ring_size = 10;
+        cfg.audit.index.enabled = true;
+    })
+    .await;
+    let mut ids = Vec::new();
+    for i in 0..30 {
+        let mut e = ev(i, Action::Block);
+        // Real ids start with their time (`core::new_event_id`).
+        e.id = format!("{:012x}{:016x}", e.ts_ms, i + 7);
+        ids.push(e.id.clone());
+        state.audit.record(e);
+    }
+    state.audit.flush().await;
+    let (k, v) = bearer();
+    let h = [(k, v.as_str())];
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/events/{}", ids[0]),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "the oldest event left the ring: {}", r.body);
+    assert_eq!(r.json()["id"], ids[0]);
+    let r = call(
+        &c,
+        "GET",
+        &format!("{base}/api/events/{}", ids[29]),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let r = call(
+        &c,
+        "GET",
+        &format!(
+            "{base}/api/events/{:012x}{:016x}",
+            1_800_000_000_000u64, 999
+        ),
+        &h,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, 404);
+    let _ = std::fs::remove_dir_all(&dir);
+}

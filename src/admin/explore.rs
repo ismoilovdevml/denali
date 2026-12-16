@@ -105,6 +105,27 @@ async fn scan_disk(
     .map_err(|e| e.to_string())?
 }
 
+/// One event by id from the event index, for a reference no longer in the memory ring (a block
+/// page read out to support an hour later). The id starts with its time (12 hex digits of Unix
+/// ms), so only a two-minute window of the index is read.
+pub async fn event_from_index(st: &Arc<AppState>, id: &str) -> Option<Arc<crate::core::Event>> {
+    let ix = st.audit.index()?.clone();
+    let ts = id.get(..12).and_then(|h| u64::from_str_radix(h, 16).ok())?;
+    let f = crate::audit::EventFilter {
+        id: Some(id.to_string()),
+        since_ms: Some(ts.saturating_sub(60_000)),
+        until_ms: Some(ts + 60_000),
+        ..Default::default()
+    };
+    let (page, _) = tokio::task::spawn_blocking(move || {
+        ix.page(&f, 0, 1, crate::audit::index::Budget::default())
+    })
+    .await
+    .ok()?
+    .ok()?;
+    page.events.into_iter().next()
+}
+
 /// `GET /api/events`: `{events, count, total, offset, limit, source}`, newest first.
 pub async fn events(st: &Arc<AppState>, query: &str) -> Resp {
     let params = parse_query(query);
