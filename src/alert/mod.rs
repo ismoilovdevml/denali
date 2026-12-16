@@ -53,6 +53,8 @@ struct Shared {
 enum Ctl {
     Reconfigure(AlertConfig),
     Test(String, oneshot::Sender<Result<u32, String>>),
+    /// Answered once every control message sent before it has been applied.
+    Sync(oneshot::Sender<()>),
 }
 
 pub struct Engine {
@@ -118,6 +120,15 @@ impl Engine {
     /// New rules and channels (config reload). Rules that did not change keep their state.
     pub fn reconfigure(&self, cfg: &AlertConfig) {
         let _ = self.ctl.send(Ctl::Reconfigure(cfg.clone()));
+    }
+
+    /// Wait until every change sent before (`reconfigure`) has been applied, so a status read
+    /// right after shows it.
+    pub async fn settled(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self.ctl.send(Ctl::Sync(tx)).is_ok() {
+            let _ = rx.await;
+        }
     }
 
     /// Send a test message to `channel` and wait for the outcome.
@@ -286,6 +297,9 @@ async fn run(
                     clients.lock().clear();
                     shared.cfg.store(Arc::new(cfg));
                     *shared.rules.lock() = eval.status();
+                }
+                Some(Ctl::Sync(reply)) => {
+                    let _ = reply.send(());
                 }
                 Some(Ctl::Test(name, reply)) => {
                     let cfg = shared.cfg.load_full();

@@ -17,6 +17,13 @@ pub fn status(st: &Arc<AppState>) -> Resp {
     }
 }
 
+/// The alert engine has taken the console change (status reads after this show it).
+async fn settled(st: &Arc<AppState>) {
+    if let Some(e) = st.audit.alerts() {
+        e.settled().await;
+    }
+}
+
 fn engine(st: &Arc<AppState>) -> Result<Arc<crate::alert::Engine>, Resp> {
     st.audit.alerts().ok_or_else(|| {
         err(
@@ -191,6 +198,7 @@ pub async fn put_channel(
         o.alert_channels.insert(name.clone(), ch);
     }) {
         Ok(()) => {
+            settled(st).await;
             st.audit
                 .record_admin(
                     actor,
@@ -226,6 +234,7 @@ pub async fn put_rule(st: &Arc<AppState>, name: &str, req: Request<Incoming>, ac
         o.alert_rules.insert(name.clone(), rule);
     }) {
         Ok(()) => {
+            settled(st).await;
             st.audit
                 .record_admin(actor, "alert_rule_put", json!({ "name": name }))
                 .await;
@@ -262,6 +271,7 @@ pub async fn delete(st: &Arc<AppState>, what: &str, name: &str, actor: &str) -> 
     });
     match r {
         Ok(()) => {
+            settled(st).await;
             st.audit
                 .record_admin(actor, "alert_delete", json!({ "what": what, "name": name }))
                 .await;
