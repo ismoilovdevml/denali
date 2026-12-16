@@ -6,8 +6,10 @@
 //!   (only when the server is the saved one, so a token is never sent to a different server);
 //! * CA bundle: `--ca-file`, `DENALI_CA_FILE`, the saved `ctl.toml`.
 //!
-//! TLS certificates are always verified (there is no "insecure" switch); `http://` is accepted only
-//! for loopback addresses. Exit codes: 0 ok, 1 error, 2 usage, 3 authentication or permission.
+//! TLS certificates are always verified (there is no switch to skip that); `http://` is accepted
+//! only for loopback addresses unless `--insecure-http` (or `DENALI_INSECURE_HTTP=1`) is given for
+//! an admin API on a trusted management network without TLS. Exit codes: 0 ok, 1 error, 2 usage,
+//! 3 authentication or permission.
 
 pub mod client;
 pub mod config;
@@ -45,6 +47,10 @@ pub struct CtlArgs {
     /// Seconds to wait for an answer.
     #[arg(long, global = true, default_value_t = 30, value_name = "SECS")]
     pub timeout: u64,
+    /// Allow plain http:// to an admin API that is not on loopback (env DENALI_INSECURE_HTTP=1).
+    /// The token then crosses the network in clear text: only on a management network you trust.
+    #[arg(long, global = true)]
+    pub insecure_http: bool,
     #[command(subcommand)]
     pub cmd: CtlCmd,
 }
@@ -300,6 +306,15 @@ where
 pub async fn main(args: CtlArgs) -> i32 {
     let mut out = std::io::stdout();
     let mut errw = std::io::stderr();
+    let insecure = args.insecure_http
+        || env("DENALI_INSECURE_HTTP").is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    if insecure {
+        client::set_insecure_http(true);
+        let _ = writeln!(
+            errw,
+            "warning: --insecure-http: the API token is sent without TLS to a non-loopback address"
+        );
+    }
     match execute(&args, &mut out, &mut errw).await {
         Ok(()) => 0,
         Err(e) => {

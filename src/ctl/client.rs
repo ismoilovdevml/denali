@@ -43,8 +43,24 @@ pub fn host_is_loopback(host: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Check and normalise a server URL: `https://host[:port][/prefix]`, or `http://` to loopback.
+static INSECURE_HTTP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `--insecure-http` / `DENALI_INSECURE_HTTP=1`: allow plain `http://` to a non-loopback admin
+/// API (an admin listener on a management LAN without TLS). Set once at start.
+pub fn set_insecure_http(on: bool) {
+    INSECURE_HTTP.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Check and normalise a server URL: `https://host[:port][/prefix]`, or `http://` to loopback
+/// (to any host with `--insecure-http`).
 pub fn normalize_server(url: &str) -> anyhow::Result<String> {
+    normalize_server_with(
+        url,
+        INSECURE_HTTP.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub fn normalize_server_with(url: &str, insecure_http: bool) -> anyhow::Result<String> {
     let url = url.trim().trim_end_matches('/');
     let uri: http::Uri = url
         .parse()
@@ -54,9 +70,9 @@ pub fn normalize_server(url: &str) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("server URL {url:?}: no host"))?;
     match uri.scheme_str() {
         Some("https") => {}
-        Some("http") if host_is_loopback(host) => {}
+        Some("http") if host_is_loopback(host) || insecure_http => {}
         Some("http") => anyhow::bail!(
-            "server URL {url:?}: plain http:// is only allowed to a loopback address; use https:// (the token would cross the network in clear text)"
+            "server URL {url:?}: plain http:// is only allowed to a loopback address; use https:// (the token would cross the network in clear text), or pass --insecure-http on a network you trust"
         ),
         _ => {
             anyhow::bail!("server URL {url:?}: must start with https:// (or http:// for loopback)")
@@ -92,7 +108,8 @@ impl Client {
         let mut http = HttpConnector::new();
         http.enforce_http(false);
         http.set_connect_timeout(Some(timeout.min(Duration::from_secs(15))));
-        // https_or_http: plain http was already limited to loopback by normalize_server.
+        // https_or_http: plain http was already limited to loopback (or --insecure-http) by
+        // normalize_server.
         let https = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls)
             .https_or_http()
@@ -349,6 +366,10 @@ mod tests {
         ] {
             assert!(normalize_server(bad).is_err(), "{bad}");
         }
+        // An admin API on a management LAN without TLS, only when asked for.
+        assert!(normalize_server_with("http://172.17.1.6:9095", true).is_ok());
+        assert!(normalize_server_with("http://172.17.1.6:9095", false).is_err());
+        assert!(normalize_server_with("ftp://172.17.1.6", true).is_err());
     }
 
     #[test]
