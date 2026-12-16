@@ -220,7 +220,7 @@ impl Rce {
             )),
             shellshock: re(r"\(\s*\)\s*\{\s*(?::\s*;|[a-z_]+\s*;)?\s*\}\s*;"),
             webshell: re(concat!(
-                r"<\?php|<\?=|<%@\s*page[^%]{0,200}%>[\s\S]{0,4000}(?:runtime|processbuilder|exec)",
+                r"<\?php|<%@\s*page[^%]{0,200}%>[\s\S]{0,4000}(?:runtime|processbuilder|exec)",
                 r#"|<%[\s\S]{0,400}request\.getparameter[\s\S]{0,400}(?:exec|runtime)|<script\s+runat\s*=\s*["']?server|eval\s*\(\s*request\s*[\(\.\[]"#
             )),
             proto_pollution: re(
@@ -412,9 +412,57 @@ impl Rce {
                 start: m.start(),
                 end: m.end(),
             });
+        } else if let Some(at) = php_short_echo(lower) {
+            out.push(Hit {
+                rule: Rule::RceWebshellUpload,
+                start: at,
+                end: (at + 80).min(lower.len()),
+            });
         }
         deser_markers(text, lower, out);
     }
+}
+
+/// `<?=` that opens PHP code: a variable (`<?=$_GET[0]`) or a call (`<?= system(...)`,
+/// `` <?=`id` ``) closed by `;` or `?>`. The three bytes alone turn up by chance in every few
+/// megabytes of JPEG, PDF or ZIP data, so on their own they are not evidence; a polyglot image
+/// carrying real PHP still matches.
+fn php_short_echo(lower: &str) -> Option<usize> {
+    let b = lower.as_bytes();
+    let mut from = 0;
+    while let Some(p) = memchr::memmem::find(&b[from..], b"<?=") {
+        let at = from + p;
+        from = at + 3;
+        let mut k = at + 3;
+        while k < b.len() && matches!(b[k], b' ' | b'\t' | b'\n' | b'\r') {
+            k += 1;
+        }
+        let code = match b.get(k) {
+            Some(b'$') => b
+                .get(k + 1)
+                .is_some_and(|c| c.is_ascii_lowercase() || *c == b'_'),
+            Some(b'`') => true,
+            Some(c) if c.is_ascii_lowercase() || *c == b'_' => {
+                let mut e = k;
+                while e < b.len() && (b[e].is_ascii_alphanumeric() || b[e] == b'_') {
+                    e += 1;
+                }
+                while e < b.len() && b[e] == b' ' {
+                    e += 1;
+                }
+                e - k >= 2 && b.get(e) == Some(&b'(')
+            }
+            _ => false,
+        };
+        if !code {
+            continue;
+        }
+        let tail = &b[k..b.len().min(k + 400)];
+        if tail.contains(&b';') || memchr::memmem::find(tail, b"?>").is_some() {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// PHP functions an attacker passes as a callback name.

@@ -24,6 +24,93 @@ pub struct Misc {
 
 use super::re;
 
+/// Hosts that publish standard DTDs (HTML, XHTML, SVG, plist, DocBook, Java frameworks).
+const DTD_HOSTS: &[&str] = &[
+    "w3.org",
+    "apple.com",
+    "oasis-open.org",
+    "docbook.org",
+    "mybatis.org",
+    "hibernate.org",
+    "hibernate.sourceforge.net",
+    "springframework.org",
+    "apache.org",
+    "java.sun.com",
+    "jboss.org",
+    "wapforum.org",
+    "openmobilealliance.org",
+    "freedesktop.org",
+    "netscape.com",
+];
+
+/// A `<!DOCTYPE>` whose external DTD would make a parser fetch something an attacker chose: a
+/// system id with a non-http scheme (`file:`, `ftp:`, `jar:`, `php:` ...), an address or
+/// `localhost`, or a host that publishes no standard DTD. Standard doctypes (HTML 4, XHTML,
+/// Apple plist, DocBook, MyBatis) pass: they are in every uploaded web page and settings file.
+fn foreign_dtd(lower: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(p) = lower[from..].find("<!doctype") {
+        let at = from + p;
+        from = at + 9;
+        let decl = &lower[at..];
+        let mut end = decl.find(['>', '[']).unwrap_or(decl.len()).min(600);
+        while !decl.is_char_boundary(end) {
+            end -= 1;
+        }
+        let decl = &decl[..end];
+        // Quoted literals: the public id (PUBLIC) and the system id.
+        let mut lits = Vec::new();
+        let mut rest = decl;
+        while let Some(q) = rest.find(['"', '\'']) {
+            let quote = rest.as_bytes()[q] as char;
+            let Some(len) = rest[q + 1..].find(quote) else {
+                break;
+            };
+            lits.push(&rest[q + 1..q + 1 + len]);
+            rest = &rest[q + 1 + len + 1..];
+        }
+        let keyword_system = decl.split_whitespace().any(|w| w == "system");
+        let system_id = if keyword_system {
+            lits.first()
+        } else {
+            lits.get(1)
+        };
+        let Some(sys) = system_id else { continue };
+        let sys = sys.trim();
+        if sys.is_empty() {
+            continue;
+        }
+        let Some((scheme, after)) = sys.split_once("://").or_else(|| sys.split_once(':')) else {
+            continue; // a relative file name next to the document
+        };
+        if !matches!(scheme, "http" | "https") {
+            if scheme.len() > 1 {
+                return Some(at); // file:, ftp:, jar:, php:, netdoc: ...
+            }
+            continue; // a Windows drive letter (c:\...) is local to the parser anyway
+        }
+        let host = after
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("")
+            .rsplit('@')
+            .next()
+            .unwrap_or("");
+        let host = host.trim_start_matches('[');
+        let host = match host.rfind(':') {
+            Some(c) if !host.contains(']') => &host[..c],
+            _ => host.split(']').next().unwrap_or(host),
+        };
+        let standard = DTD_HOSTS
+            .iter()
+            .any(|d| host == *d || host.ends_with(&format!(".{d}")));
+        if !standard {
+            return Some(at);
+        }
+    }
+    None
+}
+
 const NOSQL_OPS: &[&str] = &[
     "$ne",
     "$eq",
@@ -81,9 +168,7 @@ impl Misc {
             jndi_other: re(
                 r"\$\{(?:env|sys|java|ctx|main|bundle|docker|k8s|spring|web|marker|log4j|sd|map|base64|upper|lower|date|hostname)\s*:",
             ),
-            xxe_ext: re(
-                "<!entity\\s+(?:%\\s*)?[^\\s>]+\\s+(?:system|public)\\b|<!entity\\s+%|<!doctype[^>\\[]{0,200}\\b(?:system|public)\\s+['\"]",
-            ),
+            xxe_ext: re("<!entity\\s+(?:%\\s*)?[^\\s>]+\\s+(?:system|public)\\b|<!entity\\s+%"),
             xxe_xinclude: re(
                 r#"<xi:include\b|xmlns:xi\s*=\s*['"]http://www\.w3\.org/2001/xinclude"#,
             ),
@@ -165,6 +250,12 @@ impl Misc {
                     rule: Rule::XxeExternalEntity,
                     start: m.start(),
                     end: m.end(),
+                });
+            } else if let Some(at) = foreign_dtd(lower) {
+                out.push(Hit {
+                    rule: Rule::XxeExternalEntity,
+                    start: at,
+                    end: (at + 120).min(lower.len()),
                 });
             } else if lower.contains("<!doctype")
                 && lower.matches("<!entity").count() >= 2
