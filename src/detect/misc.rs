@@ -43,10 +43,15 @@ const DTD_HOSTS: &[&str] = &[
     "netscape.com",
 ];
 
-/// A `<!DOCTYPE>` whose external DTD would make a parser fetch something an attacker chose: a
-/// system id with a non-http scheme (`file:`, `ftp:`, `jar:`, `php:` ...), an address or
-/// `localhost`, or a host that publishes no standard DTD. Standard doctypes (HTML 4, XHTML,
-/// Apple plist, DocBook, MyBatis) pass: they are in every uploaded web page and settings file.
+/// A `<!DOCTYPE>` whose external DTD would make a parser fetch something an attacker chose.
+///
+/// * `SYSTEM "..."`: a finding (as before 0.5.1), except HTML5's `about:legacy-compat` and an
+///   http(s) DTD on a host that publishes standard DTDs. An empty or relative system id counts:
+///   XXE probes use them with an entity they never declare (`<!DOCTYPE x SYSTEM "">...&send;`).
+/// * `PUBLIC "-//..." "..."`: a finding only when the system id points somewhere else than a
+///   standard DTD host: a non-http scheme (`file:`, `ftp:`, `jar:` ...), `//host` or `\\host`, or
+///   an http(s) host that publishes no standard DTD. HTML 4, XHTML, Apple plist, DocBook and
+///   MyBatis doctypes pass: they are in every uploaded web page and settings file.
 fn foreign_dtd(lower: &str) -> Option<usize> {
     let mut from = 0;
     while let Some(p) = lower[from..].find("<!doctype") {
@@ -69,46 +74,55 @@ fn foreign_dtd(lower: &str) -> Option<usize> {
             lits.push(&rest[q + 1..q + 1 + len]);
             rest = &rest[q + 1 + len + 1..];
         }
-        let keyword_system = decl.split_whitespace().any(|w| w == "system");
-        let system_id = if keyword_system {
-            lits.first()
-        } else {
-            lits.get(1)
-        };
-        let Some(sys) = system_id else { continue };
-        let sys = sys.trim();
-        if sys.is_empty() {
-            continue;
-        }
-        let Some((scheme, after)) = sys.split_once("://").or_else(|| sys.split_once(':')) else {
-            continue; // a relative file name next to the document
-        };
-        if !matches!(scheme, "http" | "https") {
-            if scheme.len() > 1 {
-                return Some(at); // file:, ftp:, jar:, php:, netdoc: ...
+        // The keyword comes before the first literal.
+        let head = decl.split(['"', '\'']).next().unwrap_or("");
+        let system = head.split_whitespace().any(|w| w == "system");
+        let public = head.split_whitespace().any(|w| w == "public");
+        if system {
+            let Some(sys) = lits.first() else {
+                return Some(at); // SYSTEM without a literal: malformed on purpose
+            };
+            let sys = sys.trim();
+            if sys == "about:legacy-compat" || standard_dtd_url(sys) {
+                continue;
             }
-            continue; // a Windows drive letter (c:\...) is local to the parser anyway
-        }
-        let host = after
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("")
-            .rsplit('@')
-            .next()
-            .unwrap_or("");
-        let host = host.trim_start_matches('[');
-        let host = match host.rfind(':') {
-            Some(c) if !host.contains(']') => &host[..c],
-            _ => host.split(']').next().unwrap_or(host),
-        };
-        let standard = DTD_HOSTS
-            .iter()
-            .any(|d| host == *d || host.ends_with(&format!(".{d}")));
-        if !standard {
             return Some(at);
+        }
+        if public {
+            let Some(sys) = lits.get(1).map(|s| s.trim()) else {
+                continue; // a public id alone: nothing is fetched by location
+            };
+            if sys.is_empty() || standard_dtd_url(sys) {
+                continue;
+            }
+            let remote = sys.starts_with("//") || sys.starts_with("\\\\") || sys.contains(':');
+            // A drive letter (c:\...) is local to the parser; anything else with a scheme is not.
+            let drive = sys.len() > 2
+                && sys.as_bytes()[1] == b':'
+                && sys.as_bytes()[0].is_ascii_alphabetic()
+                && !sys.contains("://");
+            if remote && !drive {
+                return Some(at);
+            }
         }
     }
     None
+}
+
+/// An http(s) URL on a host that publishes standard DTDs.
+fn standard_dtd_url(sys: &str) -> bool {
+    let Some(after) = sys
+        .strip_prefix("http://")
+        .or_else(|| sys.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let host = after.split(['/', '?', '#']).next().unwrap_or("");
+    let host = host.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    DTD_HOSTS
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
 }
 
 const NOSQL_OPS: &[&str] = &[

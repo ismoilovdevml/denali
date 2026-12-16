@@ -1224,6 +1224,16 @@ fn upload_false_positives_from_the_edge() {
             br#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict/></plist>"#.to_vec(),
         ),
         (
+            "h5.html",
+            "text/html",
+            br#"<!DOCTYPE html SYSTEM "about:legacy-compat"><html></html>"#.to_vec(),
+        ),
+        (
+            "x.html",
+            "text/html",
+            br#"<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "xhtml1-strict.dtd"><html/>"#.to_vec(),
+        ),
+        (
             "old.html",
             "text/html",
             br#"<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.0//EN"><html></html>"#.to_vec(),
@@ -1256,6 +1266,24 @@ fn upload_false_positives_from_the_edge() {
             "b.xml",
             "application/xml",
             br#"<?xml version="1.0"?><!DOCTYPE r SYSTEM "http://203.0.113.5/evil.dtd"><r/>"#.to_vec(),
+            "xxe-001",
+        ),
+        (
+            "d.xml",
+            "application/xml",
+            br#"<?xml version="1.0"?><!DOCTYPE syscode SYSTEM ""><M><syscode>&send;</syscode></M>"#.to_vec(),
+            "xxe-001",
+        ),
+        (
+            "e.xml",
+            "application/xml",
+            br#"<!DOCTYPE x SYSTEM "//x/x" > <x>a</x>"#.to_vec(),
+            "xxe-001",
+        ),
+        (
+            "f.xml",
+            "application/xml",
+            br#"<!DOCTYPE x PUBLIC "-//A//B//EN" "\\203.0.113.5\share\x.dtd"><x/>"#.to_vec(),
             "xxe-001",
         ),
         (
