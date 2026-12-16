@@ -43,14 +43,14 @@ The installer:
 - upgrades in place when you run it again (config and keys are kept);
 - removes the binary and service with `| sudo sh -s -- --uninstall`.
 
-To pin a version, add `-s -- --version v0.5.0`.
+To pin a version, add `-s -- --version v0.5.1`.
 
 Other ways:
 
 ```sh
 docker run -p 8080:8080 -v ./denali.toml:/etc/denali/denali.toml ghcr.io/ismoilovdevml/denali:latest
 cargo install --git https://github.com/ismoilovdevml/denali
-helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.5.0   # Kubernetes
+helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.5.1   # Kubernetes
 ```
 
 ## Use

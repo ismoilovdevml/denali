@@ -4,7 +4,7 @@ The chart is in [`deploy/helm/denali`](https://github.com/ismoilovdevml/denali/t
 and is published as an OCI artifact on every release:
 
 ```sh
-helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.5.0 \
+helm install denali oci://ghcr.io/ismoilovdevml/charts/denali --version 0.5.1 \
   --namespace web --create-namespace \
   --set upstream=http://shop.web.svc.cluster.local:8080
 ```
